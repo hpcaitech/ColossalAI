@@ -7,6 +7,7 @@ different machines (e.g. GPU and NPU) can be compared offline without unpickling
 import json
 import os
 import platform
+import subprocess
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, Optional, Union
@@ -37,15 +38,35 @@ def environment_meta() -> Dict[str, Any]:
     return meta
 
 
+def repository_state() -> Dict[str, Any]:
+    """The commit of the checkout this file belongs to and whether its tree has changes, for a report to be rerun."""
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+    def git(*args) -> str:
+        # safe.directory: the checkout may belong to another user than the one running (e.g. root in a container)
+        command = ["git", "-c", "safe.directory=*", *args]
+        return subprocess.run(command, cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+
+    try:
+        changed = git("status", "--porcelain").splitlines()
+        return {"commit": git("rev-parse", "HEAD"), "dirty": bool(changed), "changed": changed[:50]}
+    except subprocess.CalledProcessError as exc:
+        # e.g. a worktree mounted into a container without the main checkout its .git file points to
+        return {"error": f"{exc}: {exc.stderr.strip()}"}
+    except OSError as exc:
+        return {"error": str(exc)}
+
+
 class Trace(Mapping):
     """Read-only mapping of tensor name to tensor, with a ``meta`` dict describing how the run was made.
 
-    Tensors are detached and kept on CPU in their original dtype. Anything accepted by ``judge``, including another
-    trace, can be turned into a trace with ``Trace.capture``.
+    Tensors are copied to CPU in their original dtype, so updating the source tensors in place afterwards (an optimizer
+    step on CPU parameters, say) does not change the trace. Anything accepted by ``judge``, including another trace,
+    can be turned into a trace with ``Trace.capture``.
     """
 
     def __init__(self, tensors: Dict[str, Tensor], meta: Optional[Dict[str, Any]] = None):
-        self._tensors = {name: t.detach().cpu() for name, t in tensors.items()}
+        self._tensors = {name: t.detach().to("cpu", copy=True) for name, t in tensors.items()}
         self.meta = dict(meta or {})
 
     @classmethod

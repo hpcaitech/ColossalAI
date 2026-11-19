@@ -57,6 +57,7 @@ class FlashAttentionDaoCudaExtension(_Extension):
             q_indices: Optional[torch.Tensor] = None,
             kv_indices: Optional[torch.Tensor] = None,
             qkv_layout: str = "BNSD",
+            causal_alignment: Optional[str] = None,
         ):
             if qkv_layout != "BNSD":
                 raise NotImplementedError(
@@ -104,3 +105,33 @@ class FlashAttentionDaoCudaExtension(_Extension):
         # ``prepare_attn_kwargs`` stops building above MEMORY_BOUND.
         flash_attention.supports_internal_causal_window = True
         return flash_attention
+
+    def load_varlen(self):
+        from flash_attn import flash_attn_varlen_func
+
+        def flash_attention_varlen(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_kv,
+            max_seqlen_q,
+            max_seqlen_kv,
+            dropout_p=0.0,
+            scale=None,
+            is_causal=False,
+            causal_alignment=None,
+        ):
+            inputs = [x if x.stride(-1) == 1 else x.contiguous() for x in (q, k, v)]
+            return flash_attn_varlen_func(
+                *inputs,
+                cu_seqlens_q,
+                cu_seqlens_kv,
+                max_seqlen_q,
+                max_seqlen_kv,
+                dropout_p=dropout_p,
+                softmax_scale=scale,
+                causal=is_causal,
+            )
+
+        return flash_attention_varlen

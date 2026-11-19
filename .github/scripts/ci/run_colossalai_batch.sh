@@ -26,6 +26,7 @@ Batches:
   4c   Single-GPU Triton inference kernels
   4d   Single-GPU SmoothQuant tests
   4e   Single-GPU flash-decoding-attention parameter matrix
+  4f   Single-GPU strict FA3 training attention (requires the optional FA3 package)
   5    Two-GPU DDP/FSDP/LowLevelZeRO/LoRA
   6    Four-GPU DeviceMesh/DTensor/communication foundations
   7    Four-GPU FP8 collectives and DDP/FSDP communication hooks
@@ -75,8 +76,20 @@ case "${BATCH}" in
             tests/test_checkpoint_io/test_optimizer_safetensors_v2.py
             tests/test_config/test_load_config.py
             tests/test_infer/test_async_engine/test_request_tracer.py
+            tests/test_benchmark/test_benchmark_compare.py
+            tests/test_benchmark/test_benchmark_core.py
+            tests/test_benchmark/test_benchmark_search.py
+            tests/test_benchmark/test_benchmark_scaling.py
             tests/test_lazy/test_chatglm_cpu.py
+            tests/test_moe/test_ep_moe_layer_cpu.py
+            tests/test_numerics/test_numerics_acceptance.py
+            tests/test_moe/test_ep_moe_layer_vs_hf.py
+            tests/test_moe/test_grad_sync_plan.py
             tests/test_numerics/test_numerics_core.py
+            tests/test_model_zoo/test_gemma4.py
+            tests/test_numerics/test_numerics_data_parallel.py
+            tests/test_numerics/test_numerics_independent_impl.py
+            tests/test_numerics/test_numerics_resume.py
             tests/test_optimizer/test_lr_scheduler.py
             tests/test_pipeline/test_pipeline_utils/test_t5_pipeline_utils.py
             tests/test_pipeline/test_pipeline_utils/test_whisper_pipeline_utils.py
@@ -84,6 +97,8 @@ case "${BATCH}" in
             tests/test_shardformer/test_layer/test_segmented_attn.py
             tests/test_shardformer/test_layer/test_two_way_attn.py
             tests/test_shardformer/test_npu_attention_args.py
+            tests/test_shardformer/test_layer/test_attention_backends.py
+            tests/test_shardformer/test_qwen3_moe_policy_cpu.py
             tests/test_tensor/test_dtensor/test_dtensor_sharding_spec.py
             tests/test_tensor/test_shape_consistency.py
             tests/test_tensor/test_sharding_spec.py
@@ -167,18 +182,39 @@ case "${BATCH}" in
         NEEDS_CUDA_TOOLKIT=1
         TESTS=(tests/test_infer/test_kernels/cuda/test_flash_decoding_attention.py)
         ;;
+    4f|04f)
+        LABEL="04f-fa3-training-attention"
+        DESCRIPTION="Strict FA3 dense/varlen forward, backward and numerical alignment"
+        EXPECTED_GPUS=1
+        DEFAULT_TIMEOUT_MIN=30
+        TESTS=(tests/test_shardformer/test_layer/test_attention_backends.py)
+        PYTEST_EXTRA=(-k gpu -o junit_family=xunit1)
+        # This is acceptance for a requested backend, not an optional discovery
+        # run. Missing FA3/CUDA must fail rather than produce a green skip.
+        export COLOSSALAI_TEST_ATTENTION_BACKEND=fa3
+        export COLOSSALAI_ATTENTION_TRACE_DIR="${RESULTS_ROOT}/fa3-traces"
+        ;;
     5|05)
         LABEL="05-booster-lora-2gpu"
-        DESCRIPTION="DDP, FSDP, LowLevelZeRO and LoRA"
+        DESCRIPTION="DDP, FSDP, LowLevelZeRO, LoRA, and the numerical alignment and benchmark tools on these plugins"
         EXPECTED_GPUS=2
         DEFAULT_TIMEOUT_MIN=90
         NEEDS_CUDA_TOOLKIT=1
         TESTS=(
+            tests/test_benchmark
             tests/test_booster/test_plugin/test_dp_plugin_base.py
             tests/test_booster/test_plugin/test_torch_ddp_plugin.py
             tests/test_booster/test_plugin/test_torch_fsdp_plugin.py
             tests/test_booster/test_plugin/test_low_level_zero_plugin.py
+            tests/test_booster/test_plugin/test_gemma4.py
+            tests/test_booster/test_plugin/test_gemma4_alignment.py
+            tests/test_booster/test_mixed_precision/test_bf16.py
+            tests/test_checkpoint_io/test_low_level_zero_master_resume.py
+            tests/test_checkpoint_io/test_gemini_master_resume.py
+            tests/test_zero/test_gemini/test_grad_accum_reduction.py
+            tests/test_zero/test_gemini/test_tied_accumulation_resume.py
             tests/test_lora/test_lora.py
+            tests/test_numerics
         )
         ;;
     6|06)
@@ -241,6 +277,13 @@ case "${BATCH}" in
             --ignore=tests/test_booster/test_plugin/test_torch_ddp_plugin.py
             --ignore=tests/test_booster/test_plugin/test_torch_fsdp_plugin.py
             --ignore=tests/test_booster/test_plugin/test_low_level_zero_plugin.py
+            --ignore=tests/test_booster/test_plugin/test_gemma4.py
+            --ignore=tests/test_booster/test_plugin/test_gemma4_alignment.py
+            --ignore=tests/test_booster/test_mixed_precision/test_bf16.py
+            --ignore=tests/test_checkpoint_io/test_low_level_zero_master_resume.py
+            --ignore=tests/test_checkpoint_io/test_gemini_master_resume.py
+            --ignore=tests/test_zero/test_gemini/test_grad_accum_reduction.py
+            --ignore=tests/test_zero/test_gemini/test_tied_accumulation_resume.py
             --ignore=tests/test_optimizer/test_lr_scheduler.py
             --ignore=tests/test_optimizer/test_adam_kernel.py
             --ignore=tests/test_optimizer/test_adam_optim.py
@@ -358,6 +401,10 @@ else
 fi
 
 export PYTHONPATH="${REPO}${PYTHONPATH:+:${PYTHONPATH}}"
+if [[ "${EXPECTED_GPUS}" -eq 0 ]]; then
+    export PYTHONPATH="${SCRIPT_DIR}/cpu_tracebacks:${PYTHONPATH}"
+    export COLOSSAL_CI_TRACEBACK_DIR="${RESULTS_ROOT}/tracebacks"
+fi
 export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-9.0}"
 export MAX_JOBS="${MAX_JOBS:-4}"
 # Single-process batches safely reuse the runner's warm cache; this keeps the

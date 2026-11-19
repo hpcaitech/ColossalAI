@@ -14,7 +14,15 @@ TESTS=(
     tests/test_config/test_load_config.py
     tests/test_infer/test_async_engine/test_request_tracer.py
     tests/test_lazy/test_chatglm_cpu.py
+    tests/test_moe/test_ep_moe_layer_cpu.py
+    tests/test_numerics/test_numerics_acceptance.py
+    tests/test_moe/test_ep_moe_layer_vs_hf.py
+    tests/test_moe/test_grad_sync_plan.py
     tests/test_numerics/test_numerics_core.py
+    tests/test_model_zoo/test_gemma4.py
+    tests/test_numerics/test_numerics_data_parallel.py
+    tests/test_numerics/test_numerics_independent_impl.py
+    tests/test_numerics/test_numerics_resume.py
     tests/test_optimizer/test_lr_scheduler.py
     tests/test_pipeline/test_pipeline_utils/test_t5_pipeline_utils.py
     tests/test_pipeline/test_pipeline_utils/test_whisper_pipeline_utils.py
@@ -22,6 +30,8 @@ TESTS=(
     tests/test_shardformer/test_layer/test_segmented_attn.py
     tests/test_shardformer/test_layer/test_two_way_attn.py
     tests/test_shardformer/test_npu_attention_args.py
+    tests/test_shardformer/test_layer/test_attention_backends.py
+    tests/test_shardformer/test_qwen3_moe_policy_cpu.py
     tests/test_tensor/test_dtensor/test_dtensor_sharding_spec.py
     tests/test_tensor/test_shape_consistency.py
     tests/test_tensor/test_sharding_spec.py
@@ -39,7 +49,8 @@ fi
 
 export CUDA_VISIBLE_DEVICES=""
 export FAST_TEST="${FAST_MODE:-1}"
-export PYTHONPATH="${REPO}${PYTHONPATH:+:${PYTHONPATH}}"
+export PYTHONPATH="${SCRIPT_DIR}/cpu_tracebacks:${REPO}${PYTHONPATH:+:${PYTHONPATH}}"
+export COLOSSAL_CI_TRACEBACK_DIR="${RESULTS_ROOT}/tracebacks"
 
 mkdir -p "${RESULTS_ROOT}"
 cd "${REPO}"

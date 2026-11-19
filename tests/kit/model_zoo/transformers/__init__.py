@@ -6,6 +6,7 @@ from .chatglm2 import *
 from .command import *
 from .deepseek import *
 from .falcon import *
+from .gemma4 import *
 from .gpt import *
 from .gptj import *
 from .llama import *
@@ -14,6 +15,7 @@ from .mixtral import *
 from .opt import *
 from .qwen2 import *
 from .qwen3 import *
+from .qwen3_moe import *
 from .sam import *
 from .t5 import *
 from .vit import *

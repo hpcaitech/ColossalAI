@@ -26,6 +26,19 @@ class PolicyLocation:
 # as each policy file imports its own model zoo library
 # we will allow the user to only import the policy file needed
 _POLICY_LIST = {
+    # Phase-two remote-code models (native nonparallel scope).
+    "colossalai.shardformer.modeling.llada.LLaDAModelLM": PolicyLocation("llada", "LLaDAModelLMPolicy"),
+    "colossalai.shardformer.modeling.llada2_moe.LLaDA2MoeModelLM": PolicyLocation(
+        "llada2_moe", "LLaDA2MoeModelLMPolicy"
+    ),
+    "transformers_modules.modeling_llada.LLaDAModelLM": PolicyLocation("llada", "LLaDAModelLMPolicy"),
+    "transformers_modules.modeling_llada2_moe.LLaDA2MoeModelLM": PolicyLocation("llada2_moe", "LLaDA2MoeModelLMPolicy"),
+    "colossalai.shardformer.modeling.ouro.OuroForCausalLM": PolicyLocation("ouro", "OuroForCausalLMPolicy"),
+    "transformers.models.gemma4.modeling_gemma4.Gemma4TextModel": PolicyLocation("gemma4", "Gemma4Policy"),
+    "transformers.models.gemma4.modeling_gemma4.Gemma4ForCausalLM": PolicyLocation("gemma4", "Gemma4ForCausalLMPolicy"),
+    "transformers.models.gemma4.modeling_gemma4.Gemma4ForConditionalGeneration": PolicyLocation(
+        "gemma4", "Gemma4ForConditionalGenerationPolicy"
+    ),
     # BERT
     "transformers.models.bert.modeling_bert.BertModel": PolicyLocation(file_name="bert", class_name="BertModelPolicy"),
     "transformers.models.bert.modeling_bert.BertForPreTraining": PolicyLocation(
@@ -242,6 +255,13 @@ _POLICY_LIST = {
     ),
     "transformers.models.qwen3.modeling_qwen3.Qwen3ForSequenceClassification": PolicyLocation(
         file_name="qwen3", class_name="Qwen3ForSequenceClassificationPolicy"
+    ),
+    # Qwen3-MoE
+    "transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeModel": PolicyLocation(
+        file_name="qwen3_moe", class_name="Qwen3MoeModelPolicy"
+    ),
+    "transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeForCausalLM": PolicyLocation(
+        file_name="qwen3_moe", class_name="Qwen3MoeForCausalLMPolicy"
     ),
     # command
     "transformers.models.cohere.modeling_cohere.CohereModel": PolicyLocation(

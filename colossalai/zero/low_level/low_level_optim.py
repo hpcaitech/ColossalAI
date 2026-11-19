@@ -24,6 +24,7 @@ from colossalai.interface import OptimizerWrapper
 from colossalai.logging import get_dist_logger
 from colossalai.quantization.fp8 import all_gather_fp8, all_reduce_fp8, reduce_scatter_fp8
 from colossalai.tensor.moe_tensor.api import is_moe_tensor
+from colossalai.tensor.moe_tensor.grad_sync import GradSyncSpec
 
 from ._utils import (
     all_gather_into_flat_tensor_nd,
@@ -36,6 +37,8 @@ from ._utils import (
 )
 from .bookkeeping import BucketStore, GradientStore, TensorBucket
 from .zero_hook import set_all_gather_handle, wait_all_gather_handle
+
+_MASTER_PARAM_STATE_KEY = "_colossalai_master_param"
 
 
 class LowLevelZeroFP16MixedPrecisionMixin(FP16MixedPrecisionMixin):
@@ -102,6 +105,7 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
         backward_context=None,
         grad_norm_process_group: Optional[Union[ProcessGroup, Tuple[ProcessGroup, ...]]] = None,
         replica_group: Optional[ProcessGroup] = None,
+        grad_sync_plan: Optional[Dict[nn.Parameter, GradSyncSpec]] = None,
     ):
         super(LowLevelZeroOptimizer, self).__init__(optim=optimizer)
 
@@ -217,6 +221,17 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
         self.pg_to_bucket_store = {pg: BucketStore(pg, reduce_bucket_size) for pg in self.pg_to_param_list}
         # param id to bucket store, have to use id(param) as key since it is used in stores
         self.pid_to_bucket_store = {id(param): self.pg_to_bucket_store[param_to_pg[param]] for param in param_to_pg}
+        # Gradients are averaged over the store's group; a parameter whose sync plan divides by more (an expert that
+        # leaves 1 / ep_size to the reduction) is divided by the rest when its gradient enters the bucket.
+        self._grad_pre_divisor = {}
+        for param, spec in (grad_sync_plan or {}).items():
+            if param not in param_to_pg:
+                continue
+            if spec.replica_group is not param_to_pg[param]:
+                raise ValueError("The replica group of the gradient sync plan differs from the ZeRO group of a param.")
+            extra = spec.sum_divisor / self.pg_to_bucket_store[param_to_pg[param]].world_size
+            if extra != 1:
+                self._grad_pre_divisor[id(param)] = extra
 
         # iterate over the param group in the optimizer
         # partition these param groups for data parallel training
@@ -484,6 +499,10 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
             or group_id != self.pid_to_bucket_store[id(param)].current_group_id
         ):
             self._run_reduction()
+
+        pre_divisor = self._grad_pre_divisor.get(id(param))
+        if pre_divisor is not None:
+            param.grad.div_(pre_divisor)
 
         padding_size = self.get_param_padding_size(param)
         self.pid_to_bucket_store[id(param)].add_param_grad(group_id, param, padding_size)
@@ -1007,7 +1026,10 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
     def state_dict(
         self, pinned_state_dicts: Optional[Dict[str, Dict[str, torch.Tensor]]] = None, only_on_master: bool = False
     ) -> Dict:
-        """Return a state_dict same with DDP
+        """Return PyTorch-style optimizer state, including FP32 masters for exact resume.
+
+        Master tensors are stored under a private key inside each parameter state.
+        ``load_state_dict`` removes this metadata before passing states to the optimizer.
 
         Returns:
             Dict: the pytorch form state_dict
@@ -1016,9 +1038,12 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
         device = get_accelerator().get_current_device()
         for param_group in self.optim.param_groups:
             for param in param_group["params"]:
-                if param not in self.optim.state:
+                if param not in self.optim.state and not self._master_weights:
                     continue
-                state = self.optim.state[param]
+                state = dict(self.optim.state.get(param, {}))
+                if self._master_weights:
+                    # FP16/BF16 working weights cannot reconstruct sub-precision master updates.
+                    state[_MASTER_PARAM_STATE_KEY] = param.detach()
                 working_param = self.master_to_working_param[id(param)]
                 pg = self.param_to_pg[working_param]
                 if not only_on_master or get_nd_rank(pg) == 0:
@@ -1076,7 +1101,19 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
                         v_list = v.split(v.numel() // world_size)
                         zero_state_dict["state"][param_idx][k] = v_list[rank].detach().clone()
 
+            self.load_master_param_from_state(idx2master[param_idx], state)
+
         self.optim.load_state_dict(zero_state_dict)
+
+    @staticmethod
+    @torch.no_grad()
+    def load_master_param_from_state(param: Tensor, state: Dict) -> None:
+        """Restore a partitioned master and keep private metadata out of the Adam state."""
+        master = state.pop(_MASTER_PARAM_STATE_KEY, None)
+        if master is not None:
+            if master.shape != param.shape:
+                raise ValueError(f"Master checkpoint shape {master.shape} does not match parameter {param.shape}")
+            param.copy_(master)
 
     def state_dict_shard(
         self,
@@ -1109,7 +1146,9 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
         for param_group in self.optim.param_groups:
             for master_param in param_group["params"]:
                 param_idx = master2idx[master_param]
-                states = local_states[param_idx]
+                states = dict(local_states.get(param_idx, {}))
+                if self._master_weights:
+                    states[_MASTER_PARAM_STATE_KEY] = master_param.detach()
 
                 current_block_size = 0
                 if pinned_state_dicts is not None and param_idx not in pinned_state_dicts:
