@@ -88,6 +88,11 @@ CPU probes exposed these integration details:
    and introduce FP32 rounding noise. The exact perturbation test uses eager
    FP64 expert math; a separate FP32 activation-gradient test requires exactly
    zero gradient at every current/future encoder input, proving graph isolation.
+6. Long padding can leave a sliding-window encoder query with no valid keys;
+   an FP64 mask downcast inside HF's FP32 softmax then causes NaN gradients.
+   Explicit causal/sliding masks give invalid queries a self-only fallback.
+   Valid queries still cannot attend to padding. FP32/FP64 empty-canvas and
+   long-padding regressions check finite loss and every expected gradient.
 
 The tests validate mathematical loss formulas against independent PyTorch CE,
 not a running JAX/Kauldron training job. Full official multi-canvas equivalence

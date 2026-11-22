@@ -92,11 +92,30 @@ class DiffusionGemmaTrainingModel(nn.Module):
         batch, length = clean_input_ids.shape
         canvas_length = noisy_canvas_ids.shape[1]
         positions = torch.arange(length, device=clean_input_ids.device)
+        causal = positions[:, None] >= positions[None, :]
+        allowed_encoder = valid_mask[:, :, None] & valid_mask[:, None, :] & causal[None]
+        # An invalid query may have no valid key in its sliding window. HF's
+        # FP32 softmax would turn a fully masked FP64 row into NaNs, including
+        # gradients even when that row has zero loss weight. Isolate padding
+        # queries on their own diagonal; valid queries still cannot see them.
+        diagonal = torch.eye(length, device=clean_input_ids.device, dtype=torch.bool)
+        allowed_encoder = allowed_encoder | (~valid_mask[:, :, None] & diagonal[None])
+        encoder_masks = {}
+        for kind in set(self.config.text_config.layer_types):
+            allowed_layer = allowed_encoder
+            if kind == "sliding_attention":
+                window = self.config.text_config.sliding_window
+                allowed_layer = allowed_layer & ((positions[:, None] - positions[None, :]) < window)[None]
+            encoder_masks[kind] = torch.zeros(
+                (batch, 1, length, length),
+                device=clean_input_ids.device,
+                dtype=self.backbone.model.encoder.get_input_embeddings().weight.dtype,
+            ).masked_fill(~allowed_layer[:, None], float("-inf"))
         # Do not use DynamicCache(config=...): sliding caches evict the history
         # needed when a per-example selected canvas precedes the sequence end.
         encoded = self.backbone.model.encoder(
             input_ids=clean_input_ids,
-            attention_mask=valid_mask,
+            attention_mask=encoder_masks,
             position_ids=positions[None].expand(batch, -1),
             past_key_values=DynamicCache(),
         )

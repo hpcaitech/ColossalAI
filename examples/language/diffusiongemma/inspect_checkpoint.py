@@ -51,6 +51,7 @@ def inspect_checkpoint(snapshot: Path):
         static_16_bytes_per_trainable_param_gib=trainable * 16 / 2**30,
         eight_way_static_gib_per_gpu=trainable * 16 / 8 / 2**30,
         budget_excludes=[
+            "frozen non-text parameter storage",
             "buffers",
             "activation",
             "logits",

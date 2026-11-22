@@ -226,6 +226,21 @@ def test_empty_target_is_differentiable_zero():
     assert torch.count_nonzero(logits.grad) == 0
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_long_padding_and_empty_canvas_have_finite_gradients(dtype):
+    model = build().to(dtype)
+    batch = training_batch()
+    batch["clean_input_ids"][1, 4:] = 0
+    batch["valid_mask"][1, 4:] = False
+    batch["canvas_mask"][1] = False
+    batch["encoder_target_mask"][1, 3:] = False
+    output = model(**batch)
+    assert torch.isfinite(output["loss"])
+    assert output["decoder_loss"][1] == 0
+    output["loss"].backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters() if p.requires_grad)
+
+
 def test_forward_consumes_no_rng():
     model = build()
     batch = training_batch()
