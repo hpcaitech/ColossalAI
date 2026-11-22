@@ -1,0 +1,58 @@
+[
+  {
+    "name": "sft_model.py",
+    "repo": "google-deepmind/gemma",
+    "revision": "9e1f74131ba9d45e5fe6ae7bb3941d9f2abb39c3",
+    "path": "gemma/diffusion/hackable_diffusion_adapter/hd/sft_model.py",
+    "sha256": "550a16dd8c51341cafed1f59503190fe0aa68731959ff617a624c58c3976741b"
+  },
+  {
+    "name": "mask_helpers.py",
+    "repo": "google-deepmind/gemma",
+    "revision": "9e1f74131ba9d45e5fe6ae7bb3941d9f2abb39c3",
+    "path": "gemma/diffusion/hackable_diffusion_adapter/hd/mask_helpers.py",
+    "sha256": "5c2de225e843b082eb6292708c5dff3c8c3e95ff80aafef433cb6adaf262636c"
+  },
+  {
+    "name": "sft_sudoku_full.py",
+    "repo": "google-deepmind/gemma",
+    "revision": "9e1f74131ba9d45e5fe6ae7bb3941d9f2abb39c3",
+    "path": "gemma/diffusion/hackable_diffusion_adapter/configs/sft_sudoku_full.py",
+    "sha256": "290e2ffd76fb15e4d0ff7a743c313bd34c67a63843a3e84c442173792605d372"
+  },
+  {
+    "name": "discrete_loss.py",
+    "repo": "google/hackable_diffusion",
+    "revision": "3d780c6c750cd8618bcab1287c0873445dae1197",
+    "path": "hackable_diffusion/lib/training/discrete_loss.py",
+    "sha256": "018946e43b9ae6b0d1c4a5484219027c3994e870aab9c13b92885c5d5685a9c8"
+  },
+  {
+    "name": "discrete.py",
+    "repo": "google/hackable_diffusion",
+    "revision": "3d780c6c750cd8618bcab1287c0873445dae1197",
+    "path": "hackable_diffusion/lib/corruption/discrete.py",
+    "sha256": "eef632e7ac864661fd99fd1cba0bd6526d1f9c7cdd4a76727e9ad605ba0d2320"
+  },
+  {
+    "name": "configuration_diffusion_gemma.py",
+    "repo": "huggingface/transformers",
+    "revision": "856157a2f3e9594954310df18fdccc31ffddebe9",
+    "path": "src/transformers/models/diffusion_gemma/configuration_diffusion_gemma.py",
+    "sha256": "97da22012853c9b597b3a86800540b6f48e8f8f80e514883e3ab391363c597c9"
+  },
+  {
+    "name": "modeling_diffusion_gemma.py",
+    "repo": "huggingface/transformers",
+    "revision": "856157a2f3e9594954310df18fdccc31ffddebe9",
+    "path": "src/transformers/models/diffusion_gemma/modeling_diffusion_gemma.py",
+    "sha256": "7a89e97dd188f40162a789bdea381a5975253a99d2f0695abc1532532212a755"
+  },
+  {
+    "name": "test_modeling_diffusion_gemma.py",
+    "repo": "huggingface/transformers",
+    "revision": "856157a2f3e9594954310df18fdccc31ffddebe9",
+    "path": "tests/models/diffusion_gemma/test_modeling_diffusion_gemma.py",
+    "sha256": "74c7d1107263298780ada7f715e62afdb2ccc62b956e2442d17faefaa952cd7e"
+  }
+]

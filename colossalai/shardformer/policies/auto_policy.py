@@ -39,6 +39,12 @@ _POLICY_LIST = {
     "transformers.models.gemma4.modeling_gemma4.Gemma4ForConditionalGeneration": PolicyLocation(
         "gemma4", "Gemma4ForConditionalGenerationPolicy"
     ),
+    "transformers.models.diffusion_gemma.modeling_diffusion_gemma.DiffusionGemmaModel": PolicyLocation(
+        "diffusion_gemma", "DiffusionGemmaPolicy"
+    ),
+    "transformers.models.diffusion_gemma.modeling_diffusion_gemma.DiffusionGemmaForBlockDiffusion": PolicyLocation(
+        "diffusion_gemma", "DiffusionGemmaPolicy"
+    ),
     # BERT
     "transformers.models.bert.modeling_bert.BertModel": PolicyLocation(file_name="bert", class_name="BertModelPolicy"),
     "transformers.models.bert.modeling_bert.BertForPreTraining": PolicyLocation(
