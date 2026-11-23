@@ -1,0 +1,163 @@
+"""Exercise the host launcher without Docker, Ascend hardware, or network access."""
+
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+IMAGE = "sha256:" + "a" * 64
+CID = "c" * 64
+SCRIPT = Path(__file__).with_name("run_npu_container.sh")
+FAKE_DOCKER = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with open(os.environ["CALLS"], "a") as calls:
+    calls.write(json.dumps(args) + "\\n")
+if args[:2] == ["image", "inspect"]:
+    print("sha256:" + "a" * 64)
+elif args[0] == "create":
+    if "/dev/davinci999" in args:
+        sys.exit(125)
+    Path(args[args.index("--cidfile") + 1]).write_text("c" * 64)
+elif args[0] == "start":
+    sys.exit(int(os.environ.get("ATTACH_EXIT", 0)))
+elif args[0] == "inspect":
+    print(os.environ.get("CONTAINER_STATE", "exited 0"))
+elif args[0] == "rm":
+    sys.exit(int(os.environ.get("REMOVE_EXIT", 0)))
+else:
+    raise SystemExit("unexpected Docker invocation")
+"""
+
+
+class NPUContainerTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.source = self.root / "source"
+        self.script = self.source / ".github/scripts/ci/run_npu_container.sh"
+        self.script.parent.mkdir(parents=True)
+        shutil.copyfile(SCRIPT, self.script)
+        self.results = self.root / "out"
+        self.calls = self.root / "calls.jsonl"
+        self.lock = self.root / "pool.lock"
+        self.executable("docker", FAKE_DOCKER)
+
+    def executable(self, name, contents):
+        path = self.root / name
+        path.write_text(contents)
+        path.chmod(0o755)
+
+    def launch(self, *selectors, results=None, **environment):
+        self.calls.write_text("")
+        env = dict(
+            os.environ,
+            PATH=f"{self.root}:{os.environ['PATH']}",
+            COLOSSAL_NPU_IMAGE=IMAGE,
+            COLOSSAL_NPU_DEVICES="4,7",
+            COLOSSAL_NPU_PROFILE="core",
+            COLOSSAL_NPU_LOCK=str(self.lock),
+            CALLS=str(self.calls),
+        )
+        env.update(environment)
+        result = subprocess.run(
+            ["bash", str(self.script), str(results or self.results), *selectors],
+            env=env,
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        return result, calls
+
+    def test_reserved_cards_and_literal_selectors(self):
+        selectors = ["tests/some test.py::test_name[a b]", "tests/x.py::test_name[$(printf literal)]"]
+        result, calls = self.launch(*selectors)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        create = next(call for call in calls if call[0] == "create")
+        exposed = [create[i + 1] for i, flag in enumerate(create) if flag == "--device"]
+        self.assertCountEqual(
+            exposed, ["/dev/davinci4", "/dev/davinci7", "/dev/davinci_manager", "/dev/devmm_svm", "/dev/hisi_hdc"]
+        )
+        self.assertEqual(create[-3:], ["2", *selectors])
+        self.assertIn(f"type=bind,src={self.source},dst=/ci-source,readonly", create)
+        self.assertIn(f"type=bind,src={self.results},dst=/ci-results", create)
+        self.assertIn("--pull=never", create)
+        self.assertIn("COLOSSAL_NPU_PROFILE=core", create)
+        self.assertIn(["rm", "-f", CID], calls)
+        self.assertFalse(list(self.root.glob(".npu-ci.*")))
+
+    def test_invalid_pool_and_mutable_image(self):
+        for pool in ("", "4,4", "-1", "04", "0,", "4, 7"):
+            with self.subTest(pool=pool):
+                result, calls = self.launch(COLOSSAL_NPU_DEVICES=pool)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
+        result, calls = self.launch(COLOSSAL_NPU_IMAGE="ci:latest")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, [])
+
+    def test_gdn_profile_is_forwarded_and_unknown_profiles_fail(self):
+        result, calls = self.launch(COLOSSAL_NPU_PROFILE="gdn")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        create = next(call for call in calls if call[0] == "create")
+        self.assertIn("COLOSSAL_NPU_PROFILE=gdn", create)
+        result, calls = self.launch(COLOSSAL_NPU_PROFILE="other")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, [])
+
+    def test_unknown_card_fails_without_fallback(self):
+        result, calls = self.launch(COLOSSAL_NPU_DEVICES="999")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(call[0] in ("start", "rm") for call in calls))
+        self.assertFalse(list(self.root.glob(".npu-ci.*")))
+
+    def test_busy_pool_does_not_reach_docker(self):
+        # Retain the kernel lock behavior while avoiding the production wait time.
+        self.executable("flock", '#!/usr/bin/env bash\nexec /usr/bin/flock -n "${!#}"\n')
+        with self.lock.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result, calls = self.launch()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, [])
+        result, _ = self.launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_cleanup_after_test_or_attach_failure(self):
+        for failure in ({"CONTAINER_STATE": "exited 5"}, {"ATTACH_EXIT": "7"}):
+            with self.subTest(failure=failure):
+                result, calls = self.launch(**failure)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(["rm", "-f", CID], calls)
+                self.assertFalse(list(self.root.glob(".npu-ci.*")))
+
+    def test_failed_removal_fails_job_and_retains_container_id(self):
+        result, calls = self.launch(REMOVE_EXIT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(["rm", "-f", CID], calls)
+        [retained] = self.root.glob(".npu-ci.*/cid")
+        self.assertEqual(retained.read_text(), CID)
+
+    def test_source_and_results_must_be_disjoint(self):
+        nested = self.source / "nested-results"
+        alias = self.root / "symlink-to-source"
+        alias.symlink_to(self.source)
+        for path in (self.root, self.source, nested, alias / "nested-results", self.root / "unsafe,results"):
+            with self.subTest(results=path):
+                result, calls = self.launch(results=path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
+        self.assertFalse(nested.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

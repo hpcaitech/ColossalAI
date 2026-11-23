@@ -1,0 +1,62 @@
+name: CI / Ascend 910B
+
+on:
+  pull_request:
+    branches: [npu/dev]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: core runs BF16, gdn also checks FLA forward and backward
+        type: choice
+        options: [core, gdn]
+        default: core
+      selector:
+        description: Optional pytest file or node ID from the selected branch
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  npu:
+    if: >-
+      github.event.repository.private &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.draft == false &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)))
+    runs-on: [self-hosted, linux, ARM64, colossalai-npu-910b]
+    timeout-minutes: 45
+    env:
+      COLOSSAL_NPU_PROFILE: ${{ inputs.profile || 'core' }}
+      COLOSSAL_NPU_IMAGE: ${{ vars[inputs.profile == 'gdn' && 'COLOSSAL_NPU_GDN_IMAGE' || 'COLOSSAL_NPU_IMAGE'] }}
+      COLOSSAL_NPU_DEVICES: ${{ vars.COLOSSAL_NPU_DEVICES }}
+      COLOSSAL_NPU_LOCK: ${{ vars.COLOSSAL_NPU_LOCK }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Run selected NPU smoke and any requested test
+        shell: bash
+        env:
+          SELECTOR: ${{ inputs.selector }}
+        run: |
+          set -euo pipefail
+          RESULTS="$RUNNER_TEMP/colossalai-npu-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          printf 'RESULTS=%s\n' "$RESULTS" >> "$GITHUB_ENV"
+          mkdir -p "$RESULTS"
+          args=()
+          if [[ -n "$SELECTOR" ]]; then args+=("$SELECTOR"); fi
+          bash .github/scripts/ci/run_npu_container.sh "$RESULTS" "${args[@]}" 2>&1 | tee "$RESULTS/run.log"
+
+      - name: Upload run log and JUnit results
+        if: always() && env.RESULTS != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: npu-910b-${{ env.COLOSSAL_NPU_PROFILE }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RESULTS }}
+          if-no-files-found: warn
+          retention-days: 14

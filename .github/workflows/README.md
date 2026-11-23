@@ -9,6 +9,47 @@ the workflow files that are currently present in this directory.
 A pull request that changes `version.txt` is treated as a release pull request
 by the release workflows.
 
+## 昇腾 910B CI
+
+在已装好项目依赖、已分配 NPU 的开发环境，行嘉和 Yixuan 可以从各自分支的仓库根目录直接跑以下命令。`core` 在单卡上完成一次 BF16 前向、反向和参数更新。在已验证的 FLA 开发环境，`gdn` 还会检查 Gated DeltaNet 的前向和反向。
+
+```bash
+python -m tests.kit.run_npu_ci --smoke --profile core --output ../results/npu-core
+python -m tests.kit.run_npu_ci --smoke --profile gdn --output ../results/npu-gdn
+```
+
+测试自己的改动时，将 pytest 文件或节点 ID 放在 `--` 后面。下面使用仓库中已有的测试文件示范选择方式，N2、N3 有训练用例后可直接换成对应的节点。多卡用例通过 `--devices N` 检查可见卡数，进程启动方式由各自用例决定。
+
+```bash
+python -m tests.kit.run_npu_ci --devices 1 --output ../results/npu-selected -- tests/test_shardformer/test_npu_attention_args.py
+```
+
+在有构建权限的 910B runner 上，从仓库根目录构建依赖镜像。基础镜像使用项目指定的 Python 3.12、CANN 9.1.0 和 torch-npu 2.13.0rc1，可用 `NPU_IMAGE` 指定内部镜像站的相同基座。构建成功后取本地镜像 ID。
+
+```bash
+docker build -f docker/torch213-npu/Dockerfile \
+  --build-arg NPU_IMAGE=image-cloud.luchentech.com/ascendai/torch-npu:2.13.0rc1-cann9.1.0-910b-openeuler24.03-py3.12 \
+  -t colossalai-npu-ci:torch213 .
+docker image inspect --format '{{.Id}}' colossalai-npu-ci:torch213
+```
+
+GDN 候选镜像在相同构建命令中增加 `--build-arg NPU_PROFILE=gdn`，并使用单独的镜像标签。它锁定群里验证的 FLA 和 Triton-Ascend 版本，保留供应商 wheel 与共用依赖之间的已知版本冲突记录。首次上卡时，将候选镜像 ID 赋给 `COLOSSAL_NPU_IMAGE`，并设 `COLOSSAL_NPU_PROFILE=gdn` 运行下方容器入口，检查输出的 `pip-check.txt` 和 GDN 的 JUnit 结果，再登记 Actions 变量。[镜像配方与依赖说明](../../docker/torch213-npu/README.md)
+
+给私有仓库的 Linux ARM64 self-hosted runner 加上标签 `colossalai-npu-910b`，并在仓库的 Actions variables 配置下表。设备映射采用驱动的 `/dev/davinciN` 节点和只读驱动目录。[昇腾容器设备挂载说明](https://www.hiascend.com/document/detail/en/mindie/230/quickstart/mindiesd_quickstart_0003.html)
+
+| 变量 | 值 |
+| --- | --- |
+| `COLOSSAL_NPU_IMAGE` | 上一步得到的 core 镜像完整 `sha256:…` ID，也可用本机已加载的 `仓库@sha256:…`。 |
+| `COLOSSAL_NPU_GDN_IMAGE` | 通过 GDN 验证的完整镜像 ID 或摘要，用于手动选择 `gdn` 的任务。 |
+| `COLOSSAL_NPU_DEVICES` | 分给 CI 的物理卡号，以逗号分隔。一张卡即可跑默认冒烟。 |
+| `COLOSSAL_NPU_LOCK` | 这组卡共用的锁文件绝对路径，父目录须对 runner 可写。手动容器任务也使用同一把锁。 |
+
+同仓库受信协作者向 `npu/dev` 提交或更新可评审的 PR 会触发 core 冒烟，草稿转为可评审时也会触发。工作流进入默认分支后，也可以在 Actions 的 **CI / Ascend 910B** 选择自己的分支、`core` 或 `gdn`，按需填写一个 pytest 节点。Actions 保存运行日志和 JUnit XML。首次配置 runner 时，导出 `COLOSSAL_NPU_IMAGE`、`COLOSSAL_NPU_DEVICES`、`COLOSSAL_NPU_LOCK`，可用同一入口验证 core 流程。
+
+```bash
+bash .github/scripts/ci/run_npu_container.sh ../results/npu-first-run
+```
+
 ## Three-layer CI rollout
 
 The replacement test pipeline is being qualified in three resource tiers. The

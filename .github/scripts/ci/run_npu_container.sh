@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Run one CI invocation on the operator's reserved physical NPUs.
+set -euo pipefail
+results=${1:?Usage: bash run_npu_container.sh RESULT_DIR [PYTEST_NODE_ID ...]}
+shift
+: "${COLOSSAL_NPU_IMAGE:?Set the immutable local dependency image ID or digest}"
+: "${COLOSSAL_NPU_DEVICES:?Set the reserved physical NPU indices, e.g. 4 or 4,5}"
+: "${COLOSSAL_NPU_LOCK:?Set the common lock file for users of this CI device pool}"
+profile=${COLOSSAL_NPU_PROFILE:-core}
+case "$profile" in
+    core|gdn) ;;
+    *) echo "COLOSSAL_NPU_PROFILE must be core or gdn" >&2; exit 2 ;;
+esac
+if ! [[ "$COLOSSAL_NPU_IMAGE" =~ ^(sha256:|[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:)[0-9a-f]{64}$ ]]; then
+    echo "COLOSSAL_NPU_IMAGE must be pinned to a full image ID or digest" >&2
+    exit 2
+fi
+if ! [[ "$COLOSSAL_NPU_DEVICES" =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]]; then
+    echo "Invalid comma-separated physical NPU indices: $COLOSSAL_NPU_DEVICES" >&2
+    exit 2
+fi
+IFS=, read -ra cards <<< "$COLOSSAL_NPU_DEVICES"
+declare -A seen=()
+devices=()
+for card in "${cards[@]}"; do
+    if [[ -n "${seen[$card]:-}" ]]; then echo "Duplicate NPU index $card" >&2; exit 2; fi
+    seen[$card]=1
+    devices+=(--device "/dev/davinci$card")
+done
+for node in davinci_manager devmm_svm hisi_hdc; do devices+=(--device "/dev/$node"); done
+source_dir=$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+results=$(realpath -m -- "$results")
+if [[ "$results" == / || "$results" == "$source_dir" || "$results" == "$source_dir/"* || "$source_dir" == "$results/"* ]]; then
+    echo "Choose a dedicated results directory separate from the source checkout" >&2
+    exit 2
+fi
+if [[ "$results$source_dir" == *','* || "$results$source_dir" == *$'\n'* ]]; then
+    echo "Docker bind paths must not contain commas or newlines" >&2
+    exit 2
+fi
+mkdir -p -- "$results"
+exec 9>>"$COLOSSAL_NPU_LOCK"
+flock -w 120 9 || { echo "Timed out waiting for the NPU CI device pool" >&2; exit 1; }
+image_id=$(docker image inspect --format '{{.Id}}' "$COLOSSAL_NPU_IMAGE")
+[[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+printf 'Image %s\nSmoke profile %s\nPhysical NPUs %s\n' "$image_id" "$profile" "$COLOSSAL_NPU_DEVICES"
+
+# Keep the container ID outside all container mounts. Cleanup uses that exact ID.
+control=$(mktemp -d -- "$(dirname -- "$results")/.npu-ci.XXXXXXXX")
+cleanup() {
+    if [[ -s "$control/cid" ]]; then
+        docker rm -f "$(cat "$control/cid")" >/dev/null || return 1
+    fi
+    rm -f -- "$control/cid"
+    rmdir -- "$control"
+}
+trap 'status=$?; trap - EXIT; cleanup || exit 1; exit "$status"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+mounts=(--mount type=bind,src=/usr/local/Ascend/driver,dst=/usr/local/Ascend/driver,readonly)
+for path in /usr/local/dcmi /usr/local/bin/npu-smi /etc/ascend_install.info /etc/hccn.conf; do
+    if [[ -e "$path" ]]; then mounts+=(--mount "type=bind,src=$path,dst=$path,readonly"); fi
+done
+
+docker create --cidfile "$control/cid" --pull=never --init \
+    --user "$(id -u):$(id -g)" --security-opt=no-new-privileges \
+    --network none --shm-size 8g --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
+    --env HOME=/tmp/ci-home --env PYTHONDONTWRITEBYTECODE=1 \
+    --env "COLOSSAL_NPU_PROFILE=$profile" \
+    --env HF_HUB_OFFLINE=1 --env HF_DATASETS_OFFLINE=1 \
+    --env PIP_DISABLE_PIP_VERSION_CHECK=1 --env PIP_NO_INDEX=1 \
+    "${devices[@]}" "${mounts[@]}" \
+    --mount "type=bind,src=$source_dir,dst=/ci-source,readonly" \
+    --mount "type=bind,src=$results,dst=/ci-results" \
+    "$image_id" bash /ci-source/.github/scripts/ci/run_inside_npu_container.sh "${#cards[@]}" "$@"
+cid=$(cat "$control/cid")
+docker start --attach "$cid"
+status=$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$cid")
+if [[ "$status" != 'exited 0' ]]; then echo "NPU CI container: $status" >&2; exit 1; fi
