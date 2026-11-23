@@ -130,7 +130,43 @@ hashes config.json. It does not load or rehash real weight bodies. Its 16-byte
 per-parameter estimate excludes activations, logits, buffers, communication,
 chunk padding and loading/optimizer temporaries.
 
-## Remaining gates before GPU execution
+## Native CUDA baseline preparation
+
+The single-GPU suite in `tests/test_diffusiongemma/test_cuda_preparation.py`
+checks the existing native-HF selected-canvas adapter on FP32/BF16 CUDA:
+three optimizer steps with GC/self-conditioning on/off, exact GC gradient
+replay, cache visibility and gradients, padding/empty targets and TP=1 policy
+identity. It uses the explicitly test-only objective and native eager experts.
+This bounded baseline probe can run before the shared dependencies merge; it
+does not establish shared-candidate L2 acceptance or production readiness.
+
+Run only on allocated, idle devices in the maintained image, for example:
+
+```bash
+python -m pytest -q -rs tests/test_diffusiongemma/test_cuda_preparation.py \
+  --junitxml=cuda-native.xml
+```
+
+GPU resource guards are skips in CPU jobs, not successful CUDA validation.
+Record the exact commit, environment, selected GPU UUIDs, command, exit code
+and JUnit when actually running this suite.
+
+`tests/test_diffusiongemma/test_cuda_distributed.py` separately prepares a
+two-GPU NCCL baseline: FP32 DDP versus single-GPU microbatch accumulation with
+unequal target lengths, and FP32/BF16-autocast DDP checkpoint replay. DP uses
+fixed FP32 gradient tolerances `rtol=2e-5, atol=2e-7` and parameter tolerances
+`rtol=2e-5, atol=1e-7` for collective/serial reduction roundoff. Same-rank
+resume requires exact equality of the next batch, RNG draws, loss, gradients,
+weights, optimizer and scheduler states. Each rank saves its own CPU/CUDA and
+explicit sampler/Generator states. This uses native PyTorch DDP/AdamW, not
+ColossalAI plugin checkpointing or the common numerical acceptance runner.
+
+```bash
+python -m pytest -q -rs tests/test_diffusiongemma/test_cuda_distributed.py \
+  --junitxml=cuda-native-ddp.xml
+```
+
+## Remaining integration and acceptance gates
 
 1. Merge and fix the accepted shared objectives and 2C3 dependency; reuse the
    actual merged APIs. Do not port the test reference into production.
