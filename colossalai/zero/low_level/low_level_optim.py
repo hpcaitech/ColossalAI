@@ -866,6 +866,7 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
                 powers = powers * local_weights
             return scale * float(powers.sum()) ** (1.0 / norm_type)
 
+        scale_tensor = scale_tensor.to(device)
         if norm_type == inf:
             for group in groups:
                 dist.all_reduce(scale_tensor, op=dist.ReduceOp.MAX, group=group)
