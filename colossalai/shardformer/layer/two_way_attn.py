@@ -29,8 +29,7 @@ from typing import List, Optional, Sequence, Tuple
 
 import torch
 
-from .attn import AttnMaskType, ColoAttention
-from .segmented_attn import SegmentMaskSpec, SegmentRule, naive_segment_attention
+from .segmented_attn import PackedAttentionLayout, SegmentMaskSpec, SegmentRule, naive_segment_attention
 
 __all__ = [
     "TwoWayPackedMeta",
@@ -720,43 +719,29 @@ def npu_two_way_flat_attention(
 
     if ar_lengths:
         # Host-side prefix sums: the NPU wrapper turns them into ``actual_seq_*len`` without a device readback.
-        cu_seqlens_ar = _prefix_sums(ar_lengths)
-        out_ar = ColoAttention.attention(
+        out_ar = PackedAttentionLayout.from_lengths(ar_lengths, ar_lengths).attention(
             q_ar,
             k_ar,
             v_ar,
-            attention_mask=None,
-            attention_mask_type=AttnMaskType.CAUSAL,
-            cu_seqlens_q=cu_seqlens_ar,
-            cu_seqlens_kv=cu_seqlens_ar,
-            max_seqlen_q=meta.max_ar,
-            max_seqlen_kv=meta.max_ar,
             dropout_p=dropout_p,
             scale=scale,
-            qkv_layout="TND",
+            backend="npu",
+            is_causal=True,
         )
     else:
         out_ar = q_ar.new_empty(q_ar.shape)
 
     if dm_lengths:
-        cu_seqlens_dm = _prefix_sums(dm_lengths)
-        cu_seqlens_kv = _prefix_sums(kv_lengths)
         gen_keys = k_ar if k_ar_for_gen is None else k_ar_for_gen
         interleaved_keys = _interleave_two_way_kv(gen_keys, k_dm, meta, kv_gather_index)
         interleaved_values = _interleave_two_way_kv(v_ar, v_dm, meta, kv_gather_index)
-        out_dm = ColoAttention.attention(
+        out_dm = PackedAttentionLayout.from_lengths(dm_lengths, kv_lengths).attention(
             q_dm,
             interleaved_keys,
             interleaved_values,
-            attention_mask=None,
-            attention_mask_type=AttnMaskType.CUSTOM,
-            cu_seqlens_q=cu_seqlens_dm,
-            cu_seqlens_kv=cu_seqlens_kv,
-            max_seqlen_q=meta.max_dm,
-            max_seqlen_kv=max(kv_lengths),
             dropout_p=dropout_p,
             scale=scale,
-            qkv_layout="TND",
+            backend="npu",
         )
     else:
         out_dm = q_dm.new_empty(q_dm.shape)

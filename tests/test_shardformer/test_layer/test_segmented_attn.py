@@ -2,7 +2,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from colossalai.shardformer.layer import SegmentMaskSpec, SegmentRule, build_segment_mask, naive_segment_attention
+from colossalai.shardformer.layer import (
+    SegmentMaskSpec,
+    SegmentRule,
+    build_segment_mask,
+    naive_segment_attention,
+    segmented_attention,
+)
 from colossalai.shardformer.layer.attn import invert_mask
 from tests.kit.numerics import assert_aligned, run_fwd_bwd
 
@@ -38,6 +44,30 @@ def _random_inputs(seed=0):
     generator = torch.Generator().manual_seed(seed)
     shape = (BATCH, HEADS, sum(EIGHT_TOKEN_LENGTHS), HEAD_DIM)
     return {name: torch.randn(*shape, generator=generator, dtype=torch.float64) for name in ("q", "k", "v")}
+
+
+@pytest.mark.parametrize("structured", [True, False])
+def test_segmented_attention_matches_shared_softmax_and_gradients(structured):
+    rule = SegmentRule
+    spec = SegmentMaskSpec(
+        [3, 2, 3],
+        [
+            [rule.CAUSAL, rule.NONE, rule.NONE],
+            [rule.FULL, rule.FULL, rule.NONE],
+            [rule.NONE, rule.FULL, rule.FULL],
+        ],
+    )
+    inputs = [value.requires_grad_() for value in _random_inputs().values()]
+    mask = build_segment_mask(spec)
+    if not structured:
+        mask = torch.stack((mask, mask.roll(1, dims=-1)))
+    reference = naive_segment_attention(*inputs, mask)
+    actual = segmented_attention(*inputs, spec if structured else mask, backend="sdpa")
+    torch.testing.assert_close(actual, reference)
+    upstream = torch.randn_like(actual)
+    reference_grads = torch.autograd.grad(reference, inputs, upstream)
+    for grad, wanted in zip(torch.autograd.grad(actual, inputs, upstream), reference_grads):
+        torch.testing.assert_close(grad, wanted)
 
 
 def sdpa_attention(q, k, v, attention_mask):

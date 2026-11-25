@@ -56,15 +56,8 @@ class FlashAttentionDaoCudaExtension(_Extension):
             max_seqlen_kv: Optional[int] = None,
             q_indices: Optional[torch.Tensor] = None,
             kv_indices: Optional[torch.Tensor] = None,
-            qkv_layout: str = "BNSD",
             causal_alignment: Optional[str] = None,
         ):
-            if qkv_layout != "BNSD":
-                raise NotImplementedError(
-                    f"The CUDA flash-attn backend only accepts the BNSD layout, got qkv_layout={qkv_layout!r}. "
-                    f"Transpose q, k and v to [B, nHeads, S, D] before calling, or use the NPU backend, which accepts "
-                    f"BSND as well."
-                )
             # [B, H, S, D] -> [B, S, H, D]
             q = q.transpose(1, 2)
             k = k.transpose(1, 2)

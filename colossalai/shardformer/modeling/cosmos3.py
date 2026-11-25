@@ -19,8 +19,9 @@ import torch
 import torch.distributed as dist
 from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selective_checkpoint_contexts
 
-from ..layer._operation import gather_forward_reducescatter_backward, packed_all_to_all_single
+from ..layer._operation import gather_forward_reducescatter_backward
 from ..layer.two_way_attn import TwoWayPackedMeta, _load_cuda_varlen_attention, two_way_flat_attention
+from ..layer.ulysses import head_to_sequence, sequence_to_head
 
 __all__ = [
     "ColossalTwoWayAttnProcessor",
@@ -276,40 +277,10 @@ class ColossalTwoWayCPAttnProcessor(ColossalTwoWayAttnProcessor):
         self.und_real, self.gen_real = int(und_real), int(gen_real)
 
     def _exchange(self, x: torch.Tensor) -> torch.Tensor:
-        """Gather the sequence and scatter the heads: ``[S_local, H, D]`` to ``[S_local * cp, H / cp, D]``."""
-        if self.cp_size == 1:
-            return x
-        tokens, heads, head_dim = x.shape
-        if tokens == 0:
-            return x.new_empty((0, heads // self.cp_size, head_dim))
-        if heads % self.cp_size != 0:
-            raise ValueError(
-                f"Cosmos3 attention heads ({heads}) must be divisible by the context parallel size ({self.cp_size})."
-            )
-        inner = heads // self.cp_size
-        # Chunk j of the send buffer is destined for rank j, which keeps head chunk j.
-        send = x.reshape(tokens, self.cp_size, inner, head_dim).permute(1, 0, 2, 3).contiguous()
-        recv = packed_all_to_all_single(send.view(self.cp_size, -1), self.process_group)
-        # Chunk i of the receive buffer comes from rank i, whose tokens precede this rank's in the pack, so the
-        # sequence is already in pack order once the chunks are concatenated.
-        return recv.view(self.cp_size, tokens, inner, head_dim).reshape(tokens * self.cp_size, inner, head_dim)
+        return sequence_to_head(x, self.process_group, self.cp_size)
 
     def _exchange_back(self, x: torch.Tensor) -> torch.Tensor:
-        """Gather the heads and scatter the sequence: ``[S_padded, H / cp, D]`` to ``[S_padded / cp, H, D]``."""
-        if self.cp_size == 1:
-            return x
-        tokens, inner, head_dim = x.shape
-        if tokens == 0:
-            return x.new_empty((0, inner * self.cp_size, head_dim))
-        local = tokens // self.cp_size
-        # Sequence chunk j is destined for rank j, which collects every rank's head chunk for it.
-        send = x.reshape(self.cp_size, local, inner, head_dim).contiguous()
-        recv = packed_all_to_all_single(send.view(self.cp_size, -1), self.process_group)
-        return (
-            recv.view(self.cp_size, local, inner, head_dim)
-            .permute(1, 0, 2, 3)
-            .reshape(local, inner * self.cp_size, head_dim)
-        )
+        return head_to_sequence(x, self.process_group, self.cp_size)
 
     def __call__(
         self,

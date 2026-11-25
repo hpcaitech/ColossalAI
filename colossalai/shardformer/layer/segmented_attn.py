@@ -12,13 +12,24 @@ implementation of the same math. The naive implementation exists to be the indep
 checked against, so it is written without any device-specific code and runs in float64 as well as in bf16/fp16.
 """
 
+from dataclasses import dataclass
 from enum import Enum
+from itertools import accumulate
 from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn.functional as F
 
-__all__ = ["SegmentRule", "SegmentMaskSpec", "build_segment_mask", "naive_segment_attention"]
+from .attn import ColoAttention
+
+__all__ = [
+    "SegmentRule",
+    "SegmentMaskSpec",
+    "PackedAttentionLayout",
+    "build_segment_mask",
+    "naive_segment_attention",
+    "segmented_attention",
+]
 
 
 class SegmentRule(Enum):
@@ -123,6 +134,106 @@ class SegmentMaskSpec:
     def __repr__(self) -> str:
         rules = [[rule.value for rule in row] for row in self._rules]
         return f"SegmentMaskSpec(segment_lengths={self._segment_lengths}, rules={rules})"
+
+
+@dataclass(frozen=True)
+class PackedAttentionLayout:
+    """Host metadata for matching, independent nonempty query and key/value sequences."""
+
+    q_offsets: Tuple[int, ...]
+    kv_offsets: Tuple[int, ...]
+    max_q: int
+    max_kv: int
+
+    @classmethod
+    def from_lengths(cls, q_lengths: Sequence[int], kv_lengths: Sequence[int]) -> "PackedAttentionLayout":
+        return cls(
+            (0, *accumulate(q_lengths)),
+            (0, *accumulate(kv_lengths)),
+            max(q_lengths, default=0),
+            max(kv_lengths, default=0),
+        )
+
+    def attention(self, q, k, v, *, backend="auto", is_causal=False, scale=None, dropout_p=0.0):
+        return ColoAttention.attention_varlen(
+            q,
+            k,
+            v,
+            self.q_offsets,
+            self.kv_offsets,
+            self.max_q,
+            self.max_kv,
+            backend=backend,
+            is_causal=is_causal,
+            scale=scale,
+            dropout_p=dropout_p,
+        )
+
+
+def segmented_attention(q, k, v, mask=None, *, backend="auto", scale=None, dropout_p=0.0):
+    """Execute attention over BNSD tensors under a segment spec or an exact boolean mask.
+
+    A segment spec is lowered without a dense mask when each query segment reads
+    either a union of full key segments or its own causal segment. The full
+    segments in one row are concatenated before attention, so they share a
+    softmax. More general rules and per-batch rectangular masks use dense
+    attention. A 3D mask is interpreted as `[B, Sq, Skv]`.
+    """
+    if isinstance(mask, SegmentMaskSpec):
+        if q.shape[2] != mask.total_length or k.shape[2] != mask.total_length:
+            raise ValueError("SegmentMaskSpec must cover the query and key sequences")
+        rules = mask.rules
+        if all(
+            SegmentRule.CAUSAL not in row
+            or (row[i] is SegmentRule.CAUSAL and row.count(SegmentRule.NONE) == len(row) - 1)
+            for i, row in enumerate(rules)
+        ):
+            return _packed_segment_attention(q, k, v, mask, backend, scale, dropout_p)
+        mask = build_segment_mask(mask, device=q.device)
+    if mask is not None:
+        if mask.dtype != torch.bool:
+            raise TypeError("Segmented attention requires a boolean visibility mask")
+        if mask.ndim == 3:
+            mask = mask.unsqueeze(1)
+    return ColoAttention.attention(q, k, v, mask, backend=backend, scale=scale, dropout_p=dropout_p)
+
+
+def _packed_segment_attention(q, k, v, spec, backend, scale, dropout_p):
+    batch = q.shape[0]
+    lengths = spec.segment_lengths
+    rules = spec.rules
+    queries, keys, values = (x.split(lengths, dim=2) for x in (q, k, v))
+    outputs = [None] * len(lengths)
+
+    def pack(tensor):
+        return tensor.transpose(1, 2).flatten(0, 1)
+
+    # Group rows with the same causal mode into one packed call.
+    for causal in (True, False):
+        indices = [i for i, row in enumerate(rules) if (SegmentRule.CAUSAL in row) == causal]
+        if not indices:
+            continue
+        qs, ks, vs, q_lengths, kv_lengths = [], [], [], [], []
+        for i in indices:
+            visible = [j for j, rule in enumerate(rules[i]) if rule is not SegmentRule.NONE]
+            qs.append(pack(queries[i]))
+            ks.append(pack(torch.cat([keys[j] for j in visible], dim=2)))
+            vs.append(pack(torch.cat([values[j] for j in visible], dim=2)))
+            q_lengths.extend([lengths[i]] * batch)
+            kv_lengths.extend([sum(lengths[j] for j in visible)] * batch)
+        layout = PackedAttentionLayout.from_lengths(q_lengths, kv_lengths)
+        merged = layout.attention(
+            torch.cat(qs),
+            torch.cat(ks),
+            torch.cat(vs),
+            backend=backend,
+            is_causal=causal,
+            scale=scale,
+            dropout_p=dropout_p,
+        )
+        for i, output in zip(indices, merged.split([batch * lengths[i] for i in indices])):
+            outputs[i] = output.unflatten(0, (batch, lengths[i])).transpose(1, 2)
+    return torch.cat(outputs, dim=2)
 
 
 def build_segment_mask(spec: SegmentMaskSpec, device: Optional[torch.device] = None) -> torch.Tensor:
