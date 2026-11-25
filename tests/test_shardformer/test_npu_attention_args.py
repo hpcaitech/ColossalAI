@@ -16,7 +16,12 @@ from colossalai.kernel.extensions.pybind.flash_attention.qkv_layout import (
     QKV_LAYOUTS,
     attention_layout,
 )
-from colossalai.kernel.kernel_loader import FlashAttentionLoader, FlashAttentionWithCustomMaskLoader, KernelLoader
+from colossalai.kernel.kernel_loader import (
+    FlashAttentionBackendLoader,
+    FlashAttentionLoader,
+    FlashAttentionWithCustomMaskLoader,
+    KernelLoader,
+)
 from colossalai.shardformer.layer import AttnMaskType, ColoAttention, TwoWayPackedMeta, npu_two_way_flat_attention
 
 BATCH = 2
@@ -481,6 +486,29 @@ def test_loaded_kernel_advertises_the_window_it_builds(monkeypatch):
     assert FlashAttentionNpuExtension().load().supports_internal_causal_window is True
 
 
+def test_explicit_npu_dense_preserves_mask_polarity_and_empty_row_gradients(monkeypatch):
+    recorder = _RecordingFusionAttention()
+    monkeypatch.setitem(sys.modules, "torch_npu", recorder)
+    monkeypatch.setattr(ColoAttention, "_select_backend", lambda *args: "npu")
+    kernel = FlashAttentionNpuExtension().load(strict=True)
+    monkeypatch.setattr(FlashAttentionBackendLoader, "load", lambda backend: kernel)
+    q = torch.randn(1, 2, 3, 16, requires_grad=True)
+    k = v = torch.randn(1, 2, 2, 16)
+    mask = torch.tensor([[True, True], [True, True], [False, True]])
+
+    output = ColoAttention.attention(
+        q, k, v, attention_mask=mask, backend="npu", is_causal=True, causal_alignment="lower_right"
+    )
+
+    _, kwargs = recorder.calls[0]
+    # The first row has no legal key. The kernel receives a safe row and the public output is zero.
+    assert torch.equal(kwargs["atten_mask"][0, 0], torch.tensor([[False, True], [False, True], [True, False]]))
+    assert torch.count_nonzero(output[:, :, 0]) == 0
+    output.sum().backward()
+    assert torch.count_nonzero(q.grad[:, :, 0]) == 0
+    assert torch.all(q.grad[:, :, 1:] == 1)
+
+
 @pytest.mark.parametrize("qkv_layout", ["BNSD", "BSH"])
 def test_padded_batch_is_unpadded_before_the_kernel(monkeypatch, qkv_layout):
     recorder = _RecordingFusionAttention()
@@ -583,8 +611,9 @@ def test_padded_causal_batch_receives_the_compressed_mask(monkeypatch):
 def test_two_way_packed_gqa_reaches_the_kernel(monkeypatch):
     recorder = _RecordingFusionAttention()
     monkeypatch.setitem(sys.modules, "torch_npu", recorder)
-    kernel = FlashAttentionNpuExtension().load()
-    monkeypatch.setattr(ColoAttention, "_dispatch_kernel", lambda *args: kernel)
+    kernel = FlashAttentionNpuExtension().load_varlen()
+    monkeypatch.setattr(ColoAttention, "_select_backend", lambda *args: "npu")
+    monkeypatch.setattr(FlashAttentionBackendLoader, "load", lambda backend, packed: kernel)
 
     meta = TwoWayPackedMeta([3, 2], [4, 5])
     generator = torch.Generator().manual_seed(7)

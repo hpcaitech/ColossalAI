@@ -12,6 +12,7 @@ from ``ColoAttention.prepare_attn_kwargs`` is un-padded by ``q_indices``/``kv_in
 import math
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from numbers import Integral
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -123,19 +124,15 @@ def _require_head_num(head_num: Optional[int]) -> int:
 
 def _read_cu_seqlens(cu_seqlens, argument_name: str, total_tokens: int) -> _PackedLengths:
     """Read and validate a cumulative-length prefix sum, touching the device at most once."""
-    lengths = torch.as_tensor(cu_seqlens)
-    if lengths.dim() != 1 or lengths.numel() < 2:
-        raise ValueError(
-            f"{argument_name} must be a 1D prefix sum [0, l0, l0 + l1, ...] describing at least one sequence, got "
-            f"{lengths.tolist()} with shape {tuple(lengths.shape)}."
-        )
-    if lengths.dtype is torch.bool or lengths.dtype.is_floating_point or lengths.dtype.is_complex:
-        raise TypeError(
-            f"{argument_name} must contain integers, got dtype {lengths.dtype}. Cast the lengths with "
-            f".to(torch.int32) before calling."
-        )
-
-    prefix = tuple(int(length) for length in lengths.tolist())
+    if isinstance(cu_seqlens, torch.Tensor):
+        if cu_seqlens.ndim != 1:
+            raise ValueError(f"{argument_name} must be a 1D prefix sum")
+        cu_seqlens = cu_seqlens.tolist()
+    if len(cu_seqlens) < 2:
+        raise ValueError(f"{argument_name} must describe at least one sequence")
+    if any(not isinstance(length, Integral) or isinstance(length, bool) for length in cu_seqlens):
+        raise TypeError(f"{argument_name} must contain integers")
+    prefix = tuple(int(length) for length in cu_seqlens)
     if prefix[0] != 0:
         raise ValueError(
             f"{argument_name} must start at 0, got {list(prefix)}. Pass the cumulative lengths of the packed "
@@ -531,6 +528,37 @@ def _attention_over_padded_batch(
     return _restore_tokens(packed_output, q_indices, batch_size, sequence_length, layout)
 
 
+def _explicit_dense_attention(torch_npu, q, k, v, dropout_p, scale, mask, is_causal, causal_alignment):
+    sq, sk = q.shape[-2], k.shape[-2]
+    if is_causal and (mask is not None or sq != sk):
+        offset = sk - sq if causal_alignment == "lower_right" else 0
+        allowed = torch.arange(sk, device=q.device) <= torch.arange(sq, device=q.device)[:, None] + offset
+        mask = allowed if mask is None else mask & allowed
+        is_causal = False
+
+    has_key = blocked = None
+    if mask is not None:
+        # Match the shared API's broadcasting rules before converting to Ascend's blocked mask.
+        mask = mask.expand(*torch.broadcast_shapes(mask.shape, (1, 1, sq, sk)))
+        has_key = mask.any(dim=-1, keepdim=True)
+        # Give empty rows a safe score in the kernel and discard their output and gradients.
+        blocked = ~(mask | (~has_key & (torch.arange(sk, device=q.device) == 0)))
+
+    output = _run_fusion_attention(
+        torch_npu,
+        _FusionAttentionRequest(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            dropout_p=dropout_p,
+            scale=scale,
+            attention_mask=blocked,
+            is_causal=is_causal,
+        ),
+    )
+    return output if has_key is None else torch.where(has_key, output, 0)
+
+
 class FlashAttentionNpuExtension(_Extension):
     def __init__(self):
         super().__init__(name="flash_attention_npu", support_aot=False, support_jit=False)
@@ -558,8 +586,70 @@ class FlashAttentionNpuExtension(_Extension):
             "Flash Attention NPU does not require just-in-time compilation. Please use it by installing torch_npu."
         )
 
-    def load(self):
+    def load_varlen(self):
         import torch_npu
+
+        def flash_attention_varlen(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_kv,
+            max_seqlen_q,
+            max_seqlen_kv,
+            dropout_p=0.0,
+            scale=None,
+            is_causal=False,
+            causal_alignment=None,
+        ):
+            # Dispatch checks causal lengths before selecting this implementation.
+            return _run_fusion_attention(
+                torch_npu,
+                _FusionAttentionRequest(
+                    q,
+                    k,
+                    v,
+                    dropout_p=dropout_p,
+                    scale=scale,
+                    is_causal=is_causal,
+                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_kv=cu_seqlens_kv,
+                    qkv_layout="TND",
+                    max_seqlen_q=max_seqlen_q,
+                    max_seqlen_kv=max_seqlen_kv,
+                ),
+            )
+
+        return flash_attention_varlen
+
+    def load(self, strict=False):
+        import torch_npu
+
+        if strict:
+
+            def explicit_attention(
+                q,
+                k,
+                v,
+                dropout_p=0.0,
+                scale=None,
+                attention_mask=None,
+                is_causal=False,
+                causal_alignment=None,
+            ):
+                return _explicit_dense_attention(
+                    torch_npu,
+                    q,
+                    k,
+                    v,
+                    dropout_p,
+                    scale,
+                    attention_mask,
+                    is_causal,
+                    causal_alignment,
+                )
+
+            return explicit_attention
 
         def flash_attention(
             q: torch.Tensor,

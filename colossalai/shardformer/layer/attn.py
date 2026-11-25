@@ -231,6 +231,8 @@ class ColoAttention:
         before SDPA (FA3, FA2, SDPA on NVIDIA CUDA). SDPA loops over samples as a
         correctness fallback, not a fused varlen kernel. FA3 supports dropout=0 only. Non-square causal samples
         require 'upper_left' or 'lower_right'; FA2/FA3 support only lower-right.
+        NPU fusion accepts rectangular full attention and square causal attention,
+        with host offsets preferred to avoid device-to-host copies.
         Query rows with no visible keys produce zero output and no gradient contribution.
         Dropout is applied according to dropout_p even during evaluation: pass 0
         explicitly for inference. This method always returns a Tensor.
@@ -507,7 +509,7 @@ class ColoAttention:
                 anything but the default. The tensors must already be contiguous in that layout, as re-ordering them
                 here is the copy this option exists to avoid. Defaults to "BNSD".
             backend (Optional[str]): None preserves the legacy dispatch and mask contract.
-                Explicit 'fa2', 'fa3' and 'sdpa' never fall back; 'auto' selects a
+                Explicit 'fa2', 'fa3', 'sdpa' and 'npu' never fall back; 'auto' selects a
                 supported backend before execution. New calls use is_causal and a
                 CUSTOM attention_mask (bool True means allowed; float is additive).
                 All explicit backends must preserve this convention; adapters convert
@@ -517,6 +519,8 @@ class ColoAttention:
                 backend; use attention_varlen for packed samples instead. FA3 requires
                 dropout_p=0. SDPA supports CPU and CUDA; FA2/FA3 require CUDA half types.
                 The explicit FA2 training path requires version >=2.1 and D<=192.
+                'npu' uses Ascend FusionAttention with half types and boolean masks.
+                Explicit dense calls require BNSD layout.
             is_causal (bool): Causal attention on the explicit backend path only.
             causal_alignment (Optional[str]): 'upper_left' or 'lower_right'. Required
                 for non-square causal requests; FA2/FA3 only support lower-right.
@@ -528,6 +532,8 @@ class ColoAttention:
         if backend is not None:
             if kwargs:
                 raise TypeError(f"Unexpected attention arguments: {', '.join(sorted(kwargs))}")
+            if qkv_layout != "BNSD":
+                raise ValueError("Explicit dense attention uses BNSD; use attention_varlen for packed TND inputs")
             if attention_mask_type != AttnMaskType.CUSTOM or any(
                 x is not None
                 for x in (

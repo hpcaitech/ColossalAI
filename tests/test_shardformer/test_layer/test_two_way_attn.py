@@ -2,7 +2,6 @@ import pytest
 import torch
 
 from colossalai.shardformer.layer import (
-    AttnMaskType,
     ColoAttention,
     SegmentMaskSpec,
     SegmentRule,
@@ -356,7 +355,20 @@ class _RecordingAttention:
 
 def _record_attention(monkeypatch):
     recorder = _RecordingAttention()
-    monkeypatch.setattr(ColoAttention, "_dispatch_kernel", lambda *args, **kwargs: recorder)
+
+    def record_varlen(q, k, v, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv, **kwargs):
+        return recorder(
+            q,
+            k,
+            v,
+            cu_seqlens_q=list(cu_seqlens_q),
+            cu_seqlens_kv=list(cu_seqlens_kv),
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_kv=max_seqlen_kv,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(ColoAttention, "attention_varlen", record_varlen)
     return recorder
 
 
@@ -376,14 +388,13 @@ def test_npu_path_issues_one_causal_and_one_full_packed_call(monkeypatch):
     causal_call, full_call = recorder.calls
 
     assert causal_call["kwargs"]["is_causal"] is True
-    assert causal_call["kwargs"]["attention_mask"] is None
-    assert causal_call["kwargs"]["qkv_layout"] == "TND"
+    assert causal_call["kwargs"]["backend"] == "npu"
     assert causal_call["kwargs"]["cu_seqlens_q"] == [0, 3, 5]
     assert causal_call["kwargs"]["cu_seqlens_kv"] == [0, 3, 5]
     assert (causal_call["kwargs"]["max_seqlen_q"], causal_call["kwargs"]["max_seqlen_kv"]) == (3, 3)
 
-    assert full_call["kwargs"]["is_causal"] is False
-    assert full_call["kwargs"]["attention_mask"] is None
+    assert full_call["kwargs"].get("is_causal", False) is False
+    assert full_call["kwargs"]["backend"] == "npu"
     assert full_call["kwargs"]["cu_seqlens_q"] == [0, 6, 10]
     assert full_call["kwargs"]["cu_seqlens_kv"] == [0, 9, 15]
     assert (full_call["kwargs"]["max_seqlen_q"], full_call["kwargs"]["max_seqlen_kv"]) == (6, 9)
@@ -395,24 +406,6 @@ def test_npu_path_issues_one_causal_and_one_full_packed_call(monkeypatch):
 
     assert torch.equal(out_ar, q_ar)
     assert torch.equal(out_dm, q_dm)
-
-
-def test_npu_path_dispatches_the_two_mask_types(monkeypatch):
-    meta = TwoWayPackedMeta([3], [5])
-    ar, dm = _random_packed_tensors(meta, dtype=torch.float32, seed=11)
-    selected = []
-
-    def record_mask_type(dtype, mask_type, size):
-        selected.append((mask_type, size))
-        return _RecordingAttention()
-
-    monkeypatch.setattr(ColoAttention, "_dispatch_kernel", record_mask_type)
-
-    npu_two_way_flat_attention(*ar, *dm, meta)
-
-    assert selected[0][0] is AttnMaskType.CAUSAL
-    # CUSTOM without a mask is the full-attention path, which the dispatch represents by ``None``.
-    assert selected[1][0] is None
 
 
 def test_npu_path_drops_zero_length_segments_before_the_kernel(monkeypatch):

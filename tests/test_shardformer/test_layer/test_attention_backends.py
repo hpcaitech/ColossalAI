@@ -454,7 +454,7 @@ def test_attention_registered_backend(monkeypatch):
     FlashAttentionBackendLoader.load.cache_clear()
     try:
         assert FlashAttentionBackendLoader.candidates("cuda") == ["fa3", "fa2", "sdpa"]
-        assert FlashAttentionBackendLoader.candidates("npu") == ["test_device", "sdpa"]
+        assert FlashAttentionBackendLoader.candidates("npu") == ["npu", "test_device", "sdpa"]
         q = torch.randn(1, 2, 4, 8)
         assert ColoAttention.attention(q, q, q, backend="auto") is q
         packed = q.squeeze(0).transpose(0, 1)
