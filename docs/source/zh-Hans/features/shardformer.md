@@ -340,8 +340,8 @@ FusionAttention。该后端支持 FP16/BF16，dense 入口接受布尔可见性 
 世界模型可以用 `SegmentMaskSpec` 描述 query 段到 key 段的可见性。使用
 `segmented_attention` 时，全可见的 key 段合并后执行一次共同 softmax，纯因果
 段也可降为 packed 调用。每个样本不同的矩形 mask 则走显式 dense 入口。
-Cosmos3 的 AR/DM 使用同一个 packed 接口，CloudRobo-WM 的 HBridge 与历史流
-将模型定义的 mask 传给同一套后端。
+Cosmos3 的 AR/DM 使用同一个 packed 接口。这些原语也能表达 CloudRobo-WM 等
+多流世界模型的 HBridge 与历史可见性；对应模型策略的集成不属于本次改动。
 
 FA3 是可选依赖，使用官方
 [`54b044c8`](https://github.com/Dao-AILab/flash-attention/tree/54b044c8cf897dfcc2577a665559d1bfda0bfc80/hopper)

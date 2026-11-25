@@ -331,6 +331,31 @@ def test_attention_strict_capability_and_missing_package(monkeypatch):
         ColoAttention._select_backend(wide, wide, "fa2", None, 0, False, None, False)
 
 
+def _npu_request_tensor(dtype=torch.bfloat16, shape=(1, 2, 5, 128), ndim=4):
+    # ``torch.device`` rejects the "npu" string without torch_npu installed, and the selector only reads ``.type``.
+    device = SimpleNamespace(type="npu")
+    return SimpleNamespace(device=device, dtype=dtype, shape=torch.Size(shape), ndim=ndim)
+
+
+def test_npu_capability_rejects_requests_the_kernel_cannot_serve():
+    # CPU-only capability tests: the device type is all the selector reads, no NPU is touched.
+    q = _npu_request_tensor()
+    assert ColoAttention._select_backend(q, q, "npu", None, 0.0, False, None, False) == "npu"
+
+    low_precision = _npu_request_tensor(dtype=torch.float32)
+    narrow_v = _npu_request_tensor(shape=(1, 2, 5, 64))
+    packed = _npu_request_tensor(shape=(10, 2, 128), ndim=3)
+    cases = [
+        (low_precision, low_precision, None, False, False, "float16 or bfloat16"),
+        (q, narrow_v, None, False, False, "equal Q/K/V head dimensions"),
+        (q, q, torch.ones(5, 5), False, False, "boolean visibility masks"),
+        (packed, packed, None, True, True, "equal per-sample query and key lengths"),
+    ]
+    for query, value, mask, is_causal, non_square, message in cases:
+        with pytest.raises(NotImplementedError, match=message):
+            ColoAttention._select_backend(query, value, "npu", mask, 0.0, is_causal, None, non_square)
+
+
 def test_attention_old_fa2_cannot_change_causal_semantics(monkeypatch):
     monkeypatch.setattr(
         kernel_loader,

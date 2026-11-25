@@ -467,7 +467,6 @@ class ColoAttention:
         kv_indices: Optional[torch.Tensor] = None,
         dropout_p: float = 0.0,
         scale: Optional[float] = None,
-        qkv_layout: str = "BNSD",
         *,
         backend: Optional[str] = None,
         is_causal: bool = False,
@@ -481,14 +480,13 @@ class ColoAttention:
         4. padded causal mask: recv attention_mask, attention_mask_type, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv, indices
 
         Args:
-            q (torch.Tensor): Query tensor. Shape should be [B, nHeads, Sq, D] in the default ``BNSD`` layout, and
-                [T, nHeads, D] in the packed ``TND`` layout, where ``T`` is the number of packed tokens.
-            k (torch.Tensor): Key tensor. Shape should be [B, nKvHeads, Skv, D] in the default ``BNSD`` layout, and
-                [T, nKvHeads, D] in the packed ``TND`` layout. ``nKvHeads`` may be smaller than ``nHeads`` for
-                grouped-query attention; the backend infers the group size from the shapes.
-            v (torch.Tensor): Value tensor. Shape should be [B, nKvHeads, Skv, D] in the default ``BNSD`` layout, and
-                [T, nKvHeads, D] in the packed ``TND`` layout, matching ``k``.
-            attention_mask (Optional[torch.Tensor], optional): Attention mask tensor. Shape should be [B, 1, Sq, Skv]. It is only accepted by the dense layouts, because the packed one delimits its sequences with ``cu_seqlens``. Defaults to None.
+            q (torch.Tensor): Query tensor of shape [B, nHeads, Sq, D]. Packed [T, nHeads, D] inputs go through
+                :meth:`attention_varlen` instead.
+            k (torch.Tensor): Key tensor of shape [B, nKvHeads, Skv, D]. ``nKvHeads`` may be smaller than ``nHeads``
+                for grouped-query attention; the backend infers the group size from the shapes. Packed
+                [T, nKvHeads, D] inputs go through :meth:`attention_varlen` instead.
+            v (torch.Tensor): Value tensor of shape [B, nKvHeads, Skv, D], matching ``k``.
+            attention_mask (Optional[torch.Tensor], optional): Attention mask tensor. Shape should be [B, 1, Sq, Skv].
             attention_mask_type (AttnMaskType, optional): Attention mask type. ``AttnMaskType.CAUSAL`` is also accepted without a mask, in which case the backend builds the causal window itself; pass ``CUSTOM`` for a full call that has no mask. Defaults to AttnMaskType.CUSTOM.
             cu_seqlens_q (Optional[torch.Tensor], optional): The cumulative sequence lengths
                 of the sequences in the batch, used to index into q.
@@ -502,12 +500,6 @@ class ColoAttention:
                 Shape should be [NUM_TOKENS]. Defaults to None.
             dropout_p (float, optional): Dropout probability. Defaults to 0.0.
             scale (Optional[float], optional): Scaling factor applied prior to softmax. Defaults to None.
-            qkv_layout (str, optional): Memory layout of ``q``, ``k`` and ``v``. ``BNSD`` is
-                ``[B, nHeads, S, D]``, ``BSND`` is ``[B, S, nHeads, D]`` and ``TND`` is the packed
-                ``[S, nHeads, D]`` whose sequence boundaries are given by ``cu_seqlens_q``/``cu_seqlens_kv``. Only the
-                NPU backend honours the non-default layouts; the CUDA backends raise ``NotImplementedError`` for
-                anything but the default. The tensors must already be contiguous in that layout, as re-ordering them
-                here is the copy this option exists to avoid. Defaults to "BNSD".
             backend (Optional[str]): None preserves the legacy dispatch and mask contract.
                 Explicit 'fa2', 'fa3', 'sdpa' and 'npu' never fall back; 'auto' selects a
                 supported backend before execution. New calls use is_causal and a
@@ -526,14 +518,15 @@ class ColoAttention:
                 for non-square causal requests; FA2/FA3 only support lower-right.
 
         Returns:
-            torch.Tensor: Output tensor. Shape should be [B, nHeads, Sq, D], or [S, nHeads, D] for the packed ``TND``
-            layout.
+            torch.Tensor: Output tensor of shape [B, nHeads, Sq, D].
         """
+        if "qkv_layout" in kwargs:
+            raise TypeError(
+                "qkv_layout has been removed; use dense BNSD inputs or attention_varlen for packed TND inputs"
+            )
         if backend is not None:
             if kwargs:
                 raise TypeError(f"Unexpected attention arguments: {', '.join(sorted(kwargs))}")
-            if qkv_layout != "BNSD":
-                raise ValueError("Explicit dense attention uses BNSD; use attention_varlen for packed TND inputs")
             if attention_mask_type != AttnMaskType.CUSTOM or any(
                 x is not None
                 for x in (
@@ -556,6 +549,11 @@ class ColoAttention:
                 backend,
                 is_causal,
                 causal_alignment,
+            )
+        if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+            raise ValueError(
+                "Legacy attention dispatch expects BNSD [B, nHeads, S, D] tensors; packed TND inputs go through "
+                "attention_varlen."
             )
         if is_causal or causal_alignment is not None:
             raise ValueError(
@@ -602,21 +600,11 @@ class ColoAttention:
                 )
 
         # kernel dispatch
-        if qkv_layout not in ("BNSD", "BSND", "TND"):
-            raise ValueError(
-                f"Unsupported qkv_layout {qkv_layout!r}; expected 'BNSD', 'BSND' (dense) or 'TND' (packed)."
-            )
-        # BNSD is [B, N, S, D], BSND is [B, S, N, D] and the packed TND is [S, N, D], so the sequence is the second to
-        # last dimension of the first, the third to last of the second and the first of the packed one.
-        sequence_dim = {"BNSD": -2, "BSND": -3, "TND": 0}[qkv_layout]
-        # A packed call has no dense mask at all, so its memory is bounded by one sequence rather than by the number
-        # of packed tokens. The caller already knows the maxima and passes them, which keeps this out of a device
-        # synchronisation on the packed lengths.
-        if qkv_layout == "TND" and max_seqlen_q is not None and max_seqlen_kv is not None:
-            s_q, s_kv = max_seqlen_q, max_seqlen_kv
-        else:
-            s_q = q.size(sequence_dim)
-            s_kv = v.size(sequence_dim)
+        # BNSD is [B, N, S, D], so the sequence is the second to last dimension. Packed inputs never reach this
+        # dispatch: they go through attention_varlen, which forwards host cumulative lengths instead of a layout
+        # keyword.
+        s_q = q.size(-2)
+        s_kv = v.size(-2)
         element_size = torch.tensor([], dtype=q.dtype).element_size()
         memory_size = s_q * s_kv * element_size
         mask_type = (
@@ -641,9 +629,6 @@ class ColoAttention:
             AttnMaskType.CAUSAL,
             AttnMaskType.PADDED_CAUSAL,
         )
-        # Only forward the layout when it is not the default, so that kernels registered through KernelLoader that
-        # predate this option keep working unchanged.
-        layout_kwargs = {} if qkv_layout == "BNSD" else {"qkv_layout": qkv_layout}
         return attn_func(
             q,
             k,
@@ -658,7 +643,6 @@ class ColoAttention:
             max_seqlen_kv=max_seqlen_kv,
             q_indices=q_indices,
             kv_indices=kv_indices,
-            **layout_kwargs,
         )
 
 

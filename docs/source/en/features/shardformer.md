@@ -353,8 +353,9 @@ World models can use `SegmentMaskSpec` to declare visibility between query and
 key segments. `segmented_attention` lowers full key unions and self-causal
 segments to packed calls. Each query retains one softmax over all visible keys.
 Batch-specific rectangular boolean masks use explicit dense attention.
-Cosmos3's AR/DM paths share the packed entry, and CloudRobo-WM supplies native
-HBridge and history masks to the same backend registry.
+Cosmos3's AR/DM paths share the packed entry. These primitives can also express
+HBridge and history visibility in multi-stream world models such as CloudRobo-WM;
+the corresponding model policy integration is outside this change.
 
 FA3 is optional and uses the `flash_attn_3` training API from
 [`54b044c8`](https://github.com/Dao-AILab/flash-attention/tree/54b044c8cf897dfcc2577a665559d1bfda0bfc80/hopper).

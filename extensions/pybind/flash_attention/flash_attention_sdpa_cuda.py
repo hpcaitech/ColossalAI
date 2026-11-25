@@ -45,14 +45,8 @@ class FlashAttentionSdpaCudaExtension(_Extension):
             max_seqlen_kv: Optional[int] = None,
             q_indices: Optional[torch.Tensor] = None,
             kv_indices: Optional[torch.Tensor] = None,
-            qkv_layout: str = "BNSD",
             causal_alignment: Optional[str] = None,
         ):
-            if qkv_layout != "BNSD":
-                raise NotImplementedError(
-                    f"The SDPA backend only accepts the BNSD layout, got qkv_layout={qkv_layout!r}. Transpose q, k "
-                    f"and v to [B, nHeads, S, D] before calling, or use the NPU backend, which accepts BSND as well."
-                )
             kwargs = {}
             if strict:
                 sq, sk = q.shape[2], k.shape[2]
