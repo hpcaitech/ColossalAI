@@ -2,6 +2,7 @@ from ._operation import all_to_all_comm
 from .attn import AttnMaskType, ColoAttention, RingAttention, get_pad_info
 from .dropout import DropoutForParallelInput, DropoutForReplicatedInput
 from .embedding import Embedding1D, PaddingEmbedding, VocabParallelEmbedding1D
+from .gated_delta_rule import chunked_gated_delta_rule, naive_gated_delta_rule
 from .linear import Linear1D_Col, Linear1D_Row, LinearWithGradAccum, PaddingLMHead, VocabParallelLMHead1D
 from .loss import cross_entropy_1d, dist_cross_entropy, dist_log_prob, dist_log_prob_1d
 from .normalization import FusedLayerNorm, FusedRMSNorm, LayerNorm, RMSNorm
@@ -61,6 +62,8 @@ __all__ = [
     "SegmentRule",
     "build_segment_mask",
     "naive_segment_attention",
+    "naive_gated_delta_rule",
+    "chunked_gated_delta_rule",
     "TwoWayPackedMeta",
     "build_two_way_kv_gather_index",
     "validate_two_way_varlen_limits",
