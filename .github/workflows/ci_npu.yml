@@ -1,9 +1,6 @@
 name: CI / Ascend 910B
 
 on:
-  pull_request:
-    branches: [npu/dev]
-    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       profile:
@@ -21,12 +18,7 @@ permissions:
 
 jobs:
   npu:
-    if: >-
-      github.event.repository.private &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.pull_request.draft == false &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)))
+    if: github.event.repository.private
     runs-on: [self-hosted, linux, ARM64, colossalai-npu-910b]
     timeout-minutes: 45
     env:

@@ -20,12 +20,23 @@ from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SMOKE_PROFILES = {
     "core": ("test_npu_bf16_step",),
     "gdn": ("test_npu_bf16_step", "test_npu_fla_gdn"),
 }
+
+
+def missing_cxx_for_gdn():
+    """Report why Triton-Ascend cannot start here, or None when a C++ compiler is available.
+
+    The Ascend Triton backend compiles a pybind11 extension while its driver initializes, so the
+    gdn profile needs a C++ toolchain. Hosts that only ship gcc fail inside the vendor driver;
+    the pinned CI image carries clang++ and the matching headers.
+    """
+    if os.environ.get("CC") or shutil.which("clang++") or shutil.which("g++"):
+        return None
+    return "Triton-Ascend builds its runtime extension with clang++, g++ or CC, and this environment has none"
 
 
 def _require_npus(devices):
@@ -77,12 +88,21 @@ def test_npu_bf16_step():
 
 
 def test_npu_fla_gdn(record_testsuite_property):
+    gap = missing_cxx_for_gdn()
+    assert gap is None, gap
     for package, expected in (("fla-core", "0.6.0"), ("triton-ascend", "3.6.0")):
         installed = version(package)
         record_testsuite_property(package, installed)
         assert installed == expected, f"Expected {package}=={expected}, found {installed}"
 
     torch, device = _device_zero()
+    import triton
+
+    # FLA catches target discovery errors and falls back before entering the kernel.
+    target = triton.runtime.driver.active.get_current_target()
+    record_testsuite_property("triton_backend", target.backend)
+    assert target.backend == "npu", f"Expected Triton NPU backend, got {target.backend!r}"
+
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
     generator = torch.Generator().manual_seed(0)

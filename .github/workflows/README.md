@@ -24,7 +24,34 @@ python -m tests.kit.run_npu_ci --smoke --profile gdn --output ../results/npu-gdn
 python -m tests.kit.run_npu_ci --devices 1 --output ../results/npu-selected -- tests/test_shardformer/test_npu_attention_args.py
 ```
 
-在有构建权限的 910B runner 上，从仓库根目录构建依赖镜像。基础镜像使用项目指定的 Python 3.12、CANN 9.1.0 和 torch-npu 2.13.0rc1，可用 `NPU_IMAGE` 指定内部镜像站的相同基座。构建成功后取本地镜像 ID。
+### 本机夜间批跑
+
+在已配置项目训练依赖及 CANN 环境的 910B2 主机，从含有模型用例的 checkout 运行。把三个环境变量设为该分支实际的 pytest 文件或节点 ID，同一模型有多组测试时可以重复对应参数。`--devices` 取本轮用例需要的卡数，`--pool` 可以限定允许使用的物理卡。
+
+```bash
+python -m tests.kit.run_npu_nightly --output-dir ../results/npu-nightly \
+  --lock ../npu-ci.lock --devices 2 --profile core \
+  --qwen3-moe "$QWEN3_MOE_TEST" --qwen3-5 "$QWEN35_DENSE_TEST" \
+  --qwen3-5-moe "$QWEN35_MOE_TEST"
+```
+
+`gdn` profile 需要 C++ 工具链：Triton-Ascend 的后端在初始化时会现场编译一个 pybind11 扩展，只认 `clang++`、`g++` 或 `CC`。正式镜像自带工具链和配套头文件；`BMS-JSMX-20260720-02` 的宿主只有 `gcc`，没有 `g++` 和 C++ 标准库头文件，装这些需要 root。所以在这台机器上，裸机夜跑用 `--profile core`，GDN 必须配 `--container` 跑固定镜像。缺工具链时入口不占卡、不取锁，直接以退出码 2 退让并在 `run.log` 写明原因。
+
+入口持有卡池共用的锁，间隔两秒读取两次 `npu-smi info`。两次均无计算进程、AICore 为零、健康正常且 HBM 占用不超过 4096 MB 的 910B2 才会被选中。这个显存阈值依据本机闲卡约 3.4 GiB 的常驻占用。设置了 `COLOSSAL_NPU_DEVICES` 或 `ASCEND_RT_VISIBLE_DEVICES` 时只在指定范围内选卡。卡数不足或锁被占用时记录原因，本次退出，由下次调度重试。
+
+每次会在输出目录下新建 `nightly-*`，保存卡状态、`run.log`、`junit.xml` 和 `summary.md`。模型测试运行后，`l1/` 下还会保留各自的 pytest 日志。退出码 0 表示冒烟和三个模型都通过，1 表示运行或测试失败，2 表示有未覆盖的用例或空闲卡不足。尚未接入的模型可省略其参数，汇总会标明缺少用例。
+
+需要定时运行时，可将下面一行加入负责调度的账号的 crontab。共用账号可能没有调度权限，`BMS-JSMX-20260720-02` 的 `devuser` 就同时被 `crontab` 和 `at` 拒绝，也没有可用的 `systemd --user`，这种情况需要由有权限的账号、系统级 `cron.d` 条目或常驻进程来触发。将示例绝对路径换成实际值；`npu-nightly.env` 是本机的 shell 配置，包含与交互运行相同的 CANN 初始化、PATH 和上述三个测试节点。示例使用调度主机的本地时间，每天 00:10 启动一轮。
+
+```cron
+10 0 * * * /bin/bash -c '. /path/to/npu-nightly.env && cd /path/to/colossalai-npu && exec /path/to/train-env/bin/python -B -m tests.kit.run_npu_nightly --output-dir /path/to/results/npu-nightly --lock /path/to/npu-ci.lock --devices 2 --profile core --qwen3-moe "$QWEN3_MOE_TEST" --qwen3-5 "$QWEN35_DENSE_TEST" --qwen3-5-moe "$QWEN35_MOE_TEST"'
+```
+
+正式镜像已在本机加载时，设置 `COLOSSAL_NPU_IMAGE` 为对应 profile 的完整镜像 ID，可在夜跑命令中加 `--container`，使用同一套选卡、批跑和汇总流程。手动容器冒烟和夜跑应使用同一个锁文件。
+
+### 构建镜像与手动 Actions
+
+在有构建权限的 ARM64 主机上，从仓库根目录构建依赖镜像。基础镜像使用项目指定的 Python 3.12、CANN 9.1.0 和 torch-npu 2.13.0rc1，可用 `NPU_IMAGE` 指定内部镜像站的相同基座。构建成功后取本地镜像 ID。
 
 ```bash
 docker build -f docker/torch213-npu/Dockerfile \
@@ -44,7 +71,7 @@ GDN 候选镜像在相同构建命令中增加 `--build-arg NPU_PROFILE=gdn`，�
 | `COLOSSAL_NPU_DEVICES` | 分给 CI 的物理卡号，以逗号分隔。一张卡即可跑默认冒烟。 |
 | `COLOSSAL_NPU_LOCK` | 这组卡共用的锁文件绝对路径，父目录须对 runner 可写。手动容器任务也使用同一把锁。 |
 
-同仓库受信协作者向 `npu/dev` 提交或更新可评审的 PR 会触发 core 冒烟，草稿转为可评审时也会触发。工作流进入默认分支后，也可以在 Actions 的 **CI / Ascend 910B** 选择自己的分支、`core` 或 `gdn`，按需填写一个 pytest 节点。Actions 保存运行日志和 JUnit XML。首次配置 runner 时，导出 `COLOSSAL_NPU_IMAGE`、`COLOSSAL_NPU_DEVICES`、`COLOSSAL_NPU_LOCK`，可用同一入口验证 core 流程。
+此工作流只接受私有仓库手动触发。工作流进入默认分支并有可接单的 runner 后，可在 Actions 的 **CI / Ascend 910B** 选择自己的分支、`core` 或 `gdn`，按需填写一个 pytest 节点。Actions 保存运行日志和 JUnit XML。首次配置 runner 时，导出 `COLOSSAL_NPU_IMAGE`、`COLOSSAL_NPU_DEVICES`、`COLOSSAL_NPU_LOCK`，可用同一入口验证 core 流程。
 
 ```bash
 bash .github/scripts/ci/run_npu_container.sh ../results/npu-first-run

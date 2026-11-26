@@ -18,6 +18,9 @@ ci_python=/tmp/ci-venv/bin/python
 export PATH="/tmp/ci-venv/bin:$PATH"
 BUILD_EXT=0 "$ci_python" -m pip install --no-deps --no-build-isolation -e .
 "$ci_python" -m tests.kit.run_npu_ci --devices "$devices" --output /ci-results/smoke --smoke --profile "$COLOSSAL_NPU_PROFILE"
-if (( $# )); then
+if [[ "${1:-}" == --qwen-l1 ]]; then
+    shift
+    "$ci_python" -m tests.kit.run_qwen_l1 --output-dir /ci-results/l1 "$@"
+elif (( $# )); then
     "$ci_python" -m tests.kit.run_npu_ci --devices "$devices" --output /ci-results/selected -- "$@"
 fi

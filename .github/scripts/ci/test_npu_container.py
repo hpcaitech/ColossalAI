@@ -9,7 +9,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 IMAGE = "sha256:" + "a" * 64
 CID = "c" * 64
 SCRIPT = Path(__file__).with_name("run_npu_container.sh")
@@ -56,7 +55,7 @@ class NPUContainerTests(unittest.TestCase):
         path.write_text(contents)
         path.chmod(0o755)
 
-    def launch(self, *selectors, results=None, **environment):
+    def launch(self, *selectors, results=None, pass_fds=(), **environment):
         self.calls.write_text("")
         env = dict(
             os.environ,
@@ -75,6 +74,7 @@ class NPUContainerTests(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=10,
+            pass_fds=pass_fds,
         )
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
         return result, calls
@@ -131,6 +131,26 @@ class NPUContainerTests(unittest.TestCase):
         self.assertEqual(calls, [])
         result, _ = self.launch()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_nightly_holds_pool_lock_through_container_and_propagates_partial_coverage(self):
+        with self.lock.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result, calls = self.launch(
+                "--qwen-l1",
+                "--qwen3-5",
+                "tests/dense.py::test_l1",
+                pass_fds=(lock.fileno(),),
+                COLOSSAL_NPU_POOL_FD=str(lock.fileno()),
+                CONTAINER_STATE="exited 2",
+            )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        create = next(call for call in calls if call[0] == "create")
+        self.assertEqual(create[-3:], ["--qwen-l1", "--qwen3-5", "tests/dense.py::test_l1"])
+        other = self.root / "another-pool"
+        with other.open("a") as different:
+            result, calls = self.launch(pass_fds=(different.fileno(),), COLOSSAL_NPU_POOL_FD=str(different.fileno()))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, [])
 
     def test_cleanup_after_test_or_attach_failure(self):
         for failure in ({"CONTAINER_STATE": "exited 5"}, {"ATTACH_EXIT": "7"}):

@@ -39,8 +39,16 @@ if [[ "$results$source_dir" == *','* || "$results$source_dir" == *$'\n'* ]]; the
     exit 2
 fi
 mkdir -p -- "$results"
-exec 9>>"$COLOSSAL_NPU_LOCK"
-flock -w 120 9 || { echo "Timed out waiting for the NPU CI device pool" >&2; exit 1; }
+# The nightly launcher holds this same lock from idle sampling through teardown.
+if [[ -n "${COLOSSAL_NPU_POOL_FD:-}" ]]; then
+    pool_fd=$COLOSSAL_NPU_POOL_FD
+    if ! [[ "$pool_fd" =~ ^[0-9]+$ && /proc/self/fd/$pool_fd -ef "$COLOSSAL_NPU_LOCK" ]]; then
+        echo "Inherited pool lock does not match COLOSSAL_NPU_LOCK" >&2; exit 2
+    fi
+else
+    exec {pool_fd}>>"$COLOSSAL_NPU_LOCK"
+fi
+flock -w 120 "$pool_fd" || { echo "Timed out waiting for the NPU CI device pool" >&2; exit 1; }
 image_id=$(docker image inspect --format '{{.Id}}' "$COLOSSAL_NPU_IMAGE")
 [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
 printf 'Image %s\nSmoke profile %s\nPhysical NPUs %s\n' "$image_id" "$profile" "$COLOSSAL_NPU_DEVICES"
@@ -77,4 +85,8 @@ docker create --cidfile "$control/cid" --pull=never --init \
 cid=$(cat "$control/cid")
 docker start --attach "$cid"
 status=$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$cid")
-if [[ "$status" != 'exited 0' ]]; then echo "NPU CI container: $status" >&2; exit 1; fi
+if [[ "$status" != 'exited 0' ]]; then
+    echo "NPU CI container: $status" >&2
+    if [[ "$status" =~ ^exited\ ([1-9][0-9]*)$ ]]; then exit "${BASH_REMATCH[1]}"; fi
+    exit 1
+fi
