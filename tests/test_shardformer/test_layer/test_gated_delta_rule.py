@@ -26,6 +26,7 @@ TINY_CHUNK = 4
 # 24 in chunks of 16 is one partial chunk; in chunks of 32, one padded chunk (the one-chunk branch of ``assoc``).
 RECTANGULAR = {"batch": 1, "heads": 2, "seq_len": 24, "key_dim": 8, "value_dim": 12}
 RECTANGULAR_CHUNKS = (16, 32)
+RECTANGULAR_PARTIAL_CHUNK = 16
 
 DIFFERENTIABLE = ("query", "key", "value", "g", "beta", "initial_state")
 
@@ -597,3 +598,55 @@ def test_against_flash_linear_attentions_own_implementation():
     # The control for the 1e-5 threshold: 1% off beta is a wrong recurrence, and fla has to see it.
     disturbed_out, _ = naive_gated_delta_rule(**_dial(inputs, beta=inputs["beta"] * 0.99), scale=scale)
     assert tensor_metrics(disturbed_out, their_out).rel_l2 > 1e-5
+
+
+def _transformers_torch_body():
+    module = importlib.import_module("transformers.models.qwen3_5.modeling_qwen3_5")
+    dispatched = getattr(module, "torch_chunk_gated_delta_rule", None)
+    if dispatched is None:
+        pytest.skip("this transformers build exports no torch_chunk_gated_delta_rule")
+    function = getattr(dispatched, "__wrapped__", None)
+    if function is None:
+        pytest.skip(f"torch_chunk_gated_delta_rule{inspect.signature(dispatched)} has no __wrapped__")
+    signature = inspect.signature(function)
+    required = ("query", "key", "value", "g", "beta", "chunk_size", "initial_state", "output_final_state")
+    missing = [name for name in required if name not in signature.parameters]
+    if missing:
+        pytest.skip(f"transformers' torch_chunk_gated_delta_rule{signature} has no {missing}")
+    return function
+
+
+def test_against_transformers_own_torch_body():
+    pytest.importorskip("transformers", reason="the cross-implementation check needs transformers")
+    reference = _transformers_torch_body()
+
+    inputs = _inputs(**RECTANGULAR, seed=5)
+    # By keyword for the same reason as above, against a different order: the sibling recurrent entry reaches fla's
+    # (q, k, v, g, gk, gv, beta, ...), where a positional beta lands in gk and returns without raising.
+    their_out, their_state = reference(**inputs, chunk_size=RECTANGULAR_PARTIAL_CHUNK)
+
+    assert their_out.shape == inputs["value"].shape
+    assert their_state.shape == inputs["initial_state"].shape
+    assert torch.isfinite(their_out).all() and torch.isfinite(their_state).all()
+    assert their_out.abs().max().item() > 1e-2, "the reference output is too small for a relative comparison"
+
+    our_out, our_state = naive_gated_delta_rule(**inputs)
+    chunked_out, chunked_state = chunked_gated_delta_rule(**inputs, chunk_size=RECTANGULAR_PARTIAL_CHUNK)
+    for name, ours in (
+        ("naive out", our_out),
+        ("naive state", our_state),
+        ("chunked out", chunked_out),
+        ("chunked state", chunked_state),
+    ):
+        theirs = their_state if name.endswith("state") else their_out
+        agreement = tensor_metrics(ours, theirs).rel_l2
+        assert agreement < 1e-5, f"{name} disagrees with transformers' torch body by {agreement:.3e}"
+
+    # The controls for that 1e-5: a 1% error in either gate has to be visible to the comparison.
+    for label, broken in (
+        ("beta", _dial(inputs, beta=inputs["beta"] * 0.99)),
+        ("g", _dial(inputs, g=inputs["g"] * 0.99)),
+    ):
+        disturbed, _ = naive_gated_delta_rule(**broken)
+        seen = tensor_metrics(disturbed, their_out).rel_l2
+        assert seen > 1e-5, f"a 1% error in {label} was invisible to the comparison ({seen:.3e})"
