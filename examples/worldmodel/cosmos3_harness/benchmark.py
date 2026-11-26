@@ -26,7 +26,7 @@ from colossalai.shardformer.layer.two_way_attn import TwoWayPackedMeta, _interle
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", default="naive", choices=("naive", "npu", "cuda"))
+    parser.add_argument("--backend", default="naive", choices=("auto", "naive", "npu", "cuda", "fa2", "fa3", "sdpa"))
     parser.add_argument("--device", default=None, help="Device override, e.g. cpu, cuda, npu.")
     parser.add_argument("--samples", type=int, nargs="+", default=[1, 2, 4, 8])
     parser.add_argument("--ar-len", type=int, default=512)
@@ -168,9 +168,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         },
         "cases": [],
     }
-    if args.backend != "naive" and device.type == "cpu":
+    if args.backend in ("npu", "cuda", "fa2", "fa3") and device.type == "cpu":
         report["status"] = "skipped-device"
-        report["note"] = "A fused backend needs its accelerator; the CPU reference is run with --backend naive."
+        report["note"] = "The selected fused backend needs its accelerator; use --backend naive, sdpa or auto on CPU."
     else:
         for repeat in range(args.repeats):
             rows = [_attention_case(args, sample_count, device) for sample_count in args.samples]

@@ -861,16 +861,15 @@ def test_activation_checkpointing_recomputes_with_the_same_pack_metadata():
         torch.testing.assert_close(actual.grad, reference.grad, rtol=1e-10, atol=1e-12)
 
 
-def test_processor_accepts_the_cuda_backend_label(monkeypatch):
-    monkeypatch.setattr(
-        "colossalai.shardformer.modeling.cosmos3._load_cuda_varlen_attention",
-        lambda: None,
-    )
+def test_processor_accepts_the_colo_backend_labels():
     processor = ColossalTwoWayAttnProcessor(backend="cuda")
     assert processor.backend == "cuda"
 
+    for backend in ("auto", "fa2", "fa3", "sdpa", "npu"):
+        assert ColossalTwoWayAttnProcessor(backend=backend).backend == backend
+
     with pytest.raises(ValueError, match="backend"):
-        ColossalTwoWayAttnProcessor(backend="sdpa")
+        ColossalTwoWayAttnProcessor(backend="flash")
 
 
 def _packed_real_model_reference(model, packs, device):
@@ -885,7 +884,7 @@ def _packed_real_model_reference(model, packs, device):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused CUDA backend needs a CUDA device")
 def test_real_model_packed_forward_with_the_cuda_backend_matches_stock_runs():
     device = torch.device("cuda", torch.cuda.current_device())
-    model = _tiny_cosmos3().to(device=device, dtype=torch.bfloat16)
+    model = _tiny_cosmos3().to(device=device)
     pack_a = _to_device(_single_sample_pack(n_text=3, frames=2, seed=11), device)
     pack_b = _to_device(_single_sample_pack(n_text=4, frames=3, seed=12, domain_id=1), device)
     references = _packed_real_model_reference(model, [pack_a, pack_b], device)

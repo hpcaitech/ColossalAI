@@ -20,7 +20,7 @@ import torch.distributed as dist
 from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selective_checkpoint_contexts
 
 from ..layer._operation import gather_forward_reducescatter_backward
-from ..layer.two_way_attn import TwoWayPackedMeta, _load_cuda_varlen_attention, two_way_flat_attention
+from ..layer.two_way_attn import TwoWayPackedMeta, two_way_flat_attention
 from ..layer.ulysses import head_to_sequence, sequence_to_head
 
 __all__ = [
@@ -39,6 +39,7 @@ __all__ = [
 
 _ATTENTION_CLS = "Cosmos3PackedMoTAttention"
 _DECODER_LAYER_CLS = "Cosmos3VLTextMoTDecoderLayer"
+_TWO_WAY_BACKENDS = ("naive", "cuda", "npu", "auto", "fa2", "fa3", "sdpa")
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -56,9 +57,9 @@ class ColossalTwoWayAttnProcessor:
     -- before the forward; without them the whole pack counts as one sample, the stock batch-size-one behaviour.
 
     Args:
-        backend (str, optional): ``"naive"`` for the PyTorch reference, ``"npu"`` for the Ascend fusion path or
-            ``"cuda"`` for PyTorch's native packed CUDA kernel. Defaults to ``"naive"`` so the processor also runs on
-            CPU.
+        backend (str, optional): ``"naive"`` for the PyTorch reference, or ``"auto"``/``"fa2"``/``"fa3"``/
+            ``"sdpa"``/``"npu"`` for the ``ColoAttention`` explicit backends. ``"cuda"`` is a legacy alias for
+            the ``ColoAttention`` CUDA ``auto`` path. Defaults to ``"naive"`` so the processor also runs on CPU.
         packed_meta (Optional[TwoWayPackedMeta], optional): Per-sample AR/DM lengths of the pack. When omitted, every
             forward is treated as a single sample whose lengths are read from the two input tensors.
         scale (Optional[float], optional): Softmax scale forwarded to the two-way kernel. Defaults to None.
@@ -77,13 +78,11 @@ class ColossalTwoWayAttnProcessor:
 
     @_attention_backend.setter
     def _attention_backend(self, value):
-        if value not in ("naive", "cuda", "npu"):
+        if value not in _TWO_WAY_BACKENDS:
             raise ValueError(
                 f"Cosmos 3 two-way attention does not support diffusers backend {value!r}; "
-                "choose 'naive', 'cuda' or 'npu' on the processor/policy."
+                f"choose one of {_TWO_WAY_BACKENDS} on the processor/policy."
             )
-        if value == "cuda":
-            _load_cuda_varlen_attention()
         self.backend = value
 
     _parallel_config = None
@@ -95,15 +94,11 @@ class ColossalTwoWayAttnProcessor:
         scale: Optional[float] = None,
         dropout_p: float = 0.0,
     ) -> None:
-        if backend not in ("naive", "npu", "cuda"):
-            raise ValueError(f"backend must be 'naive', 'npu' or 'cuda', got {backend!r}.")
+        if backend not in _TWO_WAY_BACKENDS:
+            raise ValueError(f"backend must be one of {_TWO_WAY_BACKENDS}, got {backend!r}.")
         self.backend = backend
         self.scale = scale
         self.dropout_p = dropout_p
-        # Warm the packed CUDA kernel here, not in the first forward: the loader imports through importlib, which
-        # torch.compile refuses to trace, and the processor is built before the model is compiled.
-        if backend == "cuda":
-            _load_cuda_varlen_attention()
         self.packed_meta: Optional[TwoWayPackedMeta] = None
         if packed_meta is not None:
             self.set_packed_meta(packed_meta)
@@ -243,7 +238,7 @@ class ColossalTwoWayCPAttnProcessor(ColossalTwoWayAttnProcessor):
     re-derivation from the shard.
 
     Args:
-        backend (str, optional): ``"naive"``, ``"npu"`` or ``"cuda"``, forwarded to the two-way kernel. Defaults to
+        backend (str, optional): one of ``_TWO_WAY_BACKENDS``, forwarded to the two-way kernel. Defaults to
             ``"naive"``.
         process_group (ProcessGroup, optional): The context parallel group. ``None`` is only valid on a single-rank
             world; the exchange is a no-op with a context parallel size of one. Defaults to None.
@@ -890,8 +885,8 @@ def _checkpointed_decoder_forward(self, und_seq, gen_seq, rotary_emb):
     return residual_und + mlp_und, residual_gen + mlp_gen
 
 
-# Dispatched op names that carry the attention output for the backends this policy runs on: PyTorch's native packed
-# CUDA kernel, Ascend's fused attention, and the SDPA reference used by the CPU test. Anything else is recomputed.
+# Dispatched op names that carry the attention output for the backends this policy runs on: the ColoAttention
+# flash/SDPA adapters, Ascend's fused attention, and the legacy native packed CUDA kernel. Anything else is recomputed.
 _ATTENTION_OP_PATTERNS = (
     "varlen_attn",
     "fmha",
