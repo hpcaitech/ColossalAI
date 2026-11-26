@@ -91,10 +91,38 @@ class NPUContainerTests(unittest.TestCase):
         self.assertEqual(create[-3:], ["2", *selectors])
         self.assertIn(f"type=bind,src={self.source},dst=/ci-source,readonly", create)
         self.assertIn(f"type=bind,src={self.results},dst=/ci-results", create)
-        self.assertIn("--pull=never", create)
+        # The resolved local image ID is what runs; see test_launcher_avoids_flags_newer_than_docker_18_09.
+        self.assertIn(IMAGE, create)
         self.assertIn("COLOSSAL_NPU_PROFILE=core", create)
         self.assertIn(["rm", "-f", CID], calls)
         self.assertFalse(list(self.root.glob(".npu-ci.*")))
+
+    def test_launcher_avoids_flags_newer_than_docker_18_09(self):
+        """The reserved 910B2 hosts ship Docker 18.09, so the launcher must stay inside that CLI.
+
+        --pull only reached docker create in 20.10, and 18.09 rejects an unknown flag before it
+        creates anything, so every NPU job on those hosts failed to start. The fake Docker here
+        accepts any argument, which is why the earlier suite passed while the real host could not
+        run a single container.
+        """
+        introduced_after = {
+            "--pull": "20.10",
+            "--cgroupns": "20.10",
+            "--platform": "19.03",
+            "--gpus": "19.03",
+            "--annotation": "25.0",
+        }
+        result, calls = self.launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(calls)
+        for call in calls:
+            for argument in call:
+                flag = argument.split("=", 1)[0]
+                self.assertNotIn(
+                    flag,
+                    introduced_after,
+                    f"docker {call[0]} passes {flag}, which Docker {introduced_after.get(flag)} introduced",
+                )
 
     def test_invalid_pool_and_mutable_image(self):
         for pool in ("", "4,4", "-1", "04", "0,", "4, 7"):

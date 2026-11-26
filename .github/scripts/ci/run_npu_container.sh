@@ -71,7 +71,9 @@ for path in /usr/local/dcmi /usr/local/bin/npu-smi /etc/ascend_install.info /etc
     if [[ -e "$path" ]]; then mounts+=(--mount "type=bind,src=$path,dst=$path,readonly"); fi
 done
 
-docker create --cidfile "$control/cid" --pull=never --init \
+# No --pull flag: it reached the CLI in Docker 20.10, and the reserved 910B2 hosts run 18.09.
+# The image_id gate above already pins this to a local image, which docker never resolves remotely.
+docker create --cidfile "$control/cid" --init \
     --user "$(id -u):$(id -g)" --security-opt=no-new-privileges \
     --network none --shm-size 8g --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
     --env HOME=/tmp/ci-home --env PYTHONDONTWRITEBYTECODE=1 \
