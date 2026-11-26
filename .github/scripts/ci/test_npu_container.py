@@ -124,6 +124,36 @@ class NPUContainerTests(unittest.TestCase):
                     f"docker {call[0]} passes {flag}, which Docker {introduced_after.get(flag)} introduced",
                 )
 
+    def test_seccomp_stays_on_the_daemon_profile_unless_a_host_opts_out(self):
+        """Only a host whose runc cannot load a filter should relax seccomp, and only explicitly.
+
+        BMS-JSMX-20260720-02 is such a host: its kernel returns errno 524 and docker create exits
+        125 for every container. Relaxing the profile there is the difference between CI running
+        and CI not running at all, but the default must stay confined for every other runner.
+        """
+        _, calls = self.launch()
+        create = next(call for call in calls if call[0] == "create")
+        self.assertNotIn("seccomp=unconfined", create)
+        self.assertIn("--security-opt=no-new-privileges", create)
+
+        _, calls = self.launch(COLOSSAL_NPU_SECCOMP="unconfined")
+        create = next(call for call in calls if call[0] == "create")
+        self.assertIn("seccomp=unconfined", create)
+        # The other limits must survive the opt-out.
+        self.assertIn("--security-opt=no-new-privileges", create)
+        self.assertIn("none", create)
+        self.assertIn(f"type=bind,src={self.source},dst=/ci-source,readonly", create)
+
+        profile = self.root / "profile.json"
+        profile.write_text("{}")
+        _, calls = self.launch(COLOSSAL_NPU_SECCOMP=str(profile))
+        create = next(call for call in calls if call[0] == "create")
+        self.assertIn(f"seccomp={profile}", create)
+
+        result, calls = self.launch(COLOSSAL_NPU_SECCOMP=str(self.root / "missing.json"))
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(calls, [])
+
     def test_invalid_pool_and_mutable_image(self):
         for pool in ("", "4,4", "-1", "04", "0,", "4, 7"):
             with self.subTest(pool=pool):

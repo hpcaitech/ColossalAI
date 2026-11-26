@@ -62,6 +62,8 @@ docker image inspect --format '{{.Id}}' colossalai-npu-ci:torch213
 
 `BMS-JSMX-20260720-02` 上的 Docker 是 **18.09.0（API 1.39）**，这决定了两件事。一是容器入口不能用更新版本才有的 flag：`--pull` 到 20.10 才进 `docker create`，而 18.09 遇到未知 flag 会在建容器之前就退出，等于这台机器上一个 NPU 作业都起不来。`test_npu_container.py` 里的 `test_launcher_avoids_flags_newer_than_docker_18_09` 守住这条，因为单元测试用的假 docker 来者不拒，光靠它发现不了。二是 `Dockerfile` 里的 `RUN --mount=type=bind` 属于 BuildKit 语法，18.09 的 BuildKit 只是 opt-in 且在本机尚未验证；若构建报语法错，改用较新的 ARM64 构建机，或把 wheel 缓存改成在同一个 `RUN` 内按锁文件里的固定 URL 和哈希取得（装完即删，不落层）。
 
+三是这台机器的 runc 无法把 seccomp 过滤器装进 5.10 内核，报 `unable to init seccomp: error loading seccomp filter into kernel: errno 524`，**每一个容器都在 `docker create` 阶段就以 125 退出**。实测对照：默认 profile 退出 125，加 `--security-opt seccomp=unconfined` 后退出 0，并能在容器内看到 `/dev/davinci0`、`torch.npu.is_available() == True`、完成一次 BF16 矩阵乘。因此容器入口支持 `COLOSSAL_NPU_SECCOMP`：留空则沿用守护进程的默认 profile（其他 runner 保持收紧），值为 `unconfined` 或一个可读的 profile 文件路径时才放宽，且只在需要的主机上设置。放宽的只有 seccomp 一项，其余限制照旧——非 root 用户、`no-new-privileges`、`--network none`、源码只读挂载。该变量与其他入参一起在取卡池锁之前校验，值非法时作业不会排队。
+
 `devuser` 通过 **`docker` 组**访问 root 守护进程，不需要 sudo。注意两点：该组成员等价于宿主 root，所以只用于本项目的构建和运行；`/var/lib/docker` 与工作区同在 `/dev/sda2`，而这台机器上另有多位同事的容器在跑。构建前务必先看 `df -h /` 和 `docker system df`，别把共用根分区写满。
 
 GDN 候选镜像在相同构建命令中增加 `--build-arg NPU_PROFILE=gdn`，并使用单独的镜像标签。它锁定群里验证的 FLA 和 Triton-Ascend 版本，保留供应商 wheel 与共用依赖之间的已知版本冲突记录。首次上卡时，将候选镜像 ID 赋给 `COLOSSAL_NPU_IMAGE`，并设 `COLOSSAL_NPU_PROFILE=gdn` 运行下方容器入口，检查输出的 `pip-check.txt` 和 GDN 的 JUnit 结果，再登记 Actions 变量。[镜像配方与依赖说明](../../docker/torch213-npu/README.md)

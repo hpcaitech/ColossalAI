@@ -19,6 +19,20 @@ if ! [[ "$COLOSSAL_NPU_DEVICES" =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]]; then
     echo "Invalid comma-separated physical NPU indices: $COLOSSAL_NPU_DEVICES" >&2
     exit 2
 fi
+# Keep the daemon's seccomp profile unless an operator opts out, so only a host that needs it
+# loosens the sandbox. BMS-JSMX-20260720-02 needs it: its runc cannot load a filter into the 5.10
+# kernel ("unable to init seccomp: errno 524"), so every docker create there fails at exit 125
+# until the profile is relaxed. The container keeps its other limits either way: a non-root user,
+# no-new-privileges, no network, and a read-only source bind. Validated here, with the other
+# inputs, so a bad value fails before this job queues for the device pool.
+seccomp=()
+if [[ -n "${COLOSSAL_NPU_SECCOMP:-}" ]]; then
+    if [[ "$COLOSSAL_NPU_SECCOMP" != unconfined && ! -r "$COLOSSAL_NPU_SECCOMP" ]]; then
+        echo "COLOSSAL_NPU_SECCOMP must be 'unconfined' or a readable profile path" >&2
+        exit 2
+    fi
+    seccomp=(--security-opt "seccomp=$COLOSSAL_NPU_SECCOMP")
+fi
 IFS=, read -ra cards <<< "$COLOSSAL_NPU_DEVICES"
 declare -A seen=()
 devices=()
@@ -74,7 +88,7 @@ done
 # No --pull flag: it reached the CLI in Docker 20.10, and the reserved 910B2 hosts run 18.09.
 # The image_id gate above already pins this to a local image, which docker never resolves remotely.
 docker create --cidfile "$control/cid" --init \
-    --user "$(id -u):$(id -g)" --security-opt=no-new-privileges \
+    --user "$(id -u):$(id -g)" --security-opt=no-new-privileges "${seccomp[@]}" \
     --network none --shm-size 8g --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
     --env HOME=/tmp/ci-home --env PYTHONDONTWRITEBYTECODE=1 \
     --env "COLOSSAL_NPU_PROFILE=$profile" \
