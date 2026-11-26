@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import platform
 import re
 import subprocess
@@ -127,9 +128,9 @@ def install_gdn(options, wheelhouse):
         pip(*options, "--only-binary=:all:", "-r", str(TRITON_LOCK), "-r", str(FLA_LOCK))
 
 
-def check_installed_dependencies(profile):
+def check_installed_dependencies(profile, report):
     result = pip("check", check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    (PROFILE / "pip-check.txt").write_text(result.stdout, encoding="utf-8")
+    report.write_text(result.stdout, encoding="utf-8")
     print(result.stdout, end="", flush=True)
     if result.returncode:
         conflicts = {line for line in result.stdout.splitlines() if line}
@@ -141,6 +142,8 @@ def check_installed_dependencies(profile):
 def install(packages, fla, index_url, profile, wheelhouse):
     if sys.platform != "linux" or platform.machine() != "aarch64" or sys.version_info[:2] != (3, 12):
         raise RuntimeError("The NPU dependency image requires Linux ARM64 and CPython 3.12")
+    if sys.prefix == sys.base_prefix or os.environ.get("PYTHONPATH"):
+        raise RuntimeError("Install from the training venv after sourcing train-env.sh")
     runtime = base_runtime()
     for name in ("torch", "torch-npu"):
         if not runtime.get(name, "").startswith("2.13."):
@@ -159,27 +162,23 @@ def install(packages, fla, index_url, profile, wheelhouse):
     )
     pip(*options, "--only-binary=:all:", "-r", str(SHARED_LOCK))
     pip(*options, "--no-binary=:all:", "--no-build-isolation", "-r", str(SOURCES_LOCK))
-    # Both Triton distributions share the triton import namespace.
-    for name in ("triton", "triton-ascend", *FLA_PINS):
-        if installed(name):
-            pip("uninstall", "--yes", name)
     if "torchvision" not in runtime:
         pip(*options, "--only-binary=:all:", "-r", str(VISION_LOCK))
     if profile == "gdn":
         install_gdn(options, wheelhouse)
         packages |= fla | {"triton-ascend": TRITON_VERSION}
+    elif any(installed(name) for name in (*FLA_PINS, "triton-ascend")):
+        raise RuntimeError("The core training environment unexpectedly exposes a GDN backend")
 
     expected_runtime = runtime if "torchvision" in runtime else runtime | VISION_PIN
     if base_runtime() != expected_runtime:
         raise RuntimeError("Installing NPU dependencies changed the Ascend base Torch packages")
-    for name, version in packages.items():
-        if metadata.version(name) != version:
-            raise RuntimeError(f"Expected {name}=={version}, found {metadata.version(name)}")
+    check_versions(packages)
     for distribution in metadata.distributions():
         name = re.sub(r"[-_.]+", "-", distribution.metadata["Name"]).lower()
         if name.startswith(("cuda-", "nvidia-")) or name in {"triton", "flash-attn", "apex"}:
             raise RuntimeError(f"Unexpected GPU-only distribution in the NPU image: {name}")
-    check_installed_dependencies(profile)
+    check_installed_dependencies(profile, PROFILE / "pip-check.txt")
     (PROFILE / "npu-profile").write_text(profile + "\n", encoding="utf-8")
     (PROFILE / "npu-runtime.json").write_text(json.dumps(runtime, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     with (PROFILE / "installed-packages.txt").open("w", encoding="utf-8") as inventory:
@@ -190,9 +189,18 @@ def install(packages, fla, index_url, profile, wheelhouse):
         )
 
 
+def check_versions(packages):
+    for name, version in packages.items():
+        actual = metadata.version(name)
+        if actual != version:
+            raise RuntimeError(f"Expected {name}=={version}, found {actual}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check-lock", action="store_true", help="Validate the source locks without installing")
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--check-lock", action="store_true", help="Validate the source locks without installing")
+    checks.add_argument("--check-runtime", type=Path, metavar="REPORT", help="Verify the running environment and save its pip check")
     parser.add_argument("--index-url", default="https://pypi.org/simple")
     parser.add_argument("--profile", choices=("core", "gdn"), default="core")
     parser.add_argument("--fla-wheelhouse", type=Path, default=PROFILE / "wheelhouse")
@@ -200,6 +208,15 @@ def main():
     packages, fla = validate_locks()
     if args.check_lock:
         print(f"NPU locks validated with {len(packages)} shared pins and {len(fla) + 1} GDN diagnostic pins")
+        return
+    if args.check_runtime is not None:
+        check_installed_dependencies(args.profile, args.check_runtime)
+        runtime = json.loads((PROFILE / "npu-runtime.json").read_text(encoding="utf-8"))
+        if "torchvision" not in runtime:
+            runtime.update(VISION_PIN)
+        if args.profile == "gdn":
+            packages |= fla | {"triton-ascend": TRITON_VERSION}
+        check_versions(packages | runtime)
         return
     install(packages, fla, args.index_url, args.profile, args.fla_wheelhouse)
 

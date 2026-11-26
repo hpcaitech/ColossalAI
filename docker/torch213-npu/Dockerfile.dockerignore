@@ -6,6 +6,7 @@
 !docker/torch213-npu/Dockerfile
 !docker/torch213-npu/Dockerfile.dockerignore
 !docker/torch213-npu/install.py
+!docker/torch213-npu/train-env.sh
 !docker/torch213-npu/requirements-shared.lock
 !docker/torch213-npu/requirements-sources.lock
 !docker/torch213-npu/requirements-fla.lock

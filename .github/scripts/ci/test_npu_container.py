@@ -154,6 +154,28 @@ class NPUContainerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(calls, [])
 
+    def test_init_defaults_on_and_can_be_dropped_for_a_daemon_without_docker_init(self):
+        """--init is right by default, but a daemon with no docker-init binary cannot accept it.
+
+        The openEuler 18.09 package on the reserved host ships no docker-init and offers none in
+        its repositories, so docker create there fails with 'exec: "docker-init": executable file
+        not found in $PATH' and no NPU job starts.
+        """
+        _, calls = self.launch()
+        create = next(call for call in calls if call[0] == "create")
+        self.assertIn("--init", create)
+
+        _, calls = self.launch(COLOSSAL_NPU_INIT="0")
+        create = next(call for call in calls if call[0] == "create")
+        self.assertNotIn("--init", create)
+        # Dropping the init process must not drop any other guard.
+        self.assertIn("--security-opt=no-new-privileges", create)
+        self.assertIn(f"type=bind,src={self.source},dst=/ci-source,readonly", create)
+
+        result, calls = self.launch(COLOSSAL_NPU_INIT="yes")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(calls, [])
+
     def test_invalid_pool_and_mutable_image(self):
         for pool in ("", "4,4", "-1", "04", "0,", "4, 7"):
             with self.subTest(pool=pool):

@@ -33,6 +33,18 @@ if [[ -n "${COLOSSAL_NPU_SECCOMP:-}" ]]; then
     fi
     seccomp=(--security-opt "seccomp=$COLOSSAL_NPU_SECCOMP")
 fi
+# --init needs a docker-init binary beside the daemon. The openEuler 18.09 package on
+# BMS-JSMX-20260720-02 ships none and none is available from its repositories, so docker create
+# fails there with 'exec: "docker-init": executable file not found in $PATH'. Keep the default on,
+# since reaping orphans is the right behaviour wherever the binary exists; a host without it sets
+# COLOSSAL_NPU_INIT=0. The container's PID 1 is the bash entry script, which reaps the pytest
+# processes it spawns itself, so this workload stays well behaved without it.
+init=(--init)
+case "${COLOSSAL_NPU_INIT:-1}" in
+    1) ;;
+    0) init=() ;;
+    *) echo "COLOSSAL_NPU_INIT must be 0 or 1" >&2; exit 2 ;;
+esac
 IFS=, read -ra cards <<< "$COLOSSAL_NPU_DEVICES"
 declare -A seen=()
 devices=()
@@ -87,7 +99,7 @@ done
 
 # No --pull flag: it reached the CLI in Docker 20.10, and the reserved 910B2 hosts run 18.09.
 # The image_id gate above already pins this to a local image, which docker never resolves remotely.
-docker create --cidfile "$control/cid" --init \
+docker create --cidfile "$control/cid" "${init[@]}" \
     --user "$(id -u):$(id -g)" --security-opt=no-new-privileges "${seccomp[@]}" \
     --network none --shm-size 8g --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
     --env HOME=/tmp/ci-home --env PYTHONDONTWRITEBYTECODE=1 \

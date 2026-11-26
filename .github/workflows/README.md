@@ -64,6 +64,10 @@ docker image inspect --format '{{.Id}}' colossalai-npu-ci:torch213
 
 三是这台机器的 runc 无法把 seccomp 过滤器装进 5.10 内核，报 `unable to init seccomp: error loading seccomp filter into kernel: errno 524`，**每一个容器都在 `docker create` 阶段就以 125 退出**。实测对照：默认 profile 退出 125，加 `--security-opt seccomp=unconfined` 后退出 0，并能在容器内看到 `/dev/davinci0`、`torch.npu.is_available() == True`、完成一次 BF16 矩阵乘。因此容器入口支持 `COLOSSAL_NPU_SECCOMP`：留空则沿用守护进程的默认 profile（其他 runner 保持收紧），值为 `unconfined` 或一个可读的 profile 文件路径时才放宽，且只在需要的主机上设置。放宽的只有 seccomp 一项，其余限制照旧——非 root 用户、`no-new-privileges`、`--network none`、源码只读挂载。该变量与其他入参一起在取卡池锁之前校验，值非法时作业不会排队。
 
+**这台机器上 `docker build` 走不通，镜像要用 `docker run` + `docker commit` 产出。** 上面那条 seccomp 放宽只对 `docker run` 有效：经典构建器虽然 CLI 接受 `--security-opt`，守护进程却直接拒绝（`The daemon on this platform does not support setting security options on build`）；`DOCKER_BUILDKIT=1` 也不行，它的执行器在**第一个 COPY 步**就撞同一个 `errno 524`。因此在换到可正常构建的 ARM64 主机之前，本机的产出方式是：以固定基座启动一个带 `seccomp=unconfined` 的容器，按 `Dockerfile` 的步骤顺序执行，再 `docker commit`。**`Dockerfile` 仍是唯一事实来源**——复刻时文件清单与 `sha256sum` 的顺序必须与配方一致，这样容器入口校验的 `npu-inputs.sha256` 不变；wheel 缓存用绑定挂载代替 `COPY`，绑定挂载不进可写层，等效于多阶段构建把它挡在发布层之外。
+
+**依赖来源。** 本机到 `pypi.org` 实测仅约 30 kB/s（14 MB 的 numpy 要 7 分 40 秒），直连 pypi 构建会超时。应把 `PIP_INDEX_URL` 指向本地 PEP 503 索引。另注意 `requirements-vision.lock` 用直接 https URL 钉 torchvision，pip 会无视 `--index-url` 去取该 URL，所以完全断网的构建会在这一步因 DNS 失败；其余 114 项共享锁已验证可完全离线解析。
+
 `devuser` 通过 **`docker` 组**访问 root 守护进程，不需要 sudo。注意两点：该组成员等价于宿主 root，所以只用于本项目的构建和运行；`/var/lib/docker` 与工作区同在 `/dev/sda2`，而这台机器上另有多位同事的容器在跑。构建前务必先看 `df -h /` 和 `docker system df`，别把共用根分区写满。
 
 GDN 候选镜像在相同构建命令中增加 `--build-arg NPU_PROFILE=gdn`，并使用单独的镜像标签。它锁定群里验证的 FLA 和 Triton-Ascend 版本，保留供应商 wheel 与共用依赖之间的已知版本冲突记录。首次上卡时，将候选镜像 ID 赋给 `COLOSSAL_NPU_IMAGE`，并设 `COLOSSAL_NPU_PROFILE=gdn` 运行下方容器入口，检查输出的 `pip-check.txt` 和 GDN 的 JUnit 结果，再登记 Actions 变量。[镜像配方与依赖说明](../../docker/torch213-npu/README.md)
