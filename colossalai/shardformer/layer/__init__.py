@@ -15,7 +15,14 @@ from .qkv_fused_linear import (
     GPT2FusedLinearConv1D_Col,
     GPT2FusedLinearConv1D_Row,
 )
-from .segmented_attn import SegmentMaskSpec, SegmentRule, build_segment_mask, naive_segment_attention
+from .segmented_attn import (
+    PackedAttentionLayout,
+    SegmentMaskSpec,
+    SegmentRule,
+    build_segment_mask,
+    naive_segment_attention,
+    segmented_attention,
+)
 from .two_way_attn import (
     TwoWayPackedMeta,
     build_two_way_kv_gather_index,
@@ -62,6 +69,8 @@ __all__ = [
     "SegmentRule",
     "build_segment_mask",
     "naive_segment_attention",
+    "segmented_attention",
+    "PackedAttentionLayout",
     "naive_gated_delta_rule",
     "chunked_gated_delta_rule",
     "TwoWayPackedMeta",
