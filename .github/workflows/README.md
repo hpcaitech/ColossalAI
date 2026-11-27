@@ -35,7 +35,11 @@ python -m tests.kit.run_npu_nightly --output-dir ../results/npu-nightly \
   --qwen3-5-moe "$QWEN35_MOE_TEST"
 ```
 
-`gdn` profile 需要 C++ 工具链：Triton-Ascend 的后端在初始化时会现场编译一个 pybind11 扩展，只认 `clang++`、`g++` 或 `CC`。正式镜像自带工具链和配套头文件；`BMS-JSMX-20260720-02` 的宿主只有 `gcc`，没有 `g++` 和 C++ 标准库头文件，装这些需要 root。所以在这台机器上，裸机夜跑用 `--profile core`，GDN 必须配 `--container` 跑固定镜像。缺工具链时入口不占卡、不取锁，直接以退出码 2 退让并在 `run.log` 写明原因。
+`gdn` profile 需要 C++ 工具链：Triton-Ascend 的后端在初始化时会现场编译一个 pybind11 扩展，只认 `clang++`、`g++` 或 `CC`。正式镜像自带工具链和配套头文件。缺工具链时入口不占卡、不取锁，直接以退出码 2 退让并在 `run.log` 写明原因。
+
+`BMS-JSMX-20260720-02` 的宿主在 2026-11-26 补装了 `gcc-c++` 与 `libstdc++-devel`，**因此这台机器上 `gdn` 现在裸机即可运行，不再必须配 `--container`**（在那之前宿主只有 `gcc`，GDN 只能跑在镜像里）。裸机跑 `gdn` 要让 `PYTHONPATH` 含 FLA 与 Triton-Ascend 所在的目录：该环境把它们装在一个 `--target` 叠加层里，而 CANN 的初始化脚本会 `unset PYTHONPATH`，所以叠加层必须在 source 之后再加回去。`core` 档刻意不挂该叠加层，以保持「无 FLA 环境」的语义。
+
+FLA 的分块大小取自 Unified Buffer 容量，而它在多数环境里 import 不到 `tbe.common.platform`（CANN 把它放在自己的 site-packages 下，且依赖 scipy），于是退到保守的 65536 字节——**910B2 的实际值是 196608**，见 CANN 自带的 `data/platform_config/Ascend910B2.ini`。FLA 的 `ASCEND_UB_CAPACITY_BITS` 以 **bit** 为单位，所以这台机器上设 `196608 * 8 = 1572864`。容器入口会把该变量转发进容器（容器环境是显式白名单，不设就等于没有）。换机器时先看 `torch_npu` 报的 SoC 名，再读对应的 `.ini`，不要照抄这个数。
 
 入口持有卡池共用的锁，间隔两秒读取两次 `npu-smi info`。两次均无计算进程、AICore 为零、健康正常且 HBM 占用不超过 4096 MB 的 910B2 才会被选中。这个显存阈值依据本机闲卡约 3.4 GiB 的常驻占用。设置了 `COLOSSAL_NPU_DEVICES` 或 `ASCEND_RT_VISIBLE_DEVICES` 时只在指定范围内选卡。卡数不足或锁被占用时记录原因，本次退出，由下次调度重试。
 
