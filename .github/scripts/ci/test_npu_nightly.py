@@ -2,6 +2,7 @@
 
 import fcntl
 import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -9,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests.kit import run_npu_nightly as nightly
+from tests.kit import run_qwen_l1 as batch
 
 
 def snapshot(card, compute=0, hbm=3430, health="OK", empty=True):
@@ -119,6 +121,39 @@ class NightlyTests(unittest.TestCase):
         (self.root / "smoke/junit.xml").write_text('<testsuite name="pytest"/>')
         self.assertEqual(nightly.finish(self.root, 0, ""), 1)
         self.assertIn("No smoke cases reported", (self.root / "summary.md").read_text())
+
+
+class CalibrationSelectionTests(unittest.TestCase):
+    """--include-calibration must not hand pytest a path this checkout does not have."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_a_suite_with_nothing_to_run_reports_why(self):
+        suite, seconds = batch.run_suite("qwen3_calibration", [], self.root, self.root, "Not in this checkout")
+        self.assertEqual(seconds, 0.0)
+        skipped = suite.find("testcase/skipped")
+        self.assertIsNotNone(skipped)
+        self.assertEqual(skipped.get("message"), "Not in this checkout")
+
+    def test_include_calibration_skips_instead_of_running_a_missing_file(self):
+        # The calibration suite only exists on the Qwen3 acceptance branch. On the CI branch the
+        # flag used to append the path anyway, so pytest exited 4 and the batch reported the
+        # opaque "No pytest cases reported" against a file nobody could find.
+        self.assertFalse((batch.REPO_ROOT / batch.CALIBRATION).is_file())
+        result = subprocess.run(
+            [sys.executable, "-B", str(batch.REPO_ROOT / "tests/kit/run_qwen_l1.py"),
+             "--output-dir", str(self.root), "--include-calibration"],
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        summary = next(self.root.glob("qwen-l1-*/summary.md")).read_text()
+        self.assertIn(f"Calibration suite not in this checkout: {batch.CALIBRATION}", summary)
+        self.assertIn("| qwen3_calibration | skipped |", summary)
+        # pytest must not have been started for it at all.
+        self.assertEqual(list(self.root.glob("qwen-l1-*/qwen3_calibration.log")), [])
 
 
 if __name__ == "__main__":

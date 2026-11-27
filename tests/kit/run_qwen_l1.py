@@ -11,6 +11,7 @@ from pathlib import Path
 
 BACKBONES = ("qwen3_moe", "qwen3_5", "qwen3_5_moe")
 CALIBRATION = "tests/test_booster/test_plugin/test_qwen3_l1.py"
+NO_SELECTOR = "No L1 pytest selector configured"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -19,10 +20,10 @@ def add_result(suite, kind, name, message):
     ET.SubElement(case, kind, message=message)
 
 
-def run_suite(name, selectors, output, scratch):
+def run_suite(name, selectors, output, scratch, missing=NO_SELECTOR):
     suite = ET.Element("testsuite", name=name)
     if not selectors:
-        add_result(suite, "skipped", "l1_suite", "No L1 pytest selector configured")
+        add_result(suite, "skipped", "l1_suite", missing)
         return suite, 0.0
 
     started = time.monotonic()
@@ -127,12 +128,24 @@ def main():
     output_root = args.output_dir.resolve()
     output_root.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="qwen-l1-", dir=output_root))
-    selections = [(name, getattr(args, name)) for name in BACKBONES]
+    selections = [(name, getattr(args, name), NO_SELECTOR) for name in BACKBONES]
     if args.include_calibration:
-        selections.append(("qwen3_calibration", [CALIBRATION]))
+        # The calibration suite is only on the Qwen3 acceptance branch, so a CI checkout that
+        # asks for it has nothing to run. Say which file is missing and let the run carry on with
+        # the backbones: pytest would otherwise exit 4 on the unreadable path and report nothing
+        # but "No pytest cases reported", and aborting here would cost the other suites too.
+        # The row stays "skipped", so a caller that grades coverage still refuses to report green.
+        if (REPO_ROOT / CALIBRATION).is_file():
+            selections.append(("qwen3_calibration", [CALIBRATION], NO_SELECTOR))
+        else:
+            selections.append(
+                ("qwen3_calibration", [], f"Calibration suite not in this checkout: {CALIBRATION}")
+            )
     with tempfile.TemporaryDirectory(prefix="pytest-", dir=os.environ.get("TMPDIR") or output) as directory:
         scratch = Path(directory)
-        results = [run_suite(name, selectors, output, scratch) for name, selectors in selections]
+        results = [
+            run_suite(name, selectors, output, scratch, missing) for name, selectors, missing in selections
+        ]
     status = write_reports(results, output)
     print(f"L1 reports: {output / 'summary.md'} and {output / 'junit.xml'}", flush=True)
     return status
