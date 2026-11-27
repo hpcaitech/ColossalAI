@@ -69,7 +69,9 @@ def test_model_zoo_entries_run_forward_backward():
 
     entries = model_zoo.get_sub_registry("transformers_qwen3_moe")
     assert set(entries) == {"transformers_qwen3_moe", "transformers_qwen3_moe_for_causal_lm"}
-    dense_entries = model_zoo.get_sub_registry("transformers_qwen3", exclude="transformers_qwen3_moe")
+    dense_entries = model_zoo.get_sub_registry(
+        "transformers_qwen3", exclude=["transformers_qwen3_moe", "transformers_qwen3_5"]
+    )
     assert all("qwen3_moe" not in name for name in dense_entries)
 
     for name, (model_fn, data_gen_fn, output_transform_fn, loss_fn, _) in entries.items():
