@@ -263,6 +263,16 @@ _POLICY_LIST = {
     "transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeForCausalLM": PolicyLocation(
         file_name="qwen3_moe", class_name="Qwen3MoeForCausalLMPolicy"
     ),
+    # Qwen3.5
+    "transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5TextModel": PolicyLocation(
+        file_name="qwen3_5", class_name="Qwen3_5TextModelPolicy"
+    ),
+    "transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5ForCausalLM": PolicyLocation(
+        file_name="qwen3_5", class_name="Qwen3_5ForCausalLMPolicy"
+    ),
+    "transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5ForConditionalGeneration": PolicyLocation(
+        file_name="qwen3_5", class_name="Qwen3_5ForConditionalGenerationPolicy"
+    ),
     # command
     "transformers.models.cohere.modeling_cohere.CohereModel": PolicyLocation(
         file_name="command", class_name="CommandModelPolicy"
