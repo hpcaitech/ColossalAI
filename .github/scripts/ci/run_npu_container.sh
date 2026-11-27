@@ -45,6 +45,20 @@ case "${COLOSSAL_NPU_INIT:-1}" in
     0) init=() ;;
     *) echo "COLOSSAL_NPU_INIT must be 0 or 1" >&2; exit 2 ;;
 esac
+
+# FLA reads its Unified Buffer size from tbe.common.platform, which is not installed in the
+# image, so it silently falls back to a conservative 65536 bytes -- a third of what a 910B2
+# actually has. The host knows its own SoC and can pass the real figure, but the environment
+# here is a deliberate allowlist, so forward this one name explicitly rather than leaking the
+# ambient environment into an otherwise hermetic container.
+ub=()
+if [[ -n "${ASCEND_UB_CAPACITY_BITS:-}" ]]; then
+    if [[ ! "$ASCEND_UB_CAPACITY_BITS" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ASCEND_UB_CAPACITY_BITS must be a positive integer number of bits" >&2
+        exit 2
+    fi
+    ub=(--env "ASCEND_UB_CAPACITY_BITS=$ASCEND_UB_CAPACITY_BITS")
+fi
 IFS=, read -ra cards <<< "$COLOSSAL_NPU_DEVICES"
 declare -A seen=()
 devices=()
@@ -105,7 +119,7 @@ docker create --cidfile "$control/cid" "${init[@]}" \
     --env HOME=/tmp/ci-home --env PYTHONDONTWRITEBYTECODE=1 \
     --env "COLOSSAL_NPU_PROFILE=$profile" \
     --env HF_HUB_OFFLINE=1 --env HF_DATASETS_OFFLINE=1 \
-    --env PIP_DISABLE_PIP_VERSION_CHECK=1 --env PIP_NO_INDEX=1 \
+    --env PIP_DISABLE_PIP_VERSION_CHECK=1 --env PIP_NO_INDEX=1 "${ub[@]}" \
     "${devices[@]}" "${mounts[@]}" \
     --mount "type=bind,src=$source_dir,dst=/ci-source,readonly" \
     --mount "type=bind,src=$results,dst=/ci-results" \

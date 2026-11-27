@@ -159,6 +159,27 @@ class NPUContainerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(calls, [])
 
+    def test_ub_capacity_is_forwarded_only_when_the_host_sets_a_positive_integer(self):
+        # FLA cannot read the Unified Buffer size inside the image and quietly settles for a
+        # third of a 910B2's, so the host passes the real figure. The container environment is
+        # an allowlist, so check the name crosses the boundary and nothing else comes with it.
+        _, calls = self.launch()
+        create = next(call for call in calls if call[0] == "create")
+        self.assertNotIn("ASCEND_UB_CAPACITY_BITS", " ".join(create))
+
+        _, calls = self.launch(ASCEND_UB_CAPACITY_BITS="1572864")
+        create = next(call for call in calls if call[0] == "create")
+        self.assertIn("ASCEND_UB_CAPACITY_BITS=1572864", create)
+
+        for bad in ("0", "-8", "196608 bytes", "1e6", ""):
+            result, calls = self.launch(ASCEND_UB_CAPACITY_BITS=bad)
+            if bad == "":
+                self.assertNotIn("ASCEND_UB_CAPACITY_BITS", " ".join(sum(calls, [])))
+                continue
+            self.assertEqual(result.returncode, 2, bad)
+            self.assertIn("positive integer", result.stderr)
+            self.assertEqual(calls, [])
+
     def test_init_defaults_on_and_can_be_dropped_for_a_daemon_without_docker_init(self):
         """--init is right by default, but a daemon with no docker-init binary cannot accept it.
 
