@@ -57,8 +57,13 @@ class NPUContainerTests(unittest.TestCase):
 
     def launch(self, *selectors, results=None, pass_fds=(), **environment):
         self.calls.write_text("")
+        # Drop every COLOSSAL_NPU_* name the host happens to export before setting the ones a
+        # case wants. The reserved 910B2 host has to set COLOSSAL_NPU_SECCOMP and
+        # COLOSSAL_NPU_INIT in the shell profile its runs are launched from, and inheriting
+        # those turned the two default-behaviour cases below red on exactly the machine the
+        # suite is meant to protect. A test should state the launcher's inputs, not inherit them.
         env = dict(
-            os.environ,
+            {k: v for k, v in os.environ.items() if not k.startswith("COLOSSAL_NPU_")},
             PATH=f"{self.root}:{os.environ['PATH']}",
             COLOSSAL_NPU_IMAGE=IMAGE,
             COLOSSAL_NPU_DEVICES="4,7",
