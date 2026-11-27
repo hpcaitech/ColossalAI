@@ -200,7 +200,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument("--check-lock", action="store_true", help="Validate the source locks without installing")
-    checks.add_argument("--check-runtime", type=Path, metavar="REPORT", help="Verify the running environment and save its pip check")
+    checks.add_argument(
+        "--check-runtime", type=Path, metavar="REPORT", help="Verify the running environment and save its pip check"
+    )
     parser.add_argument("--index-url", default="https://pypi.org/simple")
     parser.add_argument("--profile", choices=("core", "gdn"), default="core")
     parser.add_argument("--fla-wheelhouse", type=Path, default=PROFILE / "wheelhouse")

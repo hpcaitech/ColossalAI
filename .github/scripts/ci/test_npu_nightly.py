@@ -144,9 +144,17 @@ class CalibrationSelectionTests(unittest.TestCase):
         # opaque "No pytest cases reported" against a file nobody could find.
         self.assertFalse((batch.REPO_ROOT / batch.CALIBRATION).is_file())
         result = subprocess.run(
-            [sys.executable, "-B", str(batch.REPO_ROOT / "tests/kit/run_qwen_l1.py"),
-             "--output-dir", str(self.root), "--include-calibration"],
-            capture_output=True, text=True, timeout=120,
+            [
+                sys.executable,
+                "-B",
+                str(batch.REPO_ROOT / "tests/kit/run_qwen_l1.py"),
+                "--output-dir",
+                str(self.root),
+                "--include-calibration",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
         )
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         summary = next(self.root.glob("qwen-l1-*/summary.md")).read_text()

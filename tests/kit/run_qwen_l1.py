@@ -138,14 +138,10 @@ def main():
         if (REPO_ROOT / CALIBRATION).is_file():
             selections.append(("qwen3_calibration", [CALIBRATION], NO_SELECTOR))
         else:
-            selections.append(
-                ("qwen3_calibration", [], f"Calibration suite not in this checkout: {CALIBRATION}")
-            )
+            selections.append(("qwen3_calibration", [], f"Calibration suite not in this checkout: {CALIBRATION}"))
     with tempfile.TemporaryDirectory(prefix="pytest-", dir=os.environ.get("TMPDIR") or output) as directory:
         scratch = Path(directory)
-        results = [
-            run_suite(name, selectors, output, scratch, missing) for name, selectors, missing in selections
-        ]
+        results = [run_suite(name, selectors, output, scratch, missing) for name, selectors, missing in selections]
     status = write_reports(results, output)
     print(f"L1 reports: {output / 'summary.md'} and {output / 'junit.xml'}", flush=True)
     return status
