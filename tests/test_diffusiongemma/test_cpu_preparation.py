@@ -57,9 +57,9 @@ def test_native_policy_preserves_parameter_and_optimizer_identity(wrapped):
     assert all(parameter is original[name] for name, parameter in model.named_parameters())
     assert parameter_aliases(model) == aliases
     assert {id(p) for group in optimizer.param_groups for p in group["params"]} == {id(p) for p in model.parameters()}
-    from transformers.models.diffusion_gemma.modeling_diffusion_gemma import DiffusionGemmaTextExperts
+    from colossalai.shardformer.modeling.gemma4 import Gemma4GroupedExperts
 
-    assert all(isinstance(layer.experts, DiffusionGemmaTextExperts) for layer in wrapper.backbone.model.decoder.layers)
+    assert all(isinstance(layer.experts, Gemma4GroupedExperts) for layer in wrapper.backbone.model.decoder.layers)
     wrapper(**training_batch())["loss"].backward()
     assert all(p.grad is not None for p in wrapper.parameters() if p.requires_grad)
 

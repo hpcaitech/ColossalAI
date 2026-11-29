@@ -150,9 +150,8 @@ def test_cuda_long_padding_and_empty_canvas_have_finite_gradients(dtype):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_cuda_native_policy_preserves_parameter_identity(dtype):
-    from transformers.models.diffusion_gemma.modeling_diffusion_gemma import DiffusionGemmaTextExperts
-
     from colossalai.shardformer import ShardConfig, ShardFormer
+    from colossalai.shardformer.modeling.gemma4 import Gemma4GroupedExperts
     from colossalai.shardformer.policies.diffusion_gemma import DiffusionGemmaPolicy
 
     model = build(dtype)
@@ -162,6 +161,6 @@ def test_cuda_native_policy_preserves_parameter_identity(dtype):
     assert original.keys() == dict(model.named_parameters()).keys()
     assert all(parameter is original[name] for name, parameter in model.named_parameters())
     assert parameter_aliases(model) == aliases
-    assert all(isinstance(layer.experts, DiffusionGemmaTextExperts) for layer in model.backbone.model.decoder.layers)
+    assert all(isinstance(layer.experts, Gemma4GroupedExperts) for layer in model.backbone.model.decoder.layers)
     model(**batch_on_cuda())["loss"].backward()
     assert_gradients(model)
