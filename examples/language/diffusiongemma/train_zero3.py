@@ -41,10 +41,19 @@ def arguments():
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--checkpointing", action="store_true")
+    parser.add_argument(
+        "--expected-world-size",
+        type=int,
+        choices=[2, 8],
+        default=8,
+        help="Two ranks are permitted only for tiny entry debugging; real weights require eight",
+    )
     parser.add_argument("--save", action="store_true", help="Save a model/optimizer/RNG checkpoint after this run")
     args = parser.parse_args()
     if args.steps < (1 if args.resume else 3):
         parser.error("Use at least three initial optimizer steps, or one resumed step")
+    if not args.tiny and args.expected_world_size != 8:
+        parser.error("Real-weight smoke requires eight ranks")
     return args
 
 
@@ -103,8 +112,9 @@ def main():
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if subprocess.check_output(["git", "status", "--porcelain"], text=True).strip():
         raise RuntimeError("Smoke evidence requires committed clean source")
-    if int(os.environ.get("WORLD_SIZE", "1")) != 8:
-        raise ValueError("This smoke requires exactly eight allocated ranks")
+    if int(os.environ.get("WORLD_SIZE", "1")) != args.expected_world_size:
+        raise ValueError(f"Expose exactly {args.expected_world_size} allocated ranks")
+    torch.set_float32_matmul_precision("highest")
     colossalai.launch_from_torch(seed=args.seed)
     rank, world = dist.get_rank(), dist.get_world_size()
     device = torch.device("cuda", torch.cuda.current_device())
@@ -178,7 +188,7 @@ def main():
         assert parameter_aliases(model.unwrap()) == aliases
         manager = model.chunk_manager
         chunks = [c for group in manager.chunk_groups.values() for c in group if c.dtype == torch.bfloat16]
-        assert chunks and all(not c.keep_gathered and c.pg_size == 8 for c in chunks)
+        assert chunks and all(not c.keep_gathered and c.pg_size == world for c in chunks)
         masters = [c.paired_chunk for c in chunks]
         assert all(c is not None and c.dtype == torch.float32 for c in masters)
         assert sum(c.payload.numel() for c in masters) * world == sum(c.chunk_size for c in masters)
