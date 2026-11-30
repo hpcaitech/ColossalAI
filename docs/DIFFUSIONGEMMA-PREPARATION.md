@@ -101,7 +101,9 @@ python -m tests.kit.numerics.acceptance \
 The first entry also compares logits/component losses; its DP check uses the
 tool's output projection. The second selects only the scalar training loss,
 so equal-size microbatches test per-example objective gradients independently
-of logits projections. `TokenLoss` is deliberately absent because global token
+of logits projections. Each microbatch still receives the common tool's
+replayable scalar projection weight; this is a reduction diagnostic rather
+than an unweighted production training step. `TokenLoss` is deliberately absent because global token
 normalization changes this objective. Neither common resume report by itself
 proves custom sampler/real data cursor restoration; native per-rank tests cover
 RNG replay separately, and production data lifecycle integration is pending.

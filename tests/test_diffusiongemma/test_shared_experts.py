@@ -125,3 +125,40 @@ def test_numerics_projection_excludes_padding_and_has_finite_truth_gradients():
     for name, parameter in model.named_parameters():
         if parameter.requires_grad:
             assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), name
+
+
+def test_shared_policy_lazy_materialization_preserves_all_ties():
+    from colossalai.lazy import LazyInitContext
+
+    with LazyInitContext(default_device="cpu"):
+        model = diffusiongemma_reference()
+    aliases = parameter_aliases(model)
+    model, _ = ShardFormer(ShardConfig(enable_tensor_parallelism=False)).optimize(model)
+    LazyInitContext.materialize(model)
+    assert parameter_aliases(model) == aliases
+    model(**diffusiongemma_data())["loss"].backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters() if p.requires_grad)
+
+
+def test_shared_backbone_hf_readback_preserves_weights_and_aliases(tmp_path):
+    from transformers import DiffusionGemmaForBlockDiffusion
+
+    from colossalai.shardformer.modeling.diffusion_gemma import DiffusionGemmaTrainingModel, freeze_non_text
+    from tests.kit.model_zoo.transformers.diffusion_gemma import diffusiongemma_candidate
+    from tests.test_diffusiongemma.reference import official_per_example_loss
+
+    model = diffusiongemma_candidate().double().eval()
+    model.backbone.save_pretrained(tmp_path)
+    backbone = DiffusionGemmaForBlockDiffusion.from_pretrained(
+        tmp_path, dtype=torch.float64, attn_implementation="eager", experts_implementation="eager"
+    )
+    freeze_non_text(backbone)
+    loaded = DiffusionGemmaTrainingModel(backbone, official_per_example_loss).eval()
+    assert parameter_aliases(loaded) == parameter_aliases(model)
+    for name, parameter in model.state_dict().items():
+        torch.testing.assert_close(loaded.state_dict()[name], parameter, rtol=0, atol=0)
+    batch = diffusiongemma_data()
+    with torch.no_grad():
+        expected, actual = model(**batch), loaded(**batch)
+    for name in ("logits", "encoder_logits"):
+        torch.testing.assert_close(actual[name], expected[name], rtol=0, atol=0)

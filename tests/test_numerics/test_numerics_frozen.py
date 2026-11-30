@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 from torch import nn
 
@@ -56,3 +57,20 @@ def _worker(rank, world_size, port):
 
 def test_boosted_frozen_parameters_are_not_queried_in_gradient_store():
     spawn(_worker, 1)
+
+
+@pytest.mark.parametrize("frozen", ["none", "mixed", "all"])
+def test_fsdp_default_layout_supports_mixed_requires_grad(frozen):
+    from colossalai.booster.plugin import TorchFSDPPlugin
+
+    model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 2))
+    if frozen == "mixed":
+        model[0].requires_grad_(False)
+    elif frozen == "all":
+        model.requires_grad_(False)
+    plugin = TorchFSDPPlugin()
+    with patch("colossalai.booster.plugin.torch_fsdp_plugin.TorchFSDPModel") as wrap:
+        with patch.object(torch.cuda, "current_device", return_value=0):
+            plugin.configure(model)
+    assert wrap.call_args.kwargs.get("use_orig_params", False) is (frozen == "mixed")
+    assert "use_orig_params" not in plugin.fsdp_kwargs  # configure does not mutate reusable settings
