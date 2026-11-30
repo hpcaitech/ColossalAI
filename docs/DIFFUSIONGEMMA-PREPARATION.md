@@ -219,6 +219,12 @@ python -m pytest -q -rs tests/test_diffusiongemma/test_cuda_distributed.py \
 
 ## Remaining integration and acceptance gates
 
+The [example README](../examples/language/diffusiongemma/README.md#parameter-sharded-smoke-entry)
+describes the committed `train_zero3.py` entry. Its forced parameter sharding is
+a separate check from the common tiny numerical matrix: small default Gemini
+chunks may remain gathered. A successful common report alone does not prove
+eight-rank ZeRO-3, real-weight loading or training. Record these runs separately.
+
 1. Consolidate the categorical shared extension with the accepted 2D2 API.
    2C3 expert reuse is implemented; do not port the test reference into production.
 2. Confirm the selected-canvas preparation against official multi-canvas
