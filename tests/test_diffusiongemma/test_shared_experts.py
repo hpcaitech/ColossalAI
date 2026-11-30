@@ -45,6 +45,11 @@ def test_shared_cpu_reference_gradients_and_updates(checkpoint):
     batch = diffusiongemma_data()
     optimizers = [torch.optim.AdamW(model.parameters(), lr=1e-3) for model in (reference, candidate)]
     aliases = parameter_aliases(reference)
+    # Native and dispatched CPU experts backpropagate through different token
+    # reduction orders. The observed FP64 relative L2 gradient difference is
+    # 8.5e-17; require a bound derived from 64 FP64 rounding spacings, with no
+    # absolute floor for small gradients. The common L2 judge is unchanged.
+    relative_bound = 64 * torch.finfo(torch.float64).eps
     for _ in range(3):
         outputs = []
         for model, optimizer in zip((reference, candidate), optimizers):
@@ -58,14 +63,18 @@ def test_shared_cpu_reference_gradients_and_updates(checkpoint):
             assert actual_name == name
             if expected.requires_grad:
                 assert expected.grad is not None and actual.grad is not None, name
-                torch.testing.assert_close(actual.grad, expected.grad, rtol=0, atol=0, msg=name)
+                assert torch.isfinite(actual.grad).all() and torch.isfinite(expected.grad).all(), name
+                error = (actual.grad - expected.grad).norm()
+                norm = expected.grad.norm()
+                assert error <= relative_bound * norm, (name, error.item(), norm.item())
             else:
                 assert expected.grad is actual.grad is None
         for optimizer in optimizers:
             optimizer.step()
         assert parameter_aliases(candidate) == aliases
         for name, expected in reference.state_dict().items():
-            torch.testing.assert_close(candidate.state_dict()[name], expected, rtol=0, atol=0, msg=name)
+            actual = candidate.state_dict()[name]
+            assert (actual - expected).norm() <= relative_bound * expected.norm(), name
 
 
 def test_numerics_entry_has_independent_experts_and_complete_ties():
@@ -94,3 +103,25 @@ def test_numerics_entry_has_independent_experts_and_complete_ties():
         assert torch.equal(state, torch.get_rng_state())
         for name in ("logits", "encoder_logits", "loss"):
             torch.testing.assert_close(actual[name], expected[name], rtol=1e-6, atol=1e-6)
+
+
+def test_numerics_projection_excludes_padding_and_has_finite_truth_gradients():
+    from tests.kit.model_zoo.transformers.diffusion_gemma import diffusiongemma_output
+    from tests.kit.numerics.capture.utils import upstream_loss
+    from tests.kit.numerics.compare import flatten_tensors
+
+    torch.manual_seed(0)
+    model = diffusiongemma_reference().double()
+    batch = diffusiongemma_data()
+    raw = model(**batch)
+    raw["encoder_logits"].retain_grad()
+    raw["logits"].retain_grad()
+    output = diffusiongemma_output(raw)
+    upstream_loss(flatten_tensors(output, "out"), 0).backward()
+    assert torch.count_nonzero(raw["encoder_logits"].grad[~batch["valid_mask"]]) == 0
+    assert torch.count_nonzero(raw["logits"].grad[~batch["canvas_mask"]]) == 0
+    assert torch.count_nonzero(raw["encoder_logits"].grad[batch["valid_mask"]]) > 0
+    assert torch.count_nonzero(raw["logits"].grad[batch["canvas_mask"]]) > 0
+    for name, parameter in model.named_parameters():
+        if parameter.requires_grad:
+            assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), name

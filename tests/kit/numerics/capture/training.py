@@ -252,7 +252,10 @@ def run_boosted(
             if step == 0:
                 if gradients_after_backward:
                     named = list(inner.named_parameters())
-                    grads = {n: get_grad(p) for n, p in named}
+                    # ZeRO registers only trainable parameters in its gradient
+                    # store. Asking it for a frozen vision parameter raises a
+                    # KeyError rather than returning None.
+                    grads = {n: get_grad(p) for n, p in named if p.requires_grad}
                     missing = _missing_grads(named, get_grad, s, mapped=False)
                 else:
                     grads = {}

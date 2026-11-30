@@ -43,7 +43,17 @@ def diffusiongemma_data():
 
 
 def diffusiongemma_output(output):
-    return {name: output[name] for name in ("logits", "encoder_logits", "decoder_loss", "encoder_loss", "loss")}
+    # Padding logits have no training target. A random projection through those
+    # rows trains the all-zero PAD embedding through repeated FP32 RMSNorms,
+    # producing an overflowing gradient even for the native FP64 reference.
+    # Compare every valid logit and both real loss components instead.
+    return dict(
+        logits=torch.where(output["canvas_valid_mask"][..., None], output["logits"], 0),
+        encoder_logits=torch.where(output["encoder_valid_mask"][..., None], output["encoder_logits"], 0),
+        decoder_loss=output["decoder_loss"],
+        encoder_loss=output["encoder_loss"],
+        loss=output["loss"],
+    )
 
 
 def diffusiongemma_loss(output):

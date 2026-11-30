@@ -19,6 +19,7 @@ TESTS=(
     tests/test_moe/test_ep_moe_layer_vs_hf.py
     tests/test_moe/test_grad_sync_plan.py
     tests/test_numerics/test_numerics_core.py
+    tests/test_numerics/test_numerics_frozen.py
     tests/test_model_zoo/test_gemma4.py
     tests/test_diffusiongemma
     tests/test_model_zoo/test_gemma4_moe.py

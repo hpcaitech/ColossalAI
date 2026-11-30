@@ -1,12 +1,13 @@
-# DiffusionGemma CPU preparation
+# DiffusionGemma training integration
 
-This is the CPU preparation for phase-two task 2C4, based on main
-`14d1c15147564603d4564198f38af1ea3c42be92`. It is not a declaration that
-DiffusionGemma L1/L2 or eight-GPU training has passed.
+Phase-two task 2C4 now integrates the merged 2C3 shared Gemma experts from
+main `da3df39e66ed7053cc9e7dc89f4f1b3990acbfe0`. Runtime results belong
+to their exact tested commits; registration alone does not establish L2 or
+eight-GPU real-weight training acceptance.
 
 ## Implemented boundary
 
-`examples/language/diffusiongemma/training.py` accepts an already selected,
+`colossalai/shardformer/modeling/diffusion_gemma.py` accepts an already selected,
 corrupted canvas, clean encoder tokens, explicit labels/masks and a
 self-conditioning decision per example. It performs clean encoding, a detached
 first decoder pass, a trainable second decoder pass and a separate encoder AR
@@ -19,11 +20,13 @@ clean targets. It is not an optimized long-sequence cache or a complete port of
 Google's multi-canvas JAX data pipeline. Vision modules remain native and must
 be explicitly frozen using `freeze_non_text(backbone)`.
 
-`DiffusionGemmaPolicy` reuses the Gemma native-kernel/TP=1 restrictions. Native
-HF top-level classes have automatic policy lookup; the example training wrapper
-can be passed with an explicit `DiffusionGemmaPolicy()`. Experts remain HF native
-until the 2C3 implementation is merged and adapted with encoder/decoder aliases
-preserved. This policy does not replace expert kernels or claim grouped GEMM.
+`DiffusionGemmaPolicy` reuses the Gemma native-kernel/TP=1 restrictions.
+Native HF top-level classes and the library training wrapper have automatic
+policy lookup. Explicit DiffusionGemma expert matching reuses the merged
+`Gemma4GroupedExperts`, shared dispatcher/grouped GEMM and native Gemma combine
+order. Replacements preserve Parameter identities, state_dict keys and the
+encoder/decoder aliases; EP remains 1. The example's original training module
+reexports the library adapter for compatibility.
 
 ## Shared objective contract for 2D2
 
@@ -54,11 +57,54 @@ Before production integration, 2D2 must expose or confirm:
   serializable per rank.
 
 The current [2D2 PR #6569](https://github.com/hpcaitech/ColossalAI/pull/6569)
-at `ac4030ecc9c46a1c60e483297905a42866520bad` provides masked LLaDA/LLaDA2
+at `bb389bba526c27d630b5247d3c6a4940204792b6` (OPEN on 2026-11-30) provides masked LLaDA/LLaDA2
 objectives. It does not yet establish this complete DiffusionGemma contract.
 `tests/test_diffusiongemma/reference.py` contains **test-only** formulas and
 draws; importing it into a production trainer is not a supported integration.
 No messages or interface agreement with the owner are implied by this document.
+
+## Categorical shared extension candidate
+
+`colossalai.nn.diffusion_categorical` supplies the missing general-purpose
+candidate APIs without importing the still-open 2D2 branch:
+
+- `sample_categorical_tokens(..., vocab_size=..., target_mask=...)` uses a
+  uniform vocabulary draw and linear keep schedule. Explicit timestep/keep/noise
+  draws consume no RNG; a supplied Generator can be saved/restored per rank.
+  The returned corruption event may leave the same ID and never defines the
+  supervision mask. Random times avoid endpoints; explicit replay permits them.
+- `categorical_diffusion_loss(logits, labels, valid_mask)` returns a vector of
+  per-example unweighted CE, including differentiable zero for empty targets.
+  FP16/BF16 accumulation is FP32, and FP64 is retained for truth checks.
+
+These are candidate extensions pending API consolidation with the 2D2 owner,
+not evidence that 2D2 has merged or the complete official pipeline is ported.
+The separate filename avoids collision with its open masked-diffusion files.
+
+## Common numerical runner
+
+The entry `transformers_diffusiongemma_for_block_diffusion` compares shared
+experts/shared CE against native HF eager experts and an independently written
+logsumexp CE. It declares every actual encoder/decoder/LM-head parameter alias,
+router diagnostics and non-reentrant GC. Random draws happen in data generation.
+
+```bash
+python -m tests.kit.numerics.acceptance \
+  --entry transformers_diffusiongemma_for_block_diffusion \
+  --checks blank_control,independent_impl,data_parallel,resume \
+  --out diffusiongemma-tiny.json
+python -m tests.kit.numerics.acceptance \
+  --entry transformers_diffusiongemma_training_loss \
+  --checks data_parallel --out diffusiongemma-training-loss-dp.json
+```
+
+The first entry also compares logits/component losses; its DP check uses the
+tool's output projection. The second selects only the scalar training loss,
+so equal-size microbatches test per-example objective gradients independently
+of logits projections. `TokenLoss` is deliberately absent because global token
+normalization changes this objective. Neither common resume report by itself
+proves custom sampler/real data cursor restoration; native per-rank tests cover
+RNG replay separately, and production data lifecycle integration is pending.
 
 ## Pinned reference and hazards
 
@@ -137,7 +183,8 @@ checks the existing native-HF selected-canvas adapter on FP32/BF16 CUDA:
 three optimizer steps with GC/self-conditioning on/off, exact GC gradient
 replay, cache visibility and gradients, padding/empty targets and TP=1 policy
 identity. It uses the explicitly test-only objective and native eager experts.
-This bounded baseline probe can run before the shared dependencies merge; it
+Most cases retain native HF experts; the policy case now exercises shared
+experts. This bounded structural probe
 does not establish shared-candidate L2 acceptance or production readiness.
 
 Run only on allocated, idle devices in the maintained image, for example:
@@ -168,13 +215,13 @@ python -m pytest -q -rs tests/test_diffusiongemma/test_cuda_distributed.py \
 
 ## Remaining integration and acceptance gates
 
-1. Merge and fix the accepted shared objectives and 2C3 dependency; reuse the
-   actual merged APIs. Do not port the test reference into production.
+1. Consolidate the categorical shared extension with the accepted 2D2 API.
+   2C3 expert reuse is implemented; do not port the test reference into production.
 2. Confirm the selected-canvas preparation against official multi-canvas
    masking/cache/position semantics and real tokenizer/template examples.
-3. Register candidate and independent native HF factories with the common
-   numerics tool; enumerate **all** ties. Preserve the per-example objective;
-   do not blindly apply `data_parallel_tokens` and global token normalization.
+3. Complete final-commit common numerical acceptance for both registered
+   entries, preserving all ties and the per-example objective. Do not apply
+   `data_parallel_tokens` or global token normalization to this loss.
 4. Run final CPU regression, then CUDA L1 and the required single/two-GPU L2
    matrix including low precision, CPU offload and strict resume.
 5. Only after L2, run eight-GPU tiny Gemini preflight, then the actual 26B
@@ -182,7 +229,6 @@ python -m pytest -q -rs tests/test_diffusiongemma/test_cuda_distributed.py \
    steps and save/resume plus one further step. Actual resource checks,
    distributed initialization/loading and memory bounds are separate gates.
 
-No final numerics JSON is published by this preparation suite, because it does
-not constitute shared-candidate L2 acceptance. Publish that report through the
-existing common runner after integration, under
+Publish only validated final-commit reports through the existing common runner,
+with their exact scope and remaining gates, under
 `/mnt/beegfs/ColossalAI/shared-results/numerics/2C/<entry>/`.

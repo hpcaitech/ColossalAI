@@ -152,6 +152,8 @@ class DiffusionGemmaTrainingModel(nn.Module):
             decoder_loss=decoder_loss,
             encoder_loss=encoder_loss,
             first_pass_logits=first,
+            encoder_valid_mask=valid_mask,
+            canvas_valid_mask=canvas_mask,
         )
 
     def _validate(self, clean, valid, prefix, noisy, labels, mask, enc_labels, enc_mask, sc):
