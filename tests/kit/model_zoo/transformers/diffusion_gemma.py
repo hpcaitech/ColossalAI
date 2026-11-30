@@ -94,6 +94,9 @@ if DiffusionGemmaForBlockDiffusion is not None:
                 prepare_fn=diffusiongemma_prepare,
                 tied_params=_ties,
                 routers=Routers(select=diffusiongemma_router, top_k=2),
+                # Native/plugin FP16 overflowed at 65536; both independent
+                # DDP and Gemini three-step probes passed at 1024.
+                fp16_loss_scale=1024.0,
                 # No TokenLoss: this model's objective is per-example, not
                 # globally normalized by tokens. DP is also checked directly.
             ),

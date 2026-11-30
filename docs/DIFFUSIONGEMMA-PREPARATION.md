@@ -87,6 +87,11 @@ The entry `transformers_diffusiongemma_for_block_diffusion` compares shared
 experts/shared CE against native HF eager experts and an independently written
 logsumexp CE. It declares every actual encoder/decoder/LM-head parameter alias,
 router diagnostics and non-reentrant GC. Random draws happen in data generation.
+FP16 uses the explicitly calibrated initial scale 1024 equally for reference
+and candidate; the native/plugin default 65536 overflowed in DDP/Gemini probes.
+Overflow or skipped steps still fail. FSDP's default single flat unit preserves
+original parameters when frozen vision and trainable text parameters are mixed;
+fully trainable models retain the existing flat-parameter behavior.
 
 ```bash
 python -m tests.kit.numerics.acceptance \
