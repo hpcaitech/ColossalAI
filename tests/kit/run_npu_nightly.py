@@ -3,54 +3,17 @@
 import argparse
 import fcntl
 import os
-import re
 import socket
 import subprocess
 import sys
 import tempfile
-import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .npu_devices import card_pool, choose_cards
 from .run_npu_ci import missing_cxx_for_gdn
 from .run_qwen_l1 import BACKBONES, REPO_ROOT, add_result, write_reports
-
-
-def idle_cards(snapshot):
-    """Recognize the 910B2 npu-smi table and require an explicit empty process list."""
-    quiet = set(re.findall(r"No running processes found in NPU (\d+)\b", snapshot))
-    rows = re.findall(
-        r"^\|\s*(\d+)\s+910B2\s*\|\s*OK\s*\|[^\n]*\n"
-        r"\|\s*\d+\s*\|[^|]+\|\s*(\d+)\s+\d+\s*/\s*\d+\s+(\d+)\s*/\s*\d+\s*\|",
-        snapshot,
-        re.MULTILINE,
-    )
-    # Idle 64 GiB boards on this host retain about 3.4 GiB of driver memory.
-    return {int(card) for card, compute, hbm in rows if card in quiet and int(compute) == 0 and int(hbm) <= 4096}
-
-
-def card_pool(value):
-    if value == "auto":
-        return None
-    if not re.fullmatch(r"(0|[1-9]\d*)(,(0|[1-9]\d*))*", value):
-        raise ValueError(f"Expected auto or comma-separated physical NPU indices, got {value!r}")
-    return set(map(int, value.split(",")))
-
-
-def choose_cards(run, pool, count):
-    samples = []
-    for index in (1, 2):
-        output = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=30)
-        (run / f"npu-before-{index}.txt").write_text(output.stdout + output.stderr)
-        output.check_returncode()
-        samples.append(idle_cards(output.stdout))
-        if index == 1:
-            time.sleep(2)
-    available = samples[0] & samples[1]
-    if pool is not None:
-        available &= pool
-    return sorted(available)[:count]
 
 
 def run_suites(args, run, cards, selectors, lock, log, scratch):

@@ -13,12 +13,6 @@ from tests.kit import run_npu_nightly as nightly
 from tests.kit import run_qwen_l1 as batch
 
 
-def snapshot(card, compute=0, hbm=3430, health="OK", empty=True):
-    return f"| {card} 910B2 | {health} | 100 38 0 / 0 |\n" f"| 0 | 0000:C1:00.0 | {compute} 0 / 0 {hbm} / 65536 |\n" + (
-        f"| No running processes found in NPU {card} |\n" if empty else ""
-    )
-
-
 class NightlyTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -27,22 +21,6 @@ class NightlyTests(unittest.TestCase):
         self.lock = self.root / "pool.lock"
         self.output = self.root / "runs"
         self.argv = ["nightly", "--output-dir", str(self.output), "--lock", str(self.lock)]
-
-    def test_two_snapshots_must_agree_on_health_utilization_memory_and_processes(self):
-        first = "".join(snapshot(i) for i in range(6))
-        second = (
-            snapshot(0, compute=1)
-            + snapshot(1, hbm=8192)
-            + snapshot(2, health="Warning")
-            + snapshot(3, empty=False)
-            + snapshot(4)
-            + snapshot(5)
-            + snapshot(6)
-        )
-        samples = [subprocess.CompletedProcess([], 0, stdout=s, stderr="") for s in (first, second)]
-        with patch.object(nightly.subprocess, "run", side_effect=samples), patch.object(nightly.time, "sleep"):
-            self.assertEqual(nightly.choose_cards(self.root, {0, 1, 2, 3, 4, 6}, 2), [4])
-        self.assertEqual((self.root / "npu-before-2.txt").read_text(), second)
 
     def test_busy_lock_defers_without_accessing_npus(self):
         with (
