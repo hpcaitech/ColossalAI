@@ -57,6 +57,26 @@ class GroupedMMExperts:
 
     @staticmethod
     def _mlp(tokens: Tensor, counts: Tensor, gate_up_proj: Tensor, down_proj: Tensor, act_fn: ActFn) -> Tensor:
+        from colossalai.tensor.colo_parameter import ColoParameter
+        from colossalai.tensor.param_op_hook import ColoParamOpHookManager
+
+        params = [weight for weight in (gate_up_proj, down_proj) if isinstance(weight, ColoParameter)]
+        if params and ColoParamOpHookManager.has_hook():
+            # A transpose is a view, not the consumer of its saved weight.
+            # Hooking only transpose lets ZeRO free that storage before the
+            # grouped-MM backward unpacks the view. Enclose the fused MLP in
+            # one parameter lifecycle so pre_backward gathers first.
+            with torch._C.DisableTorchFunction():
+                args = ColoParamOpHookManager.pre_op(params, tokens, gate_up_proj, down_proj)
+                compute = ColoParamOpHookManager.rewrite_op(GroupedMMExperts._compute_mlp)
+            with ColoParamOpHookManager.use_hooks():
+                output = compute(args[0], counts, args[1], args[2], act_fn)
+            with torch._C.DisableTorchFunction():
+                return ColoParamOpHookManager.post_op(params, output)
+        return GroupedMMExperts._compute_mlp(tokens, counts, gate_up_proj, down_proj, act_fn)
+
+    @staticmethod
+    def _compute_mlp(tokens: Tensor, counts: Tensor, gate_up_proj: Tensor, down_proj: Tensor, act_fn: ActFn) -> Tensor:
         offs = torch.cumsum(counts, 0).to(torch.int32)
         gate, up = torch._grouped_mm(tokens, gate_up_proj.transpose(1, 2), offs=offs).chunk(2, dim=-1)
         return torch._grouped_mm(act_fn(gate) * up, down_proj.transpose(1, 2), offs=offs)
