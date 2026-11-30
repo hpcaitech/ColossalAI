@@ -98,18 +98,15 @@ python -m tests.kit.numerics.acceptance \
   --entry transformers_diffusiongemma_for_block_diffusion \
   --checks blank_control,independent_impl,data_parallel,resume \
   --out diffusiongemma-tiny.json
-python -m tests.kit.numerics.acceptance \
-  --entry transformers_diffusiongemma_training_loss \
-  --checks data_parallel --out diffusiongemma-training-loss-dp.json
 ```
 
-The first entry also compares logits/component losses; its DP check uses the
-tool's output projection. The second selects only the scalar training loss,
-so equal-size microbatches test per-example objective gradients independently
-of logits projections. Each microbatch still receives the common tool's
-replayable scalar projection weight; this is a reduction diagnostic rather
-than an unweighted production training step. `TokenLoss` is deliberately absent because global token
-normalization changes this objective. Neither common resume report by itself
+The entry compares logits/component losses and opts in to
+`NumericsSpec(use_model_loss=True)`: every training, DP and resume run backpropagates
+the actual scalar loss while retaining all output comparisons. Default entries
+continue to use the tool's random projection. A missing, detached or non-scalar
+selected `loss` fails explicitly. Reports record `backward_objective`.
+`TokenLoss` is absent because global token normalization changes this objective.
+Neither common resume report by itself
 proves custom sampler/real data cursor restoration; native per-rank tests cover
 RNG replay separately, and production data lifecycle integration is pending.
 
@@ -226,8 +223,8 @@ python -m pytest -q -rs tests/test_diffusiongemma/test_cuda_distributed.py \
    2C3 expert reuse is implemented; do not port the test reference into production.
 2. Confirm the selected-canvas preparation against official multi-canvas
    masking/cache/position semantics and real tokenizer/template examples.
-3. Complete final-commit common numerical acceptance for both registered
-   entries, preserving all ties and the per-example objective. Do not apply
+3. Complete final-commit common numerical acceptance for the registered
+   entry, preserving all ties and the per-example objective. Do not apply
    `data_parallel_tokens` or global token normalization to this loss.
 4. Run final CPU regression, then CUDA L1 and the required single/two-GPU L2
    matrix including low precision, CPU offload and strict resume.

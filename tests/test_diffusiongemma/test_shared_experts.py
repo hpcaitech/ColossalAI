@@ -147,10 +147,14 @@ def test_shared_backbone_hf_readback_preserves_weights_and_aliases(tmp_path):
     from tests.kit.model_zoo.transformers.diffusion_gemma import diffusiongemma_candidate
     from tests.test_diffusiongemma.reference import official_per_example_loss
 
-    model = diffusiongemma_candidate().double().eval()
+    model = diffusiongemma_candidate().eval()
+    # Compare serialization in the same native HF arithmetic on both sides.
+    # Shared/native arithmetic equivalence has its own independent tests.
+    native_before_save = diffusiongemma_reference().eval()
+    native_before_save.load_state_dict(model.state_dict())
     model.backbone.save_pretrained(tmp_path)
     backbone = DiffusionGemmaForBlockDiffusion.from_pretrained(
-        tmp_path, dtype=torch.float64, attn_implementation="eager", experts_implementation="eager"
+        tmp_path, dtype=torch.float32, attn_implementation="eager", experts_implementation="eager"
     )
     freeze_non_text(backbone)
     loaded = DiffusionGemmaTrainingModel(backbone, official_per_example_loss).eval()
@@ -159,6 +163,6 @@ def test_shared_backbone_hf_readback_preserves_weights_and_aliases(tmp_path):
         torch.testing.assert_close(loaded.state_dict()[name], parameter, rtol=0, atol=0)
     batch = diffusiongemma_data()
     with torch.no_grad():
-        expected, actual = model(**batch), loaded(**batch)
+        expected, actual = native_before_save(**batch), loaded(**batch)
     for name in ("logits", "encoder_logits"):
         torch.testing.assert_close(actual[name], expected[name], rtol=0, atol=0)

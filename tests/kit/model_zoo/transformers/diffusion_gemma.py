@@ -60,13 +60,6 @@ def diffusiongemma_loss(output):
     return output["loss"]
 
 
-def diffusiongemma_training_output(output):
-    # The DP tool applies a fixed scalar upstream gradient to this scalar.
-    # Equal-size microbatches therefore test the actual per-example objective,
-    # without mixing a logits projection into its gradient or using TokenLoss.
-    return {"loss": output["loss"]}
-
-
 def diffusiongemma_prepare(model):
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
@@ -97,17 +90,9 @@ if DiffusionGemmaForBlockDiffusion is not None:
                 # Native/plugin FP16 overflowed at 65536; both independent
                 # DDP and Gemini three-step probes passed at 1024.
                 fp16_loss_scale=1024.0,
+                use_model_loss=True,
                 # No TokenLoss: this model's objective is per-example, not
                 # globally normalized by tokens. DP is also checked directly.
             ),
         ),
-    )
-    base_entry = model_zoo["transformers_diffusiongemma_for_block_diffusion"]
-    model_zoo.register(
-        "transformers_diffusiongemma_training_loss",
-        diffusiongemma_candidate,
-        diffusiongemma_data,
-        diffusiongemma_training_output,
-        diffusiongemma_loss,
-        base_entry[4],
     )
