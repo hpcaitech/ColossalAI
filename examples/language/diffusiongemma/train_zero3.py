@@ -155,6 +155,9 @@ def main():
             report["config_sha256"] = hashlib.sha256((Path(args.model) / "config.json").read_bytes()).hexdigest()
         freeze_non_text(backbone)
         model = replace_diffusion_gemma_experts(DiffusionGemmaTrainingModel(backbone, categorical_diffusion_loss))
+        # from_pretrained returns eval mode, unlike the tiny config constructor.
+        # HF checkpointing runs only in train mode.
+        model.train()
         if args.checkpointing:
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         aliases = parameter_aliases(model)
