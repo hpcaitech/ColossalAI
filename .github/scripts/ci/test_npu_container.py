@@ -45,6 +45,18 @@ else:
 """
 
 
+FAKE_SELECTOR = """import json, os, sys
+from pathlib import Path
+
+with open(os.environ["CALLS"], "a") as calls:
+    calls.write(json.dumps(["select", *sys.argv[1:]]) + "\\n")
+code = int(os.environ.get("SELECT_EXIT", "0"))
+if code:
+    sys.exit(code)
+print(os.environ.get("SELECT_DEVICES", "2,3"))
+"""
+
+
 class NPUContainerTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -310,6 +322,69 @@ class NPUContainerTests(unittest.TestCase):
                 )
         account = next(call for call in calls if call[0] == "account")
         self.assertEqual(account[1].split(":")[2:4], [str(os.getuid()), str(os.getgid())])
+
+    def selector(self):
+        """Stand in for check_idle_npus.py. The rule it applies is covered by test_npu_devices.py;
+        what matters here is that the launcher asks, obeys the answer, and only asks once it holds
+        the pool lock."""
+        path = self.script.parent / "check_idle_npus.py"
+        path.write_text(FAKE_SELECTOR)
+        path.chmod(0o755)
+
+    def test_auto_takes_the_boards_the_selector_returns(self):
+        self.selector()
+        result, calls = self.launch(COLOSSAL_NPU_DEVICES="auto", COLOSSAL_NPU_POOL="2,3,6", SELECT_DEVICES="2,3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        select = next(call for call in calls if call[0] == "select")
+        self.assertIn("--no-lock", select)
+        self.assertIn("--print-devices", select)
+        self.assertEqual(select[select.index("--pool") + 1], "2,3,6")
+        create = next(call for call in calls if call[0] == "create")
+        exposed = [create[i + 1] for i, flag in enumerate(create) if flag == "--device"]
+        self.assertCountEqual(
+            exposed, ["/dev/davinci2", "/dev/davinci3", "/dev/davinci_manager", "/dev/devmm_svm", "/dev/hisi_hdc"]
+        )
+
+    def test_auto_steps_aside_without_starting_a_container_when_no_board_is_free(self):
+        self.selector()
+        result, calls = self.launch(COLOSSAL_NPU_DEVICES="auto", SELECT_EXIT="2")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual([call for call in calls if call[0] == "create"], [])
+
+    def test_named_boards_never_consult_the_selector(self):
+        self.selector()
+        result, calls = self.launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([call for call in calls if call[0] == "select"], [])
+
+    def test_a_busy_pool_is_never_sampled(self):
+        # Selection has to happen inside the lock, or the boards it reports are already stale by
+        # the time the container starts. If the lock is held, nothing should look at the hardware.
+        self.selector()
+        self.executable("flock", '#!/usr/bin/env bash\nexec /usr/bin/flock -n "${!#}"\n')
+        with self.lock.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result, calls = self.launch(COLOSSAL_NPU_DEVICES="auto")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, [])
+
+    def test_a_board_count_that_is_not_a_positive_integer_fails_before_queuing(self):
+        self.selector()
+        for value in ("0", "-1", "two", "1.5", "1,2"):
+            with self.subTest(count=value):
+                result, calls = self.launch(COLOSSAL_NPU_DEVICES="auto", COLOSSAL_NPU_DEVICE_COUNT=value)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(calls, [])
+
+    def test_an_unset_board_count_means_one_board(self):
+        # Actions hands an unconfigured repository variable through as an empty string, so empty
+        # has to mean the default here rather than an error, as it does for the other optional
+        # switches this launcher reads.
+        self.selector()
+        result, calls = self.launch(COLOSSAL_NPU_DEVICES="auto", COLOSSAL_NPU_DEVICE_COUNT="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        select = next(call for call in calls if call[0] == "select")
+        self.assertEqual(select[select.index("--devices") + 1], "1")
 
 
 if __name__ == "__main__":

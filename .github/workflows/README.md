@@ -228,16 +228,56 @@ read-only driver directories. [Ascend container device mounting](https://www.hia
 | `COLOSSAL_NPU_DEVICES` | Physical card indices assigned to CI, comma separated. One card is enough for the default smoke test. |
 | `COLOSSAL_NPU_LOCK` | Absolute path of the lock file shared by this set of cards; the parent directory must be writable by the runner. Manual container jobs use the same lock. |
 
-This workflow only accepts a manual trigger on a private repository. Once it
-reaches the default branch and a runner can pick work up, choose your branch,
-`core` or `gdn`, and optionally one pytest node under **CI / Ascend 910B** in
-Actions. Actions keeps the run log and the JUnit XML. When first configuring
-the runner, export `COLOSSAL_NPU_IMAGE`, `COLOSSAL_NPU_DEVICES`, and
-`COLOSSAL_NPU_LOCK`, and use the same launcher to validate the core path.
+The workflow runs on a private repository only. Under **CI / Ascend 910B** in
+Actions you can dispatch it by hand against your branch, choosing `core` or
+`gdn` and optionally one pytest node. When first configuring the runner,
+export `COLOSSAL_NPU_IMAGE`, `COLOSSAL_NPU_DEVICES`, and `COLOSSAL_NPU_LOCK`
+and use the same launcher to validate the core path.
 
 ```bash
 bash .github/scripts/ci/run_npu_container.sh ../results/npu-first-run
 ```
+
+### Running on every pull request
+
+The same workflow also runs on `pull_request` against `npu/dev` and `main`.
+Two jobs make that safe to put on a machine other people are working on.
+
+`Check idle 910B capacity` asks `check_idle_npus.py` how many boards are free.
+If the answer is short of what the run needs, the job still succeeds, writes
+the reason into the job summary, and the run below is **skipped rather than
+failed** -- somebody else's training job is not a defect in the pull request.
+
+`Smoke on an idle 910B` then runs the container launcher with
+`COLOSSAL_NPU_DEVICES=auto`, which picks the boards again **inside the pool
+lock**, immediately before `docker create`. The capacity job decides whether
+starting is worth it; this second choice is what keeps a run off a board that
+was taken while the job waited. Results go to the job summary as a table of
+suites, counts, and any failure message, so reviewing a run does not mean
+downloading an artifact. The artifact is still uploaded for the full logs.
+
+Both jobs carry the same guard, which `check_pr_runner_policy.py` and
+`test_draft_pr_workflows.py` enforce: a private repository, a head branch in
+this repository rather than a fork, an author who is an owner, member, or
+collaborator, and a pull request that has left draft. `concurrency` cancels a
+superseded run, because queuing work for a commit nobody will look at spends
+capacity that belongs to somebody else.
+
+Three settings control how boards are chosen.
+
+| Variable | Meaning |
+| --- | --- |
+| `COLOSSAL_NPU_DEVICES` | Explicit board indices, or `auto` to choose from whatever is free at launch time. |
+| `COLOSSAL_NPU_POOL` | With `auto`, the boards CI may use at all. Empty means every board on the host. Keep this set to the indices the host's owner allocated. |
+| `COLOSSAL_NPU_DEVICE_COUNT` | With `auto`, how many boards one run needs. Empty means one. |
+
+**Two limits worth stating plainly.** `npu-smi` reports what is running now, so
+this can refuse a board somebody is using but cannot know about one somebody is
+about to use. And the pool lock only coordinates the jobs that take it; a
+colleague starting work by hand does not. Choosing inside the lock shortens the
+exposure to about a second and the run releases its boards as soon as it is
+done, but neither removes it. Raising `BOARDS_REQUIRED` or narrowing
+`COLOSSAL_NPU_POOL` is the lever if the host's owner wants more headroom.
 
 ## Three-layer CI rollout
 

@@ -15,10 +15,16 @@ if ! [[ "$COLOSSAL_NPU_IMAGE" =~ ^(sha256:|[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:)
     echo "COLOSSAL_NPU_IMAGE must be pinned to a full image ID or digest" >&2
     exit 2
 fi
-if ! [[ "$COLOSSAL_NPU_DEVICES" =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]]; then
+if ! [[ "$COLOSSAL_NPU_DEVICES" =~ ^(auto|(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*)$ ]]; then
     echo "Invalid comma-separated physical NPU indices: $COLOSSAL_NPU_DEVICES" >&2
     exit 2
 fi
+device_count=${COLOSSAL_NPU_DEVICE_COUNT:-1}
+if ! [[ "$device_count" =~ ^[1-9][0-9]*$ ]]; then
+    echo "COLOSSAL_NPU_DEVICE_COUNT must be a positive integer number of boards" >&2
+    exit 2
+fi
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 # Keep the daemon's seccomp profile unless an operator opts out, so only a host that needs it
 # loosens the sandbox. BMS-JSMX-20260720-02 needs it: its runc cannot load a filter into the 5.10
 # kernel ("unable to init seccomp: errno 524"), so every docker create there fails at exit 125
@@ -59,15 +65,6 @@ if [[ -n "${ASCEND_UB_CAPACITY_BITS:-}" ]]; then
     fi
     ub=(--env "ASCEND_UB_CAPACITY_BITS=$ASCEND_UB_CAPACITY_BITS")
 fi
-IFS=, read -ra cards <<< "$COLOSSAL_NPU_DEVICES"
-declare -A seen=()
-devices=()
-for card in "${cards[@]}"; do
-    if [[ -n "${seen[$card]:-}" ]]; then echo "Duplicate NPU index $card" >&2; exit 2; fi
-    seen[$card]=1
-    devices+=(--device "/dev/davinci$card")
-done
-for node in davinci_manager devmm_svm hisi_hdc; do devices+=(--device "/dev/$node"); done
 source_dir=$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 results=$(realpath -m -- "$results")
 if [[ "$results" == / || "$results" == "$source_dir" || "$results" == "$source_dir/"* || "$source_dir" == "$results/"* ]]; then
@@ -89,6 +86,24 @@ else
     exec {pool_fd}>>"$COLOSSAL_NPU_LOCK"
 fi
 flock -w 120 "$pool_fd" || { echo "Timed out waiting for the NPU CI device pool" >&2; exit 1; }
+# Choose the boards inside the lock rather than before it. This host is shared with other
+# people's training jobs, so the whole risk lives in the gap between "that board looked free"
+# and "this container has it". Deciding here keeps the gap to about a second instead of however
+# long the job sat in a queue. The rule itself is the nightly run's, in tests/kit/npu_devices.py.
+if [[ "$COLOSSAL_NPU_DEVICES" == auto ]]; then
+    COLOSSAL_NPU_DEVICES=$(python3 -B "$script_dir/check_idle_npus.py" \
+        --devices "$device_count" --pool "${COLOSSAL_NPU_POOL:-auto}" \
+        --no-lock --print-devices) || exit $?
+fi
+IFS=, read -ra cards <<< "$COLOSSAL_NPU_DEVICES"
+declare -A seen=()
+devices=()
+for card in "${cards[@]}"; do
+    if [[ -n "${seen[$card]:-}" ]]; then echo "Duplicate NPU index $card" >&2; exit 2; fi
+    seen[$card]=1
+    devices+=(--device "/dev/davinci$card")
+done
+for node in davinci_manager devmm_svm hisi_hdc; do devices+=(--device "/dev/$node"); done
 image_id=$(docker image inspect --format '{{.Id}}' "$COLOSSAL_NPU_IMAGE")
 [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
 printf 'Image %s\nSmoke profile %s\nPhysical NPUs %s\n' "$image_id" "$profile" "$COLOSSAL_NPU_DEVICES"
