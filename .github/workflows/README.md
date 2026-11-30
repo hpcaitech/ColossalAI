@@ -9,24 +9,37 @@ the workflow files that are currently present in this directory.
 A pull request that changes `version.txt` is treated as a release pull request
 by the release workflows.
 
-## 昇腾 910B CI
+## Ascend 910B CI
 
-在已装好项目依赖、已分配 NPU 的开发环境，行嘉和 Yixuan 可以从各自分支的仓库根目录直接跑以下命令。`core` 在单卡上完成一次 BF16 前向、反向和参数更新。在已验证的 FLA 开发环境，`gdn` 还会检查 Gated DeltaNet 的前向和反向。
+With the project dependencies installed and an NPU allocated, the Qwen
+backbone owners can run the commands below from the repository root of their
+own branch. `core` completes one BF16 forward, backward, and parameter update
+on a single card. In a verified FLA environment, `gdn` additionally checks the
+Gated DeltaNet forward and backward.
 
 ```bash
 python -m tests.kit.run_npu_ci --smoke --profile core --output ../results/npu-core
 python -m tests.kit.run_npu_ci --smoke --profile gdn --output ../results/npu-gdn
 ```
 
-测试自己的改动时，将 pytest 文件或节点 ID 放在 `--` 后面。下面使用仓库中已有的测试文件示范选择方式，N2、N3 有训练用例后可直接换成对应的节点。多卡用例通过 `--devices N` 检查可见卡数，进程启动方式由各自用例决定。
+To test your own change, put a pytest file or node ID after `--`. The example
+below uses a test file that already exists in the repository to show the
+selection syntax; once N2 and N3 have training cases, substitute the
+corresponding node. Multi-card cases check the visible card count through
+`--devices N`, and each case decides how it launches its own processes.
 
 ```bash
 python -m tests.kit.run_npu_ci --devices 1 --output ../results/npu-selected -- tests/test_shardformer/test_npu_attention_args.py
 ```
 
-### 本机夜间批跑
+### Nightly batch runs on the host
 
-在已配置项目训练依赖及 CANN 环境的 910B2 主机，从含有模型用例的 checkout 运行。把三个环境变量设为该分支实际的 pytest 文件或节点 ID，同一模型有多组测试时可以重复对应参数。`--devices` 取本轮用例需要的卡数，`--pool` 可以限定允许使用的物理卡。
+Run this on a 910B2 host that has the project training dependencies and the
+CANN environment configured, from a checkout that contains the model tests.
+Set the three environment variables to the pytest files or node IDs that exist
+on that branch; repeat an argument when one model has several test groups.
+`--devices` takes the number of cards this round needs, and `--pool` restricts
+which physical cards may be used.
 
 ```bash
 python -m tests.kit.run_npu_nightly --output-dir ../results/npu-nightly \
@@ -35,27 +48,77 @@ python -m tests.kit.run_npu_nightly --output-dir ../results/npu-nightly \
   --qwen3-5-moe "$QWEN35_MOE_TEST"
 ```
 
-`gdn` profile 需要 C++ 工具链：Triton-Ascend 的后端在初始化时会现场编译一个 pybind11 扩展，只认 `clang++`、`g++` 或 `CC`。正式镜像自带工具链和配套头文件。缺工具链时入口不占卡、不取锁，直接以退出码 2 退让并在 `run.log` 写明原因。
+The `gdn` profile needs a C++ toolchain: the Triton-Ascend backend compiles a
+pybind11 extension on the fly during initialization and accepts only
+`clang++`, `g++`, or `CC`. The official images ship the toolchain and its
+headers. When no toolchain is present the launcher takes no card and no lock;
+it steps aside with exit code 2 and records the reason in `run.log`.
 
-`BMS-JSMX-20260720-02` 的宿主在 2026-11-26 补装了 `gcc-c++` 与 `libstdc++-devel`，**因此这台机器上 `gdn` 现在裸机即可运行，不再必须配 `--container`**（在那之前宿主只有 `gcc`，GDN 只能跑在镜像里）。裸机跑 `gdn` 要让 `PYTHONPATH` 含 FLA 与 Triton-Ascend 所在的目录：该环境把它们装在一个 `--target` 叠加层里，而 CANN 的初始化脚本会 `unset PYTHONPATH`，所以叠加层必须在 source 之后再加回去。`core` 档刻意不挂该叠加层，以保持「无 FLA 环境」的语义。
+The owner of `BMS-JSMX-20260720-02` installed `gcc-c++` and `libstdc++-devel`
+on 2026-11-26, **so `gdn` now runs on bare metal on that host and no longer
+requires `--container`** (before then the host had only `gcc`, and GDN could
+run only inside the image). Running `gdn` on bare metal requires `PYTHONPATH`
+to include the directory holding FLA and Triton-Ascend: that environment
+installs them into a `--target` overlay, and the CANN initialization script
+runs `unset PYTHONPATH`, so the overlay has to be added back after sourcing
+it. The `core` profile deliberately leaves the overlay out, to preserve the
+"no FLA installed" semantics.
 
-FLA 的分块大小取自 Unified Buffer 容量，而它在多数环境里 import 不到 `tbe.common.platform`（CANN 把它放在自己的 site-packages 下，且依赖 scipy），于是退到保守的 65536 字节——**910B2 的实际值是 196608**，见 CANN 自带的 `data/platform_config/Ascend910B2.ini`。FLA 的 `ASCEND_UB_CAPACITY_BITS` 以 **bit** 为单位，所以这台机器上设 `196608 * 8 = 1572864`。容器入口会把该变量转发进容器（容器环境是显式白名单，不设就等于没有）。换机器时先看 `torch_npu` 报的 SoC 名，再读对应的 `.ini`，不要照抄这个数。
+FLA derives its chunk size from the Unified Buffer capacity, and in most
+environments it cannot import `tbe.common.platform` (CANN keeps it under its
+own site-packages and it depends on scipy), so it falls back to a conservative
+65536 bytes -- **the real figure for a 910B2 is 196608**, from the
+`data/platform_config/Ascend910B2.ini` shipped with CANN. FLA reads
+`ASCEND_UB_CAPACITY_BITS` in **bits**, so this host sets
+`196608 * 8 = 1572864`. The container launcher forwards this variable into the
+container; the container environment is an explicit allowlist, so not
+forwarding it is the same as not setting it. On a different machine, read the
+SoC name `torch_npu` reports and then the matching `.ini`, and do not copy
+this number.
 
-入口持有卡池共用的锁，间隔两秒读取两次 `npu-smi info`。两次均无计算进程、AICore 为零、健康正常且 HBM 占用不超过 4096 MB 的 910B2 才会被选中。这个显存阈值依据本机闲卡约 3.4 GiB 的常驻占用。设置了 `COLOSSAL_NPU_DEVICES` 或 `ASCEND_RT_VISIBLE_DEVICES` 时只在指定范围内选卡。卡数不足或锁被占用时记录原因，本次退出，由下次调度重试。
+The launcher holds the lock shared by the card pool and reads `npu-smi info`
+twice, two seconds apart. A 910B2 is selected only when both samples show no
+compute process, zero AICore utilization, a healthy state, and no more than
+4096 MB of HBM in use. That memory threshold follows the roughly 3.4 GiB a
+resident driver keeps on an idle card on this host. When
+`COLOSSAL_NPU_DEVICES` or `ASCEND_RT_VISIBLE_DEVICES` is set, selection stays
+within that range. If too few cards are free or the lock is held, the reason
+is recorded, this round exits, and the next scheduled run retries.
 
-每次会在输出目录下新建 `nightly-*`，保存卡状态、`run.log`、`junit.xml` 和 `summary.md`。模型测试运行后，`l1/` 下还会保留各自的 pytest 日志。退出码 0 表示冒烟和三个模型都通过，1 表示运行或测试失败，2 表示有未覆盖的用例或空闲卡不足。尚未接入的模型可省略其参数，汇总会标明缺少用例。
+Each run creates a `nightly-*` directory under the output directory holding
+the card state, `run.log`, `junit.xml`, and `summary.md`. Once the model tests
+have run, `l1/` also keeps their individual pytest logs. Exit code 0 means the
+smoke test and all three models passed, 1 means a run or test failure, and 2
+means uncovered cases or too few idle cards. A model that is not wired up yet
+can have its argument omitted, and the summary states that its cases are
+missing.
 
-需要定时运行时，可将下面一行加入负责调度的账号的 crontab。共用账号可能没有调度权限，`BMS-JSMX-20260720-02` 的 `devuser` 就同时被 `crontab` 和 `at` 拒绝，也没有可用的 `systemd --user`，这种情况需要由有权限的账号、系统级 `cron.d` 条目或常驻进程来触发。将示例绝对路径换成实际值；`npu-nightly.env` 是本机的 shell 配置，包含与交互运行相同的 CANN 初始化、PATH 和上述三个测试节点。示例使用调度主机的本地时间，每天 00:10 启动一轮。
+For scheduled runs, add the line below to the crontab of the account that owns
+scheduling. A shared account may not have that permission: `devuser` on
+`BMS-JSMX-20260720-02` is refused by both `crontab` and `at` and has no usable
+`systemd --user`, so such a host needs a privileged account, a system-level
+`cron.d` entry, or a resident process to trigger it. Replace the example
+absolute paths with real ones. `npu-nightly.env` is the host's shell
+configuration and carries the same CANN initialization, `PATH`, and three test
+nodes as an interactive run. The example uses the scheduling host's local time
+and starts one round at 00:10 every day.
 
 ```cron
 10 0 * * * /bin/bash -c '. /path/to/npu-nightly.env && cd /path/to/colossalai-npu && exec /path/to/train-env/bin/python -B -m tests.kit.run_npu_nightly --output-dir /path/to/results/npu-nightly --lock /path/to/npu-ci.lock --devices 2 --profile core --qwen3-moe "$QWEN3_MOE_TEST" --qwen3-5 "$QWEN35_DENSE_TEST" --qwen3-5-moe "$QWEN35_MOE_TEST"'
 ```
 
-正式镜像已在本机加载时，设置 `COLOSSAL_NPU_IMAGE` 为对应 profile 的完整镜像 ID，可在夜跑命令中加 `--container`，使用同一套选卡、批跑和汇总流程。手动容器冒烟和夜跑应使用同一个锁文件。
+When the official image is already loaded on the host, set
+`COLOSSAL_NPU_IMAGE` to the full image ID for that profile and add
+`--container` to the nightly command; card selection, batching, and the
+summary stay the same. Manual container smoke runs and the nightly run should
+use the same lock file.
 
-### 构建镜像与手动 Actions
+### Building the image and manual Actions runs
 
-在有构建权限的 ARM64 主机上，从仓库根目录构建依赖镜像。基础镜像使用项目指定的 Python 3.12、CANN 9.1.0 和 torch-npu 2.13.0rc1，可用 `NPU_IMAGE` 指定内部镜像站的相同基座。构建成功后取本地镜像 ID。
+Build the dependency image from the repository root on an ARM64 host that is
+able to build. The base image uses the project's pinned Python 3.12, CANN
+9.1.0, and torch-npu 2.13.0rc1; `NPU_IMAGE` can point at the same base on an
+internal registry. Take the local image ID once the build succeeds.
 
 ```bash
 docker build -f docker/torch213-npu/Dockerfile \
@@ -64,28 +127,94 @@ docker build -f docker/torch213-npu/Dockerfile \
 docker image inspect --format '{{.Id}}' colossalai-npu-ci:torch213
 ```
 
-`BMS-JSMX-20260720-02` 上的 Docker 是 **18.09.0（API 1.39）**，这决定了两件事。一是容器入口不能用更新版本才有的 flag：`--pull` 到 20.10 才进 `docker create`，而 18.09 遇到未知 flag 会在建容器之前就退出，等于这台机器上一个 NPU 作业都起不来。`test_npu_container.py` 里的 `test_launcher_avoids_flags_newer_than_docker_18_09` 守住这条，因为单元测试用的假 docker 来者不拒，光靠它发现不了。二是 `Dockerfile` 里的 `RUN --mount=type=bind` 属于 BuildKit 语法，18.09 的 BuildKit 只是 opt-in 且在本机尚未验证；若构建报语法错，改用较新的 ARM64 构建机，或把 wheel 缓存改成在同一个 `RUN` 内按锁文件里的固定 URL 和哈希取得（装完即删，不落层）。
+Docker on `BMS-JSMX-20260720-02` is **18.09.0 (API 1.39)**, which settles
+three things. First, the container launcher cannot use flags that exist only
+in later versions: `--pull` did not reach `docker create` until 20.10, and
+18.09 exits on an unknown flag before it creates the container, which would
+mean not a single NPU job starts on this machine. The
+`test_launcher_avoids_flags_newer_than_docker_18_09` case in
+`test_npu_container.py` guards this, because the fake docker the unit tests
+use accepts anything and would never catch it on its own.
 
-三是这台机器的 runc 无法把 seccomp 过滤器装进 5.10 内核，报 `unable to init seccomp: error loading seccomp filter into kernel: errno 524`，**每一个容器都在 `docker create` 阶段就以 125 退出**。实测对照：默认 profile 退出 125，加 `--security-opt seccomp=unconfined` 后退出 0，并能在容器内看到 `/dev/davinci0`、`torch.npu.is_available() == True`、完成一次 BF16 矩阵乘。因此容器入口支持 `COLOSSAL_NPU_SECCOMP`：留空则沿用守护进程的默认 profile（其他 runner 保持收紧），值为 `unconfined` 或一个可读的 profile 文件路径时才放宽，且只在需要的主机上设置。放宽的只有 seccomp 一项，其余限制照旧——非 root 用户、`no-new-privileges`、`--network none`、源码只读挂载。该变量与其他入参一起在取卡池锁之前校验，值非法时作业不会排队。
+Second, `RUN --mount=type=bind` in the `Dockerfile` is BuildKit syntax, and
+BuildKit on 18.09 is opt-in and not yet validated on this host. If the build
+reports a syntax error, move to a newer ARM64 builder, or change the wheel
+cache to fetch from the fixed URLs and hashes in the lock file inside the same
+`RUN`, deleting them right after install so they never land in a layer.
 
-**这台机器上 `docker build` 走不通，镜像要用 `docker run` + `docker commit` 产出。** 上面那条 seccomp 放宽只对 `docker run` 有效：经典构建器虽然 CLI 接受 `--security-opt`，守护进程却直接拒绝（`The daemon on this platform does not support setting security options on build`）；`DOCKER_BUILDKIT=1` 也不行，它的执行器在**第一个 COPY 步**就撞同一个 `errno 524`。因此在换到可正常构建的 ARM64 主机之前，本机的产出方式是：以固定基座启动一个带 `seccomp=unconfined` 的容器，按 `Dockerfile` 的步骤顺序执行，再 `docker commit`。**`Dockerfile` 仍是唯一事实来源**——复刻时文件清单与 `sha256sum` 的顺序必须与配方一致，这样容器入口校验的 `npu-inputs.sha256` 不变；wheel 缓存用绑定挂载代替 `COPY`，绑定挂载不进可写层，等效于多阶段构建把它挡在发布层之外。
+Third, the runc on this machine cannot load a seccomp filter into its 5.10
+kernel and reports `unable to init seccomp: error loading seccomp filter into
+kernel: errno 524`, so **every container exits 125 at the `docker create`
+stage**. Measured A/B: the default profile exits 125, and with
+`--security-opt seccomp=unconfined` it exits 0, with `/dev/davinci0` visible
+inside the container, `torch.npu.is_available() == True`, and a BF16 matrix
+multiply completing. The container launcher therefore supports
+`COLOSSAL_NPU_SECCOMP`: left empty it keeps the daemon's default profile, so
+other runners stay tight, and it relaxes only when the value is `unconfined`
+or a readable profile path, which should be set only on the hosts that need
+it. Seccomp is the only thing relaxed; the rest stands -- non-root user,
+`no-new-privileges`, `--network none`, and a read-only source mount. This
+variable is validated along with the other inputs before the card-pool lock is
+taken, so a job with an invalid value never queues.
 
-**依赖来源。** 本机到 `pypi.org` 实测仅约 30 kB/s（14 MB 的 numpy 要 7 分 40 秒），直连 pypi 构建会超时。应把 `PIP_INDEX_URL` 指向本地 PEP 503 索引。另注意 `requirements-vision.lock` 用直接 https URL 钉 torchvision，pip 会无视 `--index-url` 去取该 URL，所以完全断网的构建会在这一步因 DNS 失败；其余 114 项共享锁已验证可完全离线解析。
+**`docker build` does not work on this machine; the image is produced with
+`docker run` plus `docker commit`.** The seccomp relaxation above applies only
+to `docker run`. The classic builder's CLI accepts `--security-opt`, but the
+daemon refuses it outright (`The daemon on this platform does not support
+setting security options on build`), and `DOCKER_BUILDKIT=1` does not help
+either: its executor hits the same `errno 524` on the **first COPY step**. So,
+until the work moves to an ARM64 host that can build normally, the procedure
+here is to start a container from the pinned base with `seccomp=unconfined`,
+run the `Dockerfile` steps in order, and `docker commit`. **The `Dockerfile`
+remains the single source of truth** -- when reproducing it, the file list and
+the `sha256sum` order must match the recipe, so that the `npu-inputs.sha256`
+the container launcher verifies does not change. Use a bind mount instead of
+`COPY` for the wheel cache; a bind mount never enters the writable layer,
+which is equivalent to a multi-stage build keeping it out of the published
+image.
 
-`devuser` 通过 **`docker` 组**访问 root 守护进程，不需要 sudo。注意两点：该组成员等价于宿主 root，所以只用于本项目的构建和运行；`/var/lib/docker` 与工作区同在 `/dev/sda2`，而这台机器上另有多位同事的容器在跑。构建前务必先看 `df -h /` 和 `docker system df`，别把共用根分区写满。
+**Where dependencies come from.** This host measures roughly 30 kB/s to
+`pypi.org`, 7 minutes 40 seconds for a 14 MB numpy, so a build that goes
+straight to pypi times out. Point `PIP_INDEX_URL` at a local PEP 503 index.
+Note also that `requirements-vision.lock` pins torchvision by direct https
+URL, which pip fetches regardless of `--index-url`, so a fully offline build
+fails at that step on DNS; the remaining 114 shared locks are verified to
+resolve completely offline.
 
-GDN 候选镜像在相同构建命令中增加 `--build-arg NPU_PROFILE=gdn`，并使用单独的镜像标签。它锁定群里验证的 FLA 和 Triton-Ascend 版本，保留供应商 wheel 与共用依赖之间的已知版本冲突记录。首次上卡时，将候选镜像 ID 赋给 `COLOSSAL_NPU_IMAGE`，并设 `COLOSSAL_NPU_PROFILE=gdn` 运行下方容器入口，检查输出的 `pip-check.txt` 和 GDN 的 JUnit 结果，再登记 Actions 变量。[镜像配方与依赖说明](../../docker/torch213-npu/README.md)
+`devuser` reaches the root daemon through the **`docker` group**, with no
+sudo. Two things follow from that: membership in the group is equivalent to
+host root, so it is used only to build and run this project; and
+`/var/lib/docker` shares `/dev/sda2` with the workspace while several
+colleagues run containers on this machine. Check `df -h /` and
+`docker system df` before building, and do not fill the shared root partition.
 
-给私有仓库的 Linux ARM64 self-hosted runner 加上标签 `colossalai-npu-910b`，并在仓库的 Actions variables 配置下表。设备映射采用驱动的 `/dev/davinciN` 节点和只读驱动目录。[昇腾容器设备挂载说明](https://www.hiascend.com/document/detail/en/mindie/230/quickstart/mindiesd_quickstart_0003.html)
+The GDN candidate image adds `--build-arg NPU_PROFILE=gdn` to the same build
+command and uses a separate tag. It pins the FLA and Triton-Ascend versions
+the team validated and keeps the record of known version conflicts between the
+vendor wheels and the shared dependencies. On its first run against a card,
+assign the candidate image ID to `COLOSSAL_NPU_IMAGE`, run the container
+launcher below with `COLOSSAL_NPU_PROFILE=gdn`, check the `pip-check.txt` it
+writes and the GDN JUnit results, and only then register the Actions
+variables. [Image recipe and dependency notes](../../docker/torch213-npu/README.md)
 
-| 变量 | 值 |
+Give the private repository's Linux ARM64 self-hosted runner the label
+`colossalai-npu-910b` and configure the table below in the repository's
+Actions variables. Device mapping uses the driver's `/dev/davinciN` nodes and
+read-only driver directories. [Ascend container device mounting](https://www.hiascend.com/document/detail/en/mindie/230/quickstart/mindiesd_quickstart_0003.html)
+
+| Variable | Value |
 | --- | --- |
-| `COLOSSAL_NPU_IMAGE` | 上一步得到的 core 镜像完整 `sha256:…` ID，也可用本机已加载的 `仓库@sha256:…`。 |
-| `COLOSSAL_NPU_GDN_IMAGE` | 通过 GDN 验证的完整镜像 ID 或摘要，用于手动选择 `gdn` 的任务。 |
-| `COLOSSAL_NPU_DEVICES` | 分给 CI 的物理卡号，以逗号分隔。一张卡即可跑默认冒烟。 |
-| `COLOSSAL_NPU_LOCK` | 这组卡共用的锁文件绝对路径，父目录须对 runner 可写。手动容器任务也使用同一把锁。 |
+| `COLOSSAL_NPU_IMAGE` | Full `sha256:…` ID of the core image from the step above, or a `repository@sha256:…` already loaded on the host. |
+| `COLOSSAL_NPU_GDN_IMAGE` | Full image ID or digest that passed GDN validation, used by jobs that select `gdn` manually. |
+| `COLOSSAL_NPU_DEVICES` | Physical card indices assigned to CI, comma separated. One card is enough for the default smoke test. |
+| `COLOSSAL_NPU_LOCK` | Absolute path of the lock file shared by this set of cards; the parent directory must be writable by the runner. Manual container jobs use the same lock. |
 
-此工作流只接受私有仓库手动触发。工作流进入默认分支并有可接单的 runner 后，可在 Actions 的 **CI / Ascend 910B** 选择自己的分支、`core` 或 `gdn`，按需填写一个 pytest 节点。Actions 保存运行日志和 JUnit XML。首次配置 runner 时，导出 `COLOSSAL_NPU_IMAGE`、`COLOSSAL_NPU_DEVICES`、`COLOSSAL_NPU_LOCK`，可用同一入口验证 core 流程。
+This workflow only accepts a manual trigger on a private repository. Once it
+reaches the default branch and a runner can pick work up, choose your branch,
+`core` or `gdn`, and optionally one pytest node under **CI / Ascend 910B** in
+Actions. Actions keeps the run log and the JUnit XML. When first configuring
+the runner, export `COLOSSAL_NPU_IMAGE`, `COLOSSAL_NPU_DEVICES`, and
+`COLOSSAL_NPU_LOCK`, and use the same launcher to validate the core path.
 
 ```bash
 bash .github/scripts/ci/run_npu_container.sh ../results/npu-first-run
