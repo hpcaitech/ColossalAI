@@ -65,6 +65,7 @@ def prepare_tokens(args):
         [{"role": "user", "content": "Explain how plants convert sunlight into energy."}],
         tokenize=True,
         add_generation_prompt=True,
+        return_dict=False,
     )
     if not 1 <= len(prompt) <= 128:
         raise ValueError("The fixed smoke prompt must fit within 128 tokens")

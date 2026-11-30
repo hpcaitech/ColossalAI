@@ -1,8 +1,32 @@
 """The single-canvas smoke has explicit response AR labels and replayable draws."""
 
 import torch
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
-from examples.language.diffusiongemma.train_zero3 import smoke_batch
+from examples.language.diffusiongemma.train_zero3 import prepare_tokens, smoke_batch
+
+
+def test_real_entry_requests_flat_chat_token_ids(monkeypatch):
+    # Exercise the real fast-tokenizer API without a downloaded checkpoint.
+    # Its chat-template default can return BatchEncoding rather than token ids.
+    from types import SimpleNamespace
+
+    backend = Tokenizer(models.WordLevel({"[UNK]": 0, "Plants": 1, "sunlight": 2}, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        unk_token="[UNK]",
+        chat_template="{{ messages[0]['content'] }}",
+    )
+    monkeypatch.setattr(
+        "examples.language.diffusiongemma.train_zero3.AutoTokenizer.from_pretrained", lambda *a, **kw: tokenizer
+    )
+    prompt, response = prepare_tokens(SimpleNamespace(tiny=False, model="unused-local-snapshot"))
+    assert prompt.ndim == response.ndim == 1
+    assert prompt.dtype == response.dtype == torch.long
+    assert len(response) == 256
+    assert prompt.tolist() == tokenizer.encode("Explain how plants convert sunlight into energy.")
 
 
 def test_smoke_targets_and_response_ar_shift():
