@@ -110,6 +110,14 @@ jobs:
       COLOSSAL_NPU_DEVICES: auto
       COLOSSAL_NPU_POOL: ${{ vars.COLOSSAL_NPU_DEVICES }}
       COLOSSAL_NPU_LOCK: ${{ vars.COLOSSAL_NPU_LOCK }}
+      # Host quirks, supplied by whoever owns the runner. Both are needed on the
+      # reserved 910B: its runc cannot load a seccomp filter into the 5.10 kernel,
+      # so every container exits 125 at docker create, and its Docker 18.09 ships
+      # no docker-init. Unset means the hardened default, so a host that does not
+      # need them leaves the variables empty and gets the strict behaviour.
+      COLOSSAL_NPU_SECCOMP: ${{ vars.COLOSSAL_NPU_SECCOMP }}
+      COLOSSAL_NPU_INIT: ${{ vars.COLOSSAL_NPU_INIT }}
+      ASCEND_UB_CAPACITY_BITS: ${{ vars.ASCEND_UB_CAPACITY_BITS }}
     steps:
       - uses: actions/checkout@v7
         with:

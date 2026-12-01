@@ -277,6 +277,16 @@ Three settings control how boards are chosen.
 | `COLOSSAL_NPU_POOL` | With `auto`, the boards CI may use at all. Empty means every board on the host. Keep this set to the indices the host's owner allocated. |
 | `COLOSSAL_NPU_DEVICE_COUNT` | With `auto`, how many boards one run needs. Empty means one. |
 
+Three more repository variables carry the host's own quirks into the run. Each
+is empty by default and empty means the strict behaviour, so a host that does
+not need one simply never sets it.
+
+| Variable | Set it when |
+| --- | --- |
+| `COLOSSAL_NPU_SECCOMP` | The host's runc cannot load a seccomp filter, as described below. `unconfined` on the reserved 910B; without it every container exits 125 at `docker create`. |
+| `COLOSSAL_NPU_INIT` | The daemon has no `docker-init` binary. `0` on the reserved 910B. |
+| `ASCEND_UB_CAPACITY_BITS` | Running the `gdn` profile, which otherwise falls back to a third of the real Unified Buffer. `1572864` for a 910B2; read the SoC's own `.ini` on any other machine. |
+
 **Two limits worth stating plainly.** `npu-smi` reports what is running now, so
 this can refuse a board somebody is using but cannot know about one somebody is
 about to use. And the pool lock only coordinates the jobs that take it; a
