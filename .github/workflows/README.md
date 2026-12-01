@@ -14,8 +14,15 @@ by the release workflows.
 With the project dependencies installed and an NPU allocated, the Qwen
 backbone owners can run the commands below from the repository root of their
 own branch. `core` completes one BF16 forward, backward, and parameter update
-on a single card. In a verified FLA environment, `gdn` additionally checks the
-Gated DeltaNet forward and backward.
+on a single card, and then builds an HCCL communicator and runs one collective
+through it. In a verified FLA environment, `gdn` additionally checks the Gated
+DeltaNet forward and backward.
+
+The collective is in the smoke profile because a single-card step alone says
+nothing about whether this environment can run a distributed suite, and all
+three Qwen L1 backbones are distributed. One rank is enough to catch that
+class: the failure is in building the communicator, not in the exchange
+between ranks.
 
 ```bash
 python -m tests.kit.run_npu_ci --smoke --profile core --output ../results/npu-core
@@ -172,6 +179,18 @@ the container launcher verifies does not change. Use a bind mount instead of
 `COPY` for the wheel cache; a bind mount never enters the writable layer,
 which is equivalent to a multi-stage build keeping it out of the published
 image.
+
+**The container gets an account for the uid it runs as.** The launcher copies
+the image's `/etc/passwd` and `/etc/group`, appends an entry for the host user,
+and binds both in read-only. Ascend's trace layer resolves the caller through
+`getpwuid` while the device initialises and treats a miss as fatal, after which
+HCCL cannot start: `hcclGetRootInfo` returns 19 and every collective fails with
+`ra init failed, return[19]`. On `BMS-JSMX-20260720-02` a one-rank HCCL
+`all_reduce` fails as uid 1001 and passes as uid 0, and still passes as uid 0
+with `--cap-drop=ALL`, so this is neither capabilities nor file permissions; it
+is also unaffected by `/etc/hccn.conf`, the log directory and `--network none`.
+Running the container as root would fix it too, and would trade the sandbox for
+a line of text.
 
 **Where dependencies come from.** This host measures roughly 30 kB/s to
 `pypi.org`, 7 minutes 40 seconds for a 14 MB numpy, so a build that goes

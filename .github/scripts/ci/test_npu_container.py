@@ -311,5 +311,6 @@ class NPUContainerTests(unittest.TestCase):
         account = next(call for call in calls if call[0] == "account")
         self.assertEqual(account[1].split(":")[2:4], [str(os.getuid()), str(os.getgid())])
 
+
 if __name__ == "__main__":
     unittest.main()
