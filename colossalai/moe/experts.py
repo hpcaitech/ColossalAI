@@ -5,17 +5,41 @@ Backends are stateless; the weights belong to the layer and use the transformers
 Outputs are not multiplied by the routing weights: the dispatcher's ``combine`` does that.
 """
 
-from typing import Callable, Protocol
+from typing import Callable, Protocol, Sequence
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
+
+from colossalai.zero.gemini.param_op import gemini_param_op
 
 from .dispatcher import DispatchOutput
 
 __all__ = ["Experts", "GroupedMMExperts", "ReferenceExperts"]
 
 ActFn = Callable[[Tensor], Tensor]
+
+
+@gemini_param_op
+def _grouped_linear(tokens: Tensor, weight: Tensor, offs: Tensor) -> Tensor:
+    return torch._grouped_mm(tokens, weight.transpose(1, 2), offs=offs)
+
+
+@gemini_param_op
+def _reference_experts_mlp(
+    tokens: Tensor,
+    gate_up_proj: Tensor,
+    down_proj: Tensor,
+    counts: Sequence[int],
+    act_fn: ActFn,
+) -> Tensor:
+    outputs = []
+    for expert, rows in enumerate(tokens.split(counts)):
+        gate, up = F.linear(rows, gate_up_proj[expert]).chunk(2, dim=-1)
+        outputs.append(F.linear(act_fn(gate) * up, down_proj[expert]))
+    if not outputs:
+        return tokens.new_zeros(0, down_proj.size(1))
+    return torch.cat(outputs)
 
 
 class Experts(Protocol):
@@ -58,8 +82,8 @@ class GroupedMMExperts:
     @staticmethod
     def _mlp(tokens: Tensor, counts: Tensor, gate_up_proj: Tensor, down_proj: Tensor, act_fn: ActFn) -> Tensor:
         offs = torch.cumsum(counts, 0).to(torch.int32)
-        gate, up = torch._grouped_mm(tokens, gate_up_proj.transpose(1, 2), offs=offs).chunk(2, dim=-1)
-        return torch._grouped_mm(act_fn(gate) * up, down_proj.transpose(1, 2), offs=offs)
+        gate, up = _grouped_linear(tokens, gate_up_proj, offs).chunk(2, dim=-1)
+        return _grouped_linear(act_fn(gate) * up, down_proj, offs)
 
 
 class ReferenceExperts:
@@ -69,10 +93,4 @@ class ReferenceExperts:
         counts = dispatched.tokens_per_expert_cpu
         if counts is None:
             counts = dispatched.tokens_per_expert.tolist()
-        outputs = []
-        for expert, rows in enumerate(dispatched.tokens.split(counts)):
-            gate, up = F.linear(rows, gate_up_proj[expert]).chunk(2, dim=-1)
-            outputs.append(F.linear(act_fn(gate) * up, down_proj[expert]))
-        if not outputs:
-            return dispatched.tokens.new_zeros(0, down_proj.size(1))
-        return torch.cat(outputs)
+        return _reference_experts_mlp(dispatched.tokens, gate_up_proj, down_proj, counts, act_fn)
