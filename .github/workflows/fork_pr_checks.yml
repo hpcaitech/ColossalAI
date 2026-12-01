@@ -3,7 +3,7 @@ name: CI / Fork-safe PR Gate
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main]
+    branches: [main, npu/dev]
 
 permissions:
   contents: read
