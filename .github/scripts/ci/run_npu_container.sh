@@ -99,7 +99,7 @@ cleanup() {
     if [[ -s "$control/cid" ]]; then
         docker rm -f "$(cat "$control/cid")" >/dev/null || return 1
     fi
-    rm -f -- "$control/cid"
+    rm -f -- "$control/cid" "$control/passwd" "$control/group"
     rmdir -- "$control"
 }
 trap 'status=$?; trap - EXIT; cleanup || exit 1; exit "$status"' EXIT
@@ -110,6 +110,22 @@ mounts=(--mount type=bind,src=/usr/local/Ascend/driver,dst=/usr/local/Ascend/dri
 for path in /usr/local/dcmi /usr/local/bin/npu-smi /etc/ascend_install.info /etc/hccn.conf; do
     if [[ -e "$path" ]]; then mounts+=(--mount "type=bind,src=$path,dst=$path,readonly"); fi
 done
+
+# Give the container an account for the uid it runs as. Ascend's trace layer resolves the caller
+# through getpwuid during device init and treats a miss as fatal ("get uid and gid failed,
+# uid=..."), after which HCCL cannot start: hcclGetRootInfo returns 19 and every collective dies
+# with "ra init failed". The image has no entry for an arbitrary host uid, so a single-card smoke
+# passed while every distributed suite failed. Copy the image's own passwd and group and append
+# this user, rather than running the container as root, which would also fix it and give up the
+# sandbox. The copies are read-only to the container and live with the other per-run scratch.
+account=$control/passwd
+group_file=$control/group
+docker run --rm --entrypoint cat --network none "${seccomp[@]}" "$image_id" /etc/passwd > "$account"
+docker run --rm --entrypoint cat --network none "${seccomp[@]}" "$image_id" /etc/group > "$group_file"
+printf 'ci:x:%s:%s:CI:/tmp/ci-home:/bin/bash\n' "$(id -u)" "$(id -g)" >> "$account"
+printf 'ci:x:%s:\n' "$(id -g)" >> "$group_file"
+mounts+=(--mount "type=bind,src=$account,dst=/etc/passwd,readonly")
+mounts+=(--mount "type=bind,src=$group_file,dst=/etc/group,readonly")
 
 # No --pull flag: it reached the CLI in Docker 20.10, and the reserved 910B2 hosts run 18.09.
 # The image_id gate above already pins this to a local image, which docker never resolves remotely.

@@ -24,7 +24,16 @@ if args[:2] == ["image", "inspect"]:
 elif args[0] == "create":
     if "/dev/davinci999" in args:
         sys.exit(125)
+    for arg in args:
+        if arg.startswith("type=bind,") and ",dst=/etc/passwd" in arg:
+            source = arg.split("src=", 1)[1].split(",", 1)[0]
+            with open(os.environ["CALLS"], "a") as calls:
+                calls.write(json.dumps(["account", Path(source).read_text().splitlines()[-1]]) + "\\n")
     Path(args[args.index("--cidfile") + 1]).write_text("c" * 64)
+elif args[0] == "run":
+    # The launcher copies the image's own passwd and group out before it starts anything, so it
+    # can append the runner's uid. Ascend's trace layer needs that entry or HCCL will not start.
+    print("root:x:0:0:root:/root:/bin/bash" if args[-1].endswith("passwd") else "root:x:0:")
 elif args[0] == "start":
     sys.exit(int(os.environ.get("ATTACH_EXIT", 0)))
 elif args[0] == "inspect":
@@ -284,6 +293,23 @@ class NPUContainerTests(unittest.TestCase):
                 self.assertEqual(calls, [])
         self.assertFalse(nested.exists())
 
+    def test_the_container_can_resolve_the_uid_it_runs_as(self):
+        # Ascend's trace layer resolves the caller through getpwuid while the device initialises.
+        # With no entry for the runner's uid it fails, and HCCL then dies at hcclGetRootInfo with
+        # "ra init failed, return[19]" -- which a single-card smoke never notices, because it
+        # builds no process group. Keep the account in place.
+        result, calls = self.launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        create = next(call for call in calls if call[0] == "create")
+        mounted = [arg for arg in create if arg.startswith("type=bind,")]
+        for destination in ("/etc/passwd", "/etc/group"):
+            with self.subTest(destination=destination):
+                self.assertTrue(
+                    any(f",dst={destination}," in arg and arg.endswith("readonly") for arg in mounted),
+                    f"{destination} is not provided to the container",
+                )
+        account = next(call for call in calls if call[0] == "account")
+        self.assertEqual(account[1].split(":")[2:4], [str(os.getuid()), str(os.getgid())])
 
 if __name__ == "__main__":
     unittest.main()

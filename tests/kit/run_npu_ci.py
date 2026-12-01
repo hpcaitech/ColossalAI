@@ -22,8 +22,8 @@ from tempfile import TemporaryDirectory
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SMOKE_PROFILES = {
-    "core": ("test_npu_bf16_step",),
-    "gdn": ("test_npu_bf16_step", "test_npu_fla_gdn"),
+    "core": ("test_npu_bf16_step", "test_npu_hccl_collective"),
+    "gdn": ("test_npu_bf16_step", "test_npu_hccl_collective", "test_npu_fla_gdn"),
 }
 
 
@@ -85,6 +85,41 @@ def test_npu_bf16_step():
     optimizer.step()
     torch.npu.synchronize(device)
     assert not torch.equal(before, layer.weight.detach().cpu()), "BF16 optimizer step did not change weights"
+
+
+def test_npu_hccl_collective():
+    """Build a real HCCL communicator and run one collective through it.
+
+    test_npu_bf16_step never constructs a process group, so an environment that cannot start
+    HCCL still passes the smoke and then fails every distributed suite at its first collective.
+    That is not hypothetical: a container whose passwd has no entry for the runner's uid gets
+    "ra init failed, return[19]" out of hcclGetRootInfo, and a green single-card smoke said
+    nothing about it. All three Qwen L1 backbones are distributed, so the smoke has to prove the
+    communicator can be built.
+
+    One rank is deliberate. The failure is in building the communicator, not in the exchange
+    between ranks, so this catches the class without asking the scheduler for a second board.
+    Multi-rank behaviour belongs to the L1 suites.
+    """
+    import socket
+
+    import torch.distributed as dist
+
+    torch, device = _device_zero()
+    assert not dist.is_initialized(), "A previous case left a process group behind"
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="hccl", rank=0, world_size=1)
+    try:
+        tensor = torch.full((8,), 3.0, device=device)
+        dist.all_reduce(tensor)
+        torch.npu.synchronize(device)
+        assert torch.equal(tensor.cpu(), torch.full((8,), 3.0)), "Single-rank HCCL all_reduce altered the tensor"
+    finally:
+        dist.destroy_process_group()
 
 
 def test_npu_fla_gdn(record_testsuite_property):
