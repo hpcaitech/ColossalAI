@@ -1,5 +1,7 @@
 """Tests for Gemini composite operator wrappers."""
 
+import json
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -10,12 +12,13 @@ from torch.utils.checkpoint import checkpoint
 import colossalai
 from colossalai.booster import Booster
 from colossalai.booster.plugin import GeminiPlugin
+from colossalai.checkpoint_io.utils import save_config_file
 from colossalai.moe import EPMoELayer, GroupedMMExperts, ReferenceExperts
 from colossalai.nn.optimizer import HybridAdam
 from colossalai.tensor.colo_parameter import ColoParameter
+from colossalai.tensor.composite_param_op import gemini_param_op, run_module_as_param_op
 from colossalai.tensor.param_op_hook import ColoParamOpHook, ColoParamOpHookManager
 from colossalai.testing import spawn
-from colossalai.zero.gemini import gemini_param_op, run_module_as_param_op
 from colossalai.zero.gemini.chunk import Chunk
 from colossalai.zero.gemini.param_op import (
     GEMINI_EXPERTS_IMPL_NAME,
@@ -157,6 +160,40 @@ def test_enable_restore_hf_experts_skips_plain_module():
     dense = nn.Linear(8, 8)
     assert enable_gemini_experts_implementation(dense) is False
     restore_gemini_experts_implementation(dense)
+
+
+def test_hf_experts_implementation_round_trip_and_config_save(tmp_path):
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    config = Qwen3MoeConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        num_experts=4,
+        num_experts_per_tok=2,
+        experts_implementation="eager",
+    )
+    model = Qwen3MoeForCausalLM(config)
+    assert model.config._experts_implementation == "eager"
+
+    try:
+        assert enable_gemini_experts_implementation(model) is True
+        assert model.config._experts_implementation == GEMINI_EXPERTS_IMPL_NAME
+        assert enable_gemini_experts_implementation(model) is True
+        assert model.config._experts_implementation == GEMINI_EXPERTS_IMPL_NAME
+
+        save_config_file(model, str(tmp_path))
+        saved_config = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+        assert "_gemini_orig_experts_impl" not in saved_config
+    finally:
+        restore_gemini_experts_implementation(model)
+
+    assert model.config._experts_implementation == "eager"
 
 
 class _ModuleOpExperts(nn.Module):

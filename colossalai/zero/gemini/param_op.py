@@ -1,90 +1,19 @@
-"""Composite operator helpers for Gemini parameter lifecycle management."""
+"""Route Hugging Face experts through Gemini composite parameter operations."""
 
-from functools import partial, wraps
-from typing import Any, Callable, List
+from functools import partial
+from typing import Any
 
-import torch
 import torch.nn as nn
-from torch.nn.utils.stateless import _reparametrize_module
 
-from colossalai.tensor.colo_parameter import ColoParameter
-from colossalai.tensor.param_op_hook import ColoParamOpHookManager
+from colossalai.tensor.composite_param_op import run_module_as_param_op
 
 __all__ = [
     "GEMINI_EXPERTS_IMPL_NAME",
-    "gemini_param_op",
-    "run_module_as_param_op",
     "enable_gemini_experts_implementation",
     "restore_gemini_experts_implementation",
 ]
 
 GEMINI_EXPERTS_IMPL_NAME = "colossalai_gemini"
-
-
-def _collect_dispatch_objs(obj: Any, out: List[Any]) -> None:
-    if torch.is_tensor(obj):
-        out.append(obj)
-    elif isinstance(obj, (list, tuple)):
-        for item in obj:
-            _collect_dispatch_objs(item, out)
-    elif isinstance(obj, dict):
-        for item in obj.values():
-            _collect_dispatch_objs(item, out)
-
-
-def gemini_param_op(fn: Callable) -> Callable:
-    """Wrap a Python function so Gemini treats it as a single composite operator.
-
-    When called with one or more :class:`ColoParameter` arguments while Gemini hooks are active,
-    ``pre_op`` / ``post_op`` run once around the entire function body and inner view operations
-    (such as slicing, transpose, reshape, or squeeze) execute inside ``DisableTorchFunction``.
-    """
-    if fn.__name__.startswith("__"):
-        raise ValueError(
-            f"gemini_param_op cannot wrap dunder function {fn.__name__!r} because "
-            "ColoParameter.is_no_hook_op skips dunder names."
-        )
-
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        objs: List[Any] = []
-        _collect_dispatch_objs(args, objs)
-        if kwargs:
-            _collect_dispatch_objs(kwargs, objs)
-        if objs and torch.overrides.has_torch_function(objs):
-            # Pass the unwrapped `fn` so ColoTensor.__torch_function__ executes `fn`
-            # directly under DisableTorchFunction without re-entering `wrapper`.
-            return torch.overrides.handle_torch_function(fn, objs, *args, **kwargs)
-        return fn(*args, **kwargs)
-
-    return wrapper
-
-
-def run_module_as_param_op(module: nn.Module, inner_fn: Callable, *args, **kwargs):
-    """Execute a module invocation as a single composite operator under Gemini.
-
-    Pass the parameters to :meth:`ColoParameter.__torch_function__` and bind the resulting
-    views for ``inner_fn``. The outer module call owns the forward hooks.
-    """
-    if getattr(module, "_gemini_inside", False) or not ColoParamOpHookManager.has_hook():
-        return inner_fn(*args, **kwargs)
-
-    named_params = list(module.named_parameters())
-    if not named_params or not any(isinstance(p, ColoParameter) for _, p in named_params):
-        return inner_fn(*args, **kwargs)
-
-    names = [n for n, _ in named_params]
-    params = tuple(p for _, p in named_params)
-
-    def module_as_op(param_views, *call_args, **call_kwargs):
-        module._gemini_inside = True
-        try:
-            with _reparametrize_module(module, dict(zip(names, param_views)), tie_weights=True):
-                return inner_fn(*call_args, **call_kwargs)
-        finally:
-            module._gemini_inside = False
-
-    return ColoParameter.__torch_function__(module_as_op, (ColoParameter,), (params, *args), kwargs)
 
 
 def _get_hf_experts_registry():
@@ -132,8 +61,6 @@ def _is_hf_experts_module(module: nn.Module, registry: Any) -> bool:
 def _gemini_experts_forward(self: nn.Module, *args, **kwargs):
     registry = _get_hf_experts_registry()
     orig_impl = getattr(self, "_gemini_orig_experts_impl", None)
-    if orig_impl is None:
-        orig_impl = getattr(getattr(self, "config", None), "_gemini_orig_experts_impl", None)
     fallback = type(self).forward.__wrapped__
     if registry is not None and orig_impl is not None and orig_impl != GEMINI_EXPERTS_IMPL_NAME:
         inner = registry.get_interface(orig_impl, fallback)
@@ -155,9 +82,7 @@ def enable_gemini_experts_implementation(model: nn.Module) -> bool:
     model_cfg = getattr(model, "config", None)
     model_orig_impl = getattr(model_cfg, "_experts_implementation", None)
     if model_orig_impl == GEMINI_EXPERTS_IMPL_NAME:
-        model_orig_impl = getattr(model_cfg, "_gemini_orig_experts_impl", None)
-    if model_cfg is not None:
-        model_cfg._gemini_orig_experts_impl = model_orig_impl
+        model_orig_impl = getattr(model, "_gemini_orig_experts_impl", None)
 
     for submod in experts_modules:
         sub_cfg = getattr(submod, "config", None)
@@ -194,9 +119,6 @@ def restore_gemini_experts_implementation(model: nn.Module) -> None:
     for submod in experts_modules:
         if hasattr(submod, "_gemini_orig_experts_impl"):
             delattr(submod, "_gemini_orig_experts_impl")
-    model_cfg = getattr(model, "config", None)
-    if model_cfg is not None and hasattr(model_cfg, "_gemini_orig_experts_impl"):
-        delattr(model_cfg, "_gemini_orig_experts_impl")
     if hasattr(model, "_gemini_wrapped_experts_modules"):
         delattr(model, "_gemini_wrapped_experts_modules")
     if hasattr(model, "_gemini_orig_experts_impl"):

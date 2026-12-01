@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from colossalai.zero.gemini.param_op import gemini_param_op
+from colossalai.tensor.composite_param_op import gemini_param_op
 
 from .dispatcher import DispatchOutput
 
