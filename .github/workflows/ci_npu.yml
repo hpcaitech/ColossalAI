@@ -2,9 +2,23 @@ name: CI / Ascend 910B
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - npu/dev
       - main
+    # Only the paths that can change what a board actually runs. These hosts are
+    # shared with other people's training jobs, so a documentation-only pull
+    # request should not queue for hardware somebody else is waiting on.
+    paths:
+      - .github/scripts/ci/**
+      - .github/workflows/ci_npu.yml
+      - colossalai/**
+      - extensions/**
+      - docker/torch213-npu/**
+      - requirements/**
+      - tests/**
+      - pytest.ini
+      - setup.py
   workflow_dispatch:
     inputs:
       profile:

@@ -240,8 +240,10 @@ bash .github/scripts/ci/run_npu_container.sh ../results/npu-first-run
 
 ### Running on every pull request
 
-The same workflow also runs on `pull_request` against `npu/dev` and `main`.
-Two jobs make that safe to put on a machine other people are working on.
+The same workflow also runs on `pull_request` against `npu/dev` and `main`,
+narrowed by `paths:` to the sources that can change what a board runs, so a
+documentation-only change never queues for hardware. Two jobs then make the
+run itself safe to put on a machine other people are working on.
 
 `Check idle 910B capacity` asks `check_idle_npus.py` how many boards are free.
 If the answer is short of what the run needs, the job still succeeds, writes
@@ -252,7 +254,11 @@ failed** -- somebody else's training job is not a defect in the pull request.
 `COLOSSAL_NPU_DEVICES=auto`, which picks the boards again **inside the pool
 lock**, immediately before `docker create`. The capacity job decides whether
 starting is worth it; this second choice is what keeps a run off a board that
-was taken while the job waited. Results go to the job summary as a table of
+was taken while the job waited. If that second pick comes up short the job
+**fails** rather than skipping: a green check that ran nothing would be worse
+than a red one somebody has to read, so expect an occasional red that belongs
+to the host's other users rather than to the pull request. Results go to the
+job summary as a table of
 suites, counts, and any failure message, so reviewing a run does not mean
 downloading an artifact. The artifact is still uploaded for the full logs.
 
