@@ -1,0 +1,2 @@
+# Vendor mirror artifact. SHA-256 is recorded in the official v3.6.0 GitHub release.
+triton-ascend @ https://mirrors.huaweicloud.com/ascend/repos/pypi/triton-ascend/triton_ascend-3.6.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl --hash=sha256:f10e5b1eedbafe94d058dda15794c94b38af71890f8bfa3cb1223f0437c81043

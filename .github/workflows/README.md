@@ -9,6 +9,292 @@ the workflow files that are currently present in this directory.
 A pull request that changes `version.txt` is treated as a release pull request
 by the release workflows.
 
+## Ascend 910B CI
+
+With the project dependencies installed and an NPU allocated, the Qwen
+backbone owners can run the commands below from the repository root of their
+own branch. `core` completes one BF16 forward, backward, and parameter update
+on a single card, and then builds an HCCL communicator and runs one collective
+through it. In a verified FLA environment, `gdn` additionally checks the Gated
+DeltaNet forward and backward.
+
+The collective is in the smoke profile because a single-card step alone says
+nothing about whether this environment can run a distributed suite, and all
+three Qwen L1 backbones are distributed. One rank is enough to catch that
+class: the failure is in building the communicator, not in the exchange
+between ranks.
+
+```bash
+python -m tests.kit.run_npu_ci --smoke --profile core --output ../results/npu-core
+python -m tests.kit.run_npu_ci --smoke --profile gdn --output ../results/npu-gdn
+```
+
+To test your own change, put a pytest file or node ID after `--`. The example
+below uses a test file that already exists in the repository to show the
+selection syntax; once N2 and N3 have training cases, substitute the
+corresponding node. Multi-card cases check the visible card count through
+`--devices N`, and each case decides how it launches its own processes.
+
+```bash
+python -m tests.kit.run_npu_ci --devices 1 --output ../results/npu-selected -- tests/test_shardformer/test_npu_attention_args.py
+```
+
+### Nightly batch runs on the host
+
+Run this on a 910B2 host that has the project training dependencies and the
+CANN environment configured, from a checkout that contains the model tests.
+Set the three environment variables to the pytest files or node IDs that exist
+on that branch; repeat an argument when one model has several test groups.
+`--devices` takes the number of cards this round needs, and `--pool` restricts
+which physical cards may be used.
+
+```bash
+python -m tests.kit.run_npu_nightly --output-dir ../results/npu-nightly \
+  --lock ../npu-ci.lock --devices 2 --profile core \
+  --qwen3-moe "$QWEN3_MOE_TEST" --qwen3-5 "$QWEN35_DENSE_TEST" \
+  --qwen3-5-moe "$QWEN35_MOE_TEST"
+```
+
+The `gdn` profile needs a C++ toolchain: the Triton-Ascend backend compiles a
+pybind11 extension on the fly during initialization and accepts only
+`clang++`, `g++`, or `CC`. The official images ship the toolchain and its
+headers. When no toolchain is present the launcher takes no card and no lock;
+it steps aside with exit code 2 and records the reason in `run.log`.
+
+The owner of `BMS-JSMX-20260720-02` installed `gcc-c++` and `libstdc++-devel`
+on 2026-11-26, **so `gdn` now runs on bare metal on that host and no longer
+requires `--container`** (before then the host had only `gcc`, and GDN could
+run only inside the image). Running `gdn` on bare metal requires `PYTHONPATH`
+to include the directory holding FLA and Triton-Ascend: that environment
+installs them into a `--target` overlay, and the CANN initialization script
+runs `unset PYTHONPATH`, so the overlay has to be added back after sourcing
+it. The `core` profile deliberately leaves the overlay out, to preserve the
+"no FLA installed" semantics.
+
+FLA derives its chunk size from the Unified Buffer capacity, and in most
+environments it cannot import `tbe.common.platform` (CANN keeps it under its
+own site-packages and it depends on scipy), so it falls back to a conservative
+65536 bytes -- **the real figure for a 910B2 is 196608**, from the
+`data/platform_config/Ascend910B2.ini` shipped with CANN. FLA reads
+`ASCEND_UB_CAPACITY_BITS` in **bits**, so this host sets
+`196608 * 8 = 1572864`. The container launcher forwards this variable into the
+container; the container environment is an explicit allowlist, so not
+forwarding it is the same as not setting it. On a different machine, read the
+SoC name `torch_npu` reports and then the matching `.ini`, and do not copy
+this number.
+
+The launcher holds the lock shared by the card pool and reads `npu-smi info`
+twice, two seconds apart. A 910B2 is selected only when both samples show no
+compute process, zero AICore utilization, a healthy state, and no more than
+4096 MB of HBM in use. That memory threshold follows the roughly 3.4 GiB a
+resident driver keeps on an idle card on this host. When
+`COLOSSAL_NPU_DEVICES` or `ASCEND_RT_VISIBLE_DEVICES` is set, selection stays
+within that range. If too few cards are free or the lock is held, the reason
+is recorded, this round exits, and the next scheduled run retries.
+
+Each run creates a `nightly-*` directory under the output directory holding
+the card state, `run.log`, `junit.xml`, and `summary.md`. Once the model tests
+have run, `l1/` also keeps their individual pytest logs. Exit code 0 means the
+smoke test and all three models passed, 1 means a run or test failure, and 2
+means uncovered cases or too few idle cards. A model that is not wired up yet
+can have its argument omitted, and the summary states that its cases are
+missing.
+
+For scheduled runs, add the line below to the crontab of the account that owns
+scheduling. A shared account may not have that permission: `devuser` on
+`BMS-JSMX-20260720-02` is refused by both `crontab` and `at` and has no usable
+`systemd --user`, so such a host needs a privileged account, a system-level
+`cron.d` entry, or a resident process to trigger it. Replace the example
+absolute paths with real ones. `npu-nightly.env` is the host's shell
+configuration and carries the same CANN initialization, `PATH`, and three test
+nodes as an interactive run. The example uses the scheduling host's local time
+and starts one round at 00:10 every day.
+
+```cron
+10 0 * * * /bin/bash -c '. /path/to/npu-nightly.env && cd /path/to/colossalai-npu && exec /path/to/train-env/bin/python -B -m tests.kit.run_npu_nightly --output-dir /path/to/results/npu-nightly --lock /path/to/npu-ci.lock --devices 2 --profile core --qwen3-moe "$QWEN3_MOE_TEST" --qwen3-5 "$QWEN35_DENSE_TEST" --qwen3-5-moe "$QWEN35_MOE_TEST"'
+```
+
+When the official image is already loaded on the host, set
+`COLOSSAL_NPU_IMAGE` to the full image ID for that profile and add
+`--container` to the nightly command; card selection, batching, and the
+summary stay the same. Manual container smoke runs and the nightly run should
+use the same lock file.
+
+### Building the image and manual Actions runs
+
+Build the dependency image from the repository root on an ARM64 host that is
+able to build. The base image uses the project's pinned Python 3.12, CANN
+9.1.0, and torch-npu 2.13.0rc1; `NPU_IMAGE` can point at the same base on an
+internal registry. Take the local image ID once the build succeeds.
+
+```bash
+docker build -f docker/torch213-npu/Dockerfile \
+  --build-arg NPU_IMAGE=image-cloud.luchentech.com/ascendai/torch-npu:2.13.0rc1-cann9.1.0-910b-openeuler24.03-py3.12 \
+  -t colossalai-npu-ci:torch213 .
+docker image inspect --format '{{.Id}}' colossalai-npu-ci:torch213
+```
+
+Docker on `BMS-JSMX-20260720-02` is **18.09.0 (API 1.39)**, which settles
+three things. First, the container launcher cannot use flags that exist only
+in later versions: `--pull` did not reach `docker create` until 20.10, and
+18.09 exits on an unknown flag before it creates the container, which would
+mean not a single NPU job starts on this machine. The
+`test_launcher_avoids_flags_newer_than_docker_18_09` case in
+`test_npu_container.py` guards this, because the fake docker the unit tests
+use accepts anything and would never catch it on its own.
+
+Second, `RUN --mount=type=bind` in the `Dockerfile` is BuildKit syntax, and
+BuildKit on 18.09 is opt-in and not yet validated on this host. If the build
+reports a syntax error, move to a newer ARM64 builder, or change the wheel
+cache to fetch from the fixed URLs and hashes in the lock file inside the same
+`RUN`, deleting them right after install so they never land in a layer.
+
+Third, the runc on this machine cannot load a seccomp filter into its 5.10
+kernel and reports `unable to init seccomp: error loading seccomp filter into
+kernel: errno 524`, so **every container exits 125 at the `docker create`
+stage**. Measured A/B: the default profile exits 125, and with
+`--security-opt seccomp=unconfined` it exits 0, with `/dev/davinci0` visible
+inside the container, `torch.npu.is_available() == True`, and a BF16 matrix
+multiply completing. The container launcher therefore supports
+`COLOSSAL_NPU_SECCOMP`: left empty it keeps the daemon's default profile, so
+other runners stay tight, and it relaxes only when the value is `unconfined`
+or a readable profile path, which should be set only on the hosts that need
+it. Seccomp is the only thing relaxed; the rest stands -- non-root user,
+`no-new-privileges`, `--network none`, and a read-only source mount. This
+variable is validated along with the other inputs before the card-pool lock is
+taken, so a job with an invalid value never queues.
+
+**`docker build` does not work on this machine; the image is produced with
+`docker run` plus `docker commit`.** The seccomp relaxation above applies only
+to `docker run`. The classic builder's CLI accepts `--security-opt`, but the
+daemon refuses it outright (`The daemon on this platform does not support
+setting security options on build`), and `DOCKER_BUILDKIT=1` does not help
+either: its executor hits the same `errno 524` on the **first COPY step**. So,
+until the work moves to an ARM64 host that can build normally, the procedure
+here is to start a container from the pinned base with `seccomp=unconfined`,
+run the `Dockerfile` steps in order, and `docker commit`. **The `Dockerfile`
+remains the single source of truth** -- when reproducing it, the file list and
+the `sha256sum` order must match the recipe, so that the `npu-inputs.sha256`
+the container launcher verifies does not change. Use a bind mount instead of
+`COPY` for the wheel cache; a bind mount never enters the writable layer,
+which is equivalent to a multi-stage build keeping it out of the published
+image.
+
+**The container gets an account for the uid it runs as.** The launcher copies
+the image's `/etc/passwd` and `/etc/group`, appends an entry for the host user,
+and binds both in read-only. Ascend's trace layer resolves the caller through
+`getpwuid` while the device initialises and treats a miss as fatal, after which
+HCCL cannot start: `hcclGetRootInfo` returns 19 and every collective fails with
+`ra init failed, return[19]`. On `BMS-JSMX-20260720-02` a one-rank HCCL
+`all_reduce` fails as uid 1001 and passes as uid 0, and still passes as uid 0
+with `--cap-drop=ALL`, so this is neither capabilities nor file permissions; it
+is also unaffected by `/etc/hccn.conf`, the log directory and `--network none`.
+Running the container as root would fix it too, and would trade the sandbox for
+a line of text.
+
+**Where dependencies come from.** This host measures roughly 30 kB/s to
+`pypi.org`, 7 minutes 40 seconds for a 14 MB numpy, so a build that goes
+straight to pypi times out. Point `PIP_INDEX_URL` at a local PEP 503 index.
+Note also that `requirements-vision.lock` pins torchvision by direct https
+URL, which pip fetches regardless of `--index-url`, so a fully offline build
+fails at that step on DNS; the remaining 114 shared locks are verified to
+resolve completely offline.
+
+`devuser` reaches the root daemon through the **`docker` group**, with no
+sudo. Two things follow from that: membership in the group is equivalent to
+host root, so it is used only to build and run this project; and
+`/var/lib/docker` shares `/dev/sda2` with the workspace while several
+colleagues run containers on this machine. Check `df -h /` and
+`docker system df` before building, and do not fill the shared root partition.
+
+The GDN candidate image adds `--build-arg NPU_PROFILE=gdn` to the same build
+command and uses a separate tag. It pins the FLA and Triton-Ascend versions
+the team validated and keeps the record of known version conflicts between the
+vendor wheels and the shared dependencies. On its first run against a card,
+assign the candidate image ID to `COLOSSAL_NPU_IMAGE`, run the container
+launcher below with `COLOSSAL_NPU_PROFILE=gdn`, check the `pip-check.txt` it
+writes and the GDN JUnit results, and only then register the Actions
+variables. [Image recipe and dependency notes](../../docker/torch213-npu/README.md)
+
+Give the private repository's Linux ARM64 self-hosted runner the label
+`colossalai-npu-910b` and configure the table below in the repository's
+Actions variables. Device mapping uses the driver's `/dev/davinciN` nodes and
+read-only driver directories. [Ascend container device mounting](https://www.hiascend.com/document/detail/en/mindie/230/quickstart/mindiesd_quickstart_0003.html)
+
+| Variable | Value |
+| --- | --- |
+| `COLOSSAL_NPU_IMAGE` | Full `sha256:…` ID of the core image from the step above, or a `repository@sha256:…` already loaded on the host. |
+| `COLOSSAL_NPU_GDN_IMAGE` | Full image ID or digest that passed GDN validation, used by jobs that select `gdn` manually. |
+| `COLOSSAL_NPU_DEVICES` | Physical card indices assigned to CI, comma separated. One card is enough for the default smoke test. |
+| `COLOSSAL_NPU_LOCK` | Absolute path of the lock file shared by this set of cards; the parent directory must be writable by the runner. Manual container jobs use the same lock. |
+
+The workflow runs on a private repository only. Under **CI / Ascend 910B** in
+Actions you can dispatch it by hand against your branch, choosing `core` or
+`gdn` and optionally one pytest node. When first configuring the runner,
+export `COLOSSAL_NPU_IMAGE`, `COLOSSAL_NPU_DEVICES`, and `COLOSSAL_NPU_LOCK`
+and use the same launcher to validate the core path.
+
+```bash
+bash .github/scripts/ci/run_npu_container.sh ../results/npu-first-run
+```
+
+### Running on every pull request
+
+The same workflow also runs on `pull_request` against `npu/dev` and `main`,
+narrowed by `paths:` to the sources that can change what a board runs, so a
+documentation-only change never queues for hardware. Two jobs then make the
+run itself safe to put on a machine other people are working on.
+
+`Check idle 910B capacity` asks `check_idle_npus.py` how many boards are free.
+If the answer is short of what the run needs, the job still succeeds, writes
+the reason into the job summary, and the run below is **skipped rather than
+failed** -- somebody else's training job is not a defect in the pull request.
+
+`Smoke on an idle 910B` then runs the container launcher with
+`COLOSSAL_NPU_DEVICES=auto`, which picks the boards again **inside the pool
+lock**, immediately before `docker create`. The capacity job decides whether
+starting is worth it; this second choice is what keeps a run off a board that
+was taken while the job waited. If that second pick comes up short the job
+**fails** rather than skipping: a green check that ran nothing would be worse
+than a red one somebody has to read, so expect an occasional red that belongs
+to the host's other users rather than to the pull request. Results go to the
+job summary as a table of
+suites, counts, and any failure message, so reviewing a run does not mean
+downloading an artifact. The artifact is still uploaded for the full logs.
+
+Both jobs carry the same guard, which `check_pr_runner_policy.py` and
+`test_draft_pr_workflows.py` enforce: a private repository, a head branch in
+this repository rather than a fork, an author who is an owner, member, or
+collaborator, and a pull request that has left draft. `concurrency` cancels a
+superseded run, because queuing work for a commit nobody will look at spends
+capacity that belongs to somebody else.
+
+Three settings control how boards are chosen.
+
+| Variable | Meaning |
+| --- | --- |
+| `COLOSSAL_NPU_DEVICES` | Explicit board indices, or `auto` to choose from whatever is free at launch time. |
+| `COLOSSAL_NPU_POOL` | With `auto`, the boards CI may use at all. Empty means every board on the host. Keep this set to the indices the host's owner allocated. |
+| `COLOSSAL_NPU_DEVICE_COUNT` | With `auto`, how many boards one run needs. Empty means one. |
+
+Three more repository variables carry the host's own quirks into the run. Each
+is empty by default and empty means the strict behaviour, so a host that does
+not need one simply never sets it.
+
+| Variable | Set it when |
+| --- | --- |
+| `COLOSSAL_NPU_SECCOMP` | The host's runc cannot load a seccomp filter, as described below. `unconfined` on the reserved 910B; without it every container exits 125 at `docker create`. |
+| `COLOSSAL_NPU_INIT` | The daemon has no `docker-init` binary. `0` on the reserved 910B. |
+| `ASCEND_UB_CAPACITY_BITS` | Running the `gdn` profile, which otherwise falls back to a third of the real Unified Buffer. `1572864` for a 910B2; read the SoC's own `.ini` on any other machine. |
+
+**Two limits worth stating plainly.** `npu-smi` reports what is running now, so
+this can refuse a board somebody is using but cannot know about one somebody is
+about to use. And the pool lock only coordinates the jobs that take it; a
+colleague starting work by hand does not. Choosing inside the lock shortens the
+exposure to about a second and the run releases its boards as soon as it is
+done, but neither removes it. Raising `BOARDS_REQUIRED` or narrowing
+`COLOSSAL_NPU_POOL` is the lever if the host's owner wants more headroom.
+
 ## Three-layer CI rollout
 
 The replacement test pipeline is being qualified in three resource tiers. The

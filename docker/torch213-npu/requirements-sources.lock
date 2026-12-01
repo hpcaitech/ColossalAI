@@ -1,0 +1,4 @@
+# GPU-aligned pins without CPython 3.12 aarch64 wheels. Hashes identify PyPI source archives.
+# Install with --no-deps --no-build-isolation and the locked build tools already installed.
+contexttimer==0.3.3 --hash=sha256:35a1efd389af3f1ca509f33ff23e17d98b66c8fde5ba2a4eb8a8b7fa456598a5
+coverage==7.2.3 --hash=sha256:d298c2815fa4891edd9abe5ad6e6cb4207104c7dd9fd13aea3fdebf6f9b91259
