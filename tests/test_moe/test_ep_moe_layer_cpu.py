@@ -12,6 +12,7 @@ from colossalai.tensor.moe_tensor.api import (
     is_moe_tensor_ep_fused,
 )
 from colossalai.testing import rerun_if_address_is_in_use, spawn
+from tests.kit.numerics.scenarios._distributed import destroy_worker_process_group
 
 NUM_EXPERTS, HIDDEN, INTERMEDIATE = 4, 8, 4
 
@@ -37,7 +38,7 @@ def test_ep_moe_layer_default_process_group(initialized: bool, tmp_path):
                 assert get_ep_size(param) == 1
     finally:
         if initialized:
-            dist.destroy_process_group()
+            destroy_worker_process_group()
 
 
 def _full_weights():
@@ -85,7 +86,7 @@ def _run_load_full_experts(rank, world_size, port):
         with pytest.raises(RuntimeError, match="size mismatch"):
             layer.load_state_dict({"gate_up_proj": torch.tensor(1.0), "down_proj": local_down})
     finally:
-        dist.destroy_process_group()
+        destroy_worker_process_group()
 
 
 @rerun_if_address_is_in_use()
@@ -121,7 +122,7 @@ def _run_checkpoint_roundtrip(rank, world_size, port):
         assert torch.equal(restored.experts.gate_up_proj, gate_up[local.start : local.stop])
         assert torch.equal(restored.experts.down_proj, down[local.start : local.stop])
     finally:
-        dist.destroy_process_group()
+        destroy_worker_process_group()
 
 
 @rerun_if_address_is_in_use()
