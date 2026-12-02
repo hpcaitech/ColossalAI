@@ -101,6 +101,12 @@ case "${BATCH}" in
             tests/test_tensor/test_dtensor/test_dtensor_sharding_spec.py
             tests/test_tensor/test_shape_consistency.py
             tests/test_tensor/test_sharding_spec.py
+            tests/test_zero/test_gemini/test_composite_param_op.py::test_gemini_param_op_rejects_dunder
+            tests/test_zero/test_gemini/test_composite_param_op.py::test_gemini_param_op_cpu_interception_and_no_recursion
+            tests/test_zero/test_gemini/test_composite_param_op.py::test_run_module_as_param_op_cpu_interception
+            tests/test_zero/test_gemini/test_composite_param_op.py::test_run_module_as_param_op_restores_parameters_on_error
+            tests/test_zero/test_gemini/test_composite_param_op.py::test_enable_restore_hf_experts_skips_plain_module
+            tests/test_zero/test_gemini/test_composite_param_op.py::test_hf_experts_implementation_round_trip_and_config_save
         )
         ;;
     2|02)
