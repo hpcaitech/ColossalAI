@@ -1,7 +1,6 @@
 """Exercise nightly resource selection and reporting without an accelerator."""
 
 import fcntl
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -116,30 +115,52 @@ class CalibrationSelectionTests(unittest.TestCase):
         self.assertIsNotNone(skipped)
         self.assertEqual(skipped.get("message"), "Not in this checkout")
 
-    def test_include_calibration_skips_instead_of_running_a_missing_file(self):
-        # The calibration suite only exists on the Qwen3 acceptance branch. On the CI branch the
-        # flag used to append the path anyway, so pytest exited 4 and the batch reported the
-        # opaque "No pytest cases reported" against a file nobody could find.
-        self.assertFalse((batch.REPO_ROOT / batch.CALIBRATION).is_file())
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                str(batch.REPO_ROOT / "tests/kit/run_qwen_l1.py"),
-                "--output-dir",
-                str(self.root),
-                "--include-calibration",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+    def _batch_with_calibration(self, calibration):
+        """Run the batch in-process with CALIBRATION pointed at a repo-relative path we choose.
+
+        Which half of --include-calibration runs depends on whether that path is in the
+        checkout, so the test states the path instead of reading the real tree. The
+        calibration suite is on npu/dev now, and a test that asserted its absence flipped
+        meaning the day it landed.
+        """
+        argv = ["batch", "--output-dir", str(self.root), "--include-calibration"]
+        real_run_suite = batch.run_suite
+        started = []
+
+        def record(name, selectors, output, scratch, missing=batch.NO_SELECTOR):
+            # argparse's append action leaves an unused backbone at None rather than [].
+            started.append((name, list(selectors or [])))
+            # Report every suite as having nothing to run, so no pytest is ever started.
+            return real_run_suite(name, [], output, scratch, missing)
+
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(batch, "CALIBRATION", calibration),
+            patch.object(batch, "run_suite", record),
+        ):
+            status = batch.main()
         summary = next(self.root.glob("qwen-l1-*/summary.md")).read_text()
-        self.assertIn(f"Calibration suite not in this checkout: {batch.CALIBRATION}", summary)
+        return status, summary, started
+
+    def test_include_calibration_skips_instead_of_running_a_missing_file(self):
+        # The flag used to append the path whether or not the checkout had it, so pytest exited
+        # 4 and the batch reported the opaque "No pytest cases reported" against a file nobody
+        # could find.
+        missing = "tests/test_booster/test_plugin/test_not_in_this_checkout.py"
+        self.assertFalse((batch.REPO_ROOT / missing).is_file())
+        status, summary, started = self._batch_with_calibration(missing)
+        self.assertEqual(status, 2)
+        self.assertIn(f"Calibration suite not in this checkout: {missing}", summary)
         self.assertIn("| qwen3_calibration | skipped |", summary)
-        # pytest must not have been started for it at all.
-        self.assertEqual(list(self.root.glob("qwen-l1-*/qwen3_calibration.log")), [])
+        # pytest must not have been handed the path at all.
+        self.assertIn(("qwen3_calibration", []), started)
+
+    def test_include_calibration_runs_the_file_once_the_checkout_has_it(self):
+        # The other half, and the state npu/dev is in now: the selector has to reach the suite.
+        present = "tests/kit/run_qwen_l1.py"
+        self.assertTrue((batch.REPO_ROOT / present).is_file())
+        _, _, started = self._batch_with_calibration(present)
+        self.assertIn(("qwen3_calibration", [present]), started)
 
 
 if __name__ == "__main__":
