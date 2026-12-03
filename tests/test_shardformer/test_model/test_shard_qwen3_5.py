@@ -54,6 +54,8 @@ STEPS = 3
 # the ZeRO arms snapshot a BF16 working copy, so a step must outrun BF16's resolution
 LR = 1e-2
 PLUGINS = ["ddp", "zero1", "zero2"]
+# ``device_count`` raises on the CPU accelerator, so the name is read first and short-circuits
+FEWER_THAN_TWO_DEVICES = get_accelerator().name == "cpu" or get_accelerator().device_count() < 2
 
 
 # ---------------------------------------------------------------- the policy, on CPU
@@ -330,7 +332,7 @@ def _run_matrix(rank, world_size, port):
         dist.destroy_process_group()
 
 
+@pytest.mark.skipif(FEWER_THAN_TWO_DEVICES, reason="requires two allocated devices")
 @pytest.mark.parametrize("world_size", [1, 2])
 def test_qwen3_5_training(world_size):
-    assert get_accelerator().device_count() >= world_size, f"Requires {world_size} allocated devices"
     spawn(_run_matrix, world_size)
