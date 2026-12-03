@@ -33,6 +33,8 @@ TESTS=(
     tests/test_shardformer/test_npu_attention_args.py
     tests/test_shardformer/test_layer/test_attention_backends.py
     tests/test_shardformer/test_qwen3_moe_policy_cpu.py
+    tests/test_shardformer/test_model/test_shard_qwen3_5.py
+    tests/test_shardformer/test_model/test_shard_qwen3_5_moe.py
     tests/test_tensor/test_dtensor/test_dtensor_sharding_spec.py
     tests/test_tensor/test_shape_consistency.py
     tests/test_tensor/test_sharding_spec.py
