@@ -11,6 +11,7 @@ from colossalai.booster.plugin import LowLevelZeroPlugin, TorchDDPPlugin
 from colossalai.lazy import LazyInitContext, LazyTensor
 from colossalai.testing import assert_equal_in_group, spawn
 from tests.kit.model_zoo.transformers.qwen3 import tiny_qwen3, tiny_qwen3_data
+from tests.kit.numerics.scenarios._distributed import destroy_worker_process_group
 
 
 def _boost(booster, model):
@@ -82,8 +83,12 @@ def _train_and_reload(rank, world_size, port, accelerator_name, zero_stage, chec
         with torch.no_grad():
             assert torch.isfinite(restored(**batch).loss)
     finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
+        # Not a bare dist.destroy_process_group(). The CPU preflight below runs Gloo workers, and
+        # torch 2.5 -- the version the Layer 1 CPU gate installs -- tears a generic ProcessGroup's
+        # backends down while holding the GIL, which deadlocks against a Gloo worker returning from
+        # a Python callback. The helper releases through Gloo's own no-GIL holder first. It returns
+        # early when nothing is initialized, so the is_initialized() guard is no longer needed.
+        destroy_worker_process_group()
 
 
 @pytest.mark.parametrize("world_size", [1, 2], ids=["1-rank", "2-rank"])
