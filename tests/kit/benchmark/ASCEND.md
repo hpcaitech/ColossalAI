@@ -91,11 +91,19 @@ measured peak in `metrics/compute.py`.
 `transformers_qwen3_for_causal_lm` at `0.6b`, `zero2_bf16`, sequence 4096 × micro-batch 1, random weights, one
 device, 5 warmup and 20 timed steps twice — the same commit and the same command on both machines:
 
-| machine | Tokens/s per device | MFU (measured peak) | Step time | Peak reserved |
-| --- | --- | --- | --- | --- |
-| Ascend910B2 | 8,871 | 15.2% | 461.7 ms | 30.15 GiB |
-| NVIDIA H20 | 14,476 | 51.3% | 283.0 ms | 28.77 GiB |
+| machine | Tokens/s per device | MFU (measured peak) | Step time | Peak reserved | Repeat spread |
+| --- | --- | --- | --- | --- | --- |
+| Ascend910B2 | 9,568 | 16.4% | 428.1 ms | 30.15 GiB | 1.9% |
+| NVIDIA H20 | 14,480 | 51.3% | 282.9 ms | 28.77 GiB | 0.1% |
 
 Read it as a shape, not as a result for your model: it is a 0.6 B model at one micro-batch, chosen because it needs
 no weights from the network, and the GPU side ran from a source tree with no compiled extensions. The FLOPs formula
 and the counter agreed to +0.00% on both sides, so neither report carries an unverified MFU.
+
+### Expect to repeat a run on this host
+
+The repeat spread above is 1.9%, under the 5% at which a report declares the machine unstable and its numbers
+incomparable. It is not reliably that low: the run before it, same command and same commit, came back at 15.2% and
+was flagged, and the two differ by 8% in throughput — other people's jobs come and go on the host between runs. A
+flagged run is not a run to explain away; measure it again. Boards that were busy when you started the search are
+also the reason `--scaling` over 8 boards is the scenario to plan a quiet window around rather than to retry.
