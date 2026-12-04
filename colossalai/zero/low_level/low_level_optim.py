@@ -742,6 +742,11 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
             self._sync_grad()
         else:
             self._run_reduction()
+            # When ZeRO-1 runs with overlap_communication=True and earlier microbatches used
+            # no_sync(), parameters that only appeared in no_sync() microbatches were skipped
+            # by the backward hook and still have unreduced gradients in param.grad.
+            if not partition_grad:
+                self._sync_grad()
 
     # this context comes from pytorch DDP
     @contextmanager
