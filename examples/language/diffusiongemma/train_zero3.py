@@ -20,7 +20,8 @@ from transformers import AutoTokenizer, DiffusionGemmaForBlockDiffusion
 import colossalai
 from colossalai.booster import Booster
 from colossalai.booster.plugin import GeminiPlugin
-from colossalai.nn.diffusion_categorical import categorical_diffusion_loss, sample_categorical_tokens
+from colossalai.nn.diffusion import sample_categorical_tokens
+from colossalai.nn.loss.diffusion import categorical_diffusion_loss
 from colossalai.nn.optimizer import HybridAdam
 from colossalai.shardformer.modeling.diffusion_gemma import (
     DiffusionGemmaTrainingModel,

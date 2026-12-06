@@ -6,8 +6,9 @@ See [scope, shared contract and commands](../../../docs/DIFFUSIONGEMMA-PREPARATI
 
 The training adapter is in `colossalai.shardformer.modeling.diffusion_gemma`;
 this example's `training.py` preserves the original imports. Production callers
-must supply a per-example objective. The common tiny numerical entry uses the
-candidate `colossalai.nn.diffusion_categorical` extension; independent formulas
+must supply a per-example objective. The common tiny numerical entry uses
+`colossalai.nn.diffusion.sample_categorical_tokens` and
+`colossalai.nn.loss.diffusion.categorical_diffusion_loss`; independent formulas
 under `tests/test_diffusiongemma` are test-only.
 
 ## Parameter-sharded smoke entry

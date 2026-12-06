@@ -79,3 +79,29 @@ def masked_token_cross_entropy(logits: Tensor, labels: Tensor, *, reduction: str
     _, losses = _selected_cross_entropy(logits, labels)
     numerator = losses.sum()
     return numerator if reduction == "sum" else numerator / max(losses.numel(), 1)
+
+
+def categorical_diffusion_loss(logits: Tensor, labels: Tensor, valid_mask: Tensor) -> Tensor:
+    """Return unweighted CE for every valid target, separately per example.
+
+    Reuse the shared per-sequence objective with unit loss weights. These ones
+    disable inverse-probability weighting; they are not corruption probabilities.
+    All labels must be vocabulary IDs, including positions excluded by the mask.
+    Empty target rows return differentiable zero. Low-precision CE accumulates
+    in FP32 and FP64 references retain FP64.
+    """
+    if logits.ndim != 3 or not logits.is_floating_point() or 0 in logits.shape:
+        raise ValueError("logits must be nonempty floating (batch, length, vocabulary)")
+    if labels.dtype != torch.long or labels.shape != logits.shape[:2] or labels.device != logits.device:
+        raise ValueError("labels must be int64 with the logits batch/length shape and device")
+    if ((labels < 0) | (labels >= logits.shape[-1])).any():
+        raise ValueError("All labels must be vocabulary IDs; use valid_mask to select supervision")
+    if valid_mask.dtype != torch.bool or valid_mask.shape != labels.shape or valid_mask.device != labels.device:
+        raise ValueError("valid_mask must be boolean with the labels shape and device")
+    return masked_diffusion_loss(
+        logits,
+        labels.masked_fill(~valid_mask, -100),
+        torch.ones_like(labels, dtype=torch.float32),
+        valid_mask,
+        reduction="none",
+    )

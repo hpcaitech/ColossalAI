@@ -2,7 +2,8 @@
 
 import torch
 
-from colossalai.nn.diffusion_categorical import categorical_diffusion_loss, sample_categorical_tokens
+from colossalai.nn.diffusion import sample_categorical_tokens
+from colossalai.nn.loss.diffusion import categorical_diffusion_loss
 from colossalai.shardformer.modeling.diffusion_gemma import (
     DiffusionGemmaTrainingModel,
     freeze_non_text,

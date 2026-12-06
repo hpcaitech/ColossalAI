@@ -1,12 +1,18 @@
-"""Uniform categorical candidate contracts, pending shared 2D2 API consolidation."""
+"""Uniform categorical extension of the shared 2D2 training objectives."""
 
 import copy
 
 import pytest
 import torch
 
-from colossalai.nn.diffusion_categorical import categorical_diffusion_loss, sample_categorical_tokens
-from tests.test_diffusiongemma.reference import official_per_example_loss
+from colossalai.nn.diffusion import sample_categorical_tokens
+from colossalai.nn.loss.diffusion import categorical_diffusion_loss
+
+
+def unweighted_reference(logits, labels, mask):
+    values = logits if logits.dtype == torch.float64 else logits.float()
+    terms = values.logsumexp(-1) - values.gather(-1, labels[..., None]).squeeze(-1)
+    return torch.where(mask, terms, torch.zeros_like(terms)).sum(-1) / mask.sum(-1).clamp_min(1)
 
 
 def inputs():
@@ -24,26 +30,58 @@ def draws():
     )
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.float16, torch.bfloat16])
 def test_categorical_loss_matches_independent_formula_and_gradients(dtype):
     generator = torch.Generator().manual_seed(17)
     candidate = torch.randn(2, 4, 8, generator=generator, dtype=dtype).requires_grad_()
     reference = candidate.detach().clone().requires_grad_()
     batch = inputs()
     actual = categorical_diffusion_loss(candidate, batch["input_ids"], batch["target_mask"])
-    expected = official_per_example_loss(reference, batch["input_ids"], batch["target_mask"])
+    expected = unweighted_reference(reference, batch["input_ids"], batch["target_mask"])
     assert actual.shape == (2,)
     assert actual.dtype == (torch.float64 if dtype == torch.float64 else torch.float32)
     tolerance = 1e-14 if dtype == torch.float64 else 1e-6
     torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
     actual.mean().backward()
     expected.mean().backward()
-    # BF16 gradients round once after the independently evaluated FP32 CE;
-    # allow one BF16 relative spacing, with no absolute-error floor.
-    gradient_tolerance = 8e-3 if dtype == torch.bfloat16 else tolerance
-    gradient_absolute = 0 if dtype == torch.bfloat16 else tolerance
+    # Low-precision gradients round after the independently evaluated FP32 CE;
+    # allow one dtype-relative spacing, with no absolute-error floor.
+    low_precision = dtype in (torch.bfloat16, torch.float16)
+    gradient_tolerance = torch.finfo(dtype).eps if low_precision else tolerance
+    gradient_absolute = 0 if low_precision else tolerance
     torch.testing.assert_close(candidate.grad, reference.grad, rtol=gradient_tolerance, atol=gradient_absolute)
     assert torch.count_nonzero(candidate.grad[~batch["target_mask"]]) == 0
+
+
+def test_compatibility_imports_are_the_shared_implementations():
+    from colossalai.nn import diffusion_categorical
+
+    assert diffusion_categorical.sample_categorical_tokens is sample_categorical_tokens
+    assert diffusion_categorical.categorical_diffusion_loss is categorical_diffusion_loss
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_unit_weight_bridge_matches_three_optimizer_updates(dtype):
+    generator = torch.Generator().manual_seed(71)
+    candidate = torch.nn.Parameter(torch.randn(3, 4, 8, dtype=dtype, generator=generator))
+    reference = torch.nn.Parameter(candidate.detach().clone())
+    labels = torch.randint(8, (3, 4), generator=generator)
+    mask = torch.tensor([[True, True, True, True], [True, False, False, False], [False, False, False, False]])
+    candidate_optim = torch.optim.AdamW([candidate], lr=0.01)
+    reference_optim = torch.optim.AdamW([reference], lr=0.01)
+    tolerance = 1e-13 if dtype == torch.float64 else 1e-6
+    for _ in range(3):
+        candidate_optim.zero_grad()
+        reference_optim.zero_grad()
+        actual = categorical_diffusion_loss(candidate, labels, mask).mean()
+        expected = unweighted_reference(reference, labels, mask).mean()
+        torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+        actual.backward()
+        expected.backward()
+        torch.testing.assert_close(candidate.grad, reference.grad, rtol=tolerance, atol=tolerance)
+        candidate_optim.step()
+        reference_optim.step()
+        torch.testing.assert_close(candidate, reference, rtol=tolerance, atol=tolerance)
 
 
 def test_categorical_loss_is_per_example_and_supervises_retained_tokens():

@@ -56,30 +56,42 @@ Before production integration, 2D2 must expose or confirm:
   canvas selection and self-conditioning decisions. Sampler state must be
   serializable per rank.
 
-The current [2D2 PR #6569](https://github.com/hpcaitech/ColossalAI/pull/6569)
-at `bb389bba526c27d630b5247d3c6a4940204792b6` (OPEN on 2026-11-30) provides masked LLaDA/LLaDA2
-objectives. It does not yet establish this complete DiffusionGemma contract.
+The merged [2D2 PR #6569](https://github.com/hpcaitech/ColossalAI/pull/6569)
+provides masked LLaDA/LLaDA2 objectives. This branch extends those same shared
+modules with categorical sampling and an unweighted per-example loss adapter.
 `tests/test_diffusiongemma/reference.py` contains **test-only** formulas and
 draws; importing it into a production trainer is not a supported integration.
 No messages or interface agreement with the owner are implied by this document.
 
-## Categorical shared extension candidate
+## Shared categorical extension
 
-`colossalai.nn.diffusion_categorical` supplies the missing general-purpose
-candidate APIs without importing the still-open 2D2 branch:
+The categorical APIs extend the merged 2D2 modules. Existing masked sampler,
+LLaDA and dFactory loss defaults retain their original behavior:
 
-- `sample_categorical_tokens(..., vocab_size=..., target_mask=...)` uses a
+- `colossalai.nn.diffusion.sample_categorical_tokens(..., vocab_size=..., target_mask=...)` uses a
   uniform vocabulary draw and linear keep schedule. Explicit timestep/keep/noise
   draws consume no RNG; a supplied Generator can be saved/restored per rank.
   The returned corruption event may leave the same ID and never defines the
   supervision mask. Random times avoid endpoints; explicit replay permits them.
-- `categorical_diffusion_loss(logits, labels, valid_mask)` returns a vector of
+- `colossalai.nn.loss.diffusion.categorical_diffusion_loss(logits, labels, valid_mask)` returns a vector of
   per-example unweighted CE, including differentiable zero for empty targets.
   FP16/BF16 accumulation is FP32, and FP64 is retained for truth checks.
 
-These are candidate extensions pending API consolidation with the 2D2 owner,
-not evidence that 2D2 has merged or the complete official pipeline is ported.
-The separate filename avoids collision with its open masked-diffusion files.
+The loss calls the merged `masked_diffusion_loss` with unit loss weights and
+`reduction="none"`. It supplies clean labels for every supervised position,
+using -100 elsewhere. The unit weights disable 1/p weighting; actual noise
+probabilities must not be passed as those weights. The wrapper still averages
+encoder and decoder per-example losses with their separate denominators.
+
+`colossalai.nn.diffusion_categorical` remains a compatibility reexport. Production
+and common numerical callers use the shared modules directly. Independent
+formula, gradient and multi-step update tests cover the bridge, while the
+existing masked-objective tests protect its defaults. This integration is local
+until reviewed and merged; it does not establish full official multi-canvas or
+real-weight acceptance.
+
+Expert parameter lifecycles use main's `gemini_param_op` at single-weight grouped
+linear granularity. The earlier local whole-MLP lifecycle wrapper is removed.
 
 ## Common numerical runner
 
@@ -225,8 +237,9 @@ a separate check from the common tiny numerical matrix: small default Gemini
 chunks may remain gathered. A successful common report alone does not prove
 eight-rank ZeRO-3, real-weight loading or training. Record these runs separately.
 
-1. Consolidate the categorical shared extension with the accepted 2D2 API.
-   2C3 expert reuse is implemented; do not port the test reference into production.
+1. Validate the categorical extension of the merged 2D2 API on the final commit,
+   including existing LLaDA/LLaDA2 behavior. 2C3 expert reuse is implemented;
+   do not port the test reference into production.
 2. Confirm the selected-canvas preparation against official multi-canvas
    masking/cache/position semantics and real tokenizer/template examples.
 3. Complete final-commit common numerical acceptance for the registered

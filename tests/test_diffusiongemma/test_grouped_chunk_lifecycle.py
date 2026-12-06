@@ -28,19 +28,19 @@ class ReleasingHook(ColoParamOpHook):
                 parameter.untyped_storage().resize_(0)
 
     def pre_forward(self, parameters):
-        self.calls.append("pre_forward")
+        self.calls.append(("pre_forward", tuple(id(p) for p in parameters)))
         self.restore(parameters)
 
     def post_forward(self, parameters):
-        self.calls.append("post_forward")
+        self.calls.append(("post_forward", tuple(id(p) for p in parameters)))
         self.release(parameters)
 
     def pre_backward(self, parameters):
-        self.calls.append("pre_backward")
+        self.calls.append(("pre_backward", tuple(id(p) for p in parameters)))
         self.restore(parameters)
 
     def post_backward(self, parameters):
-        self.calls.append("post_backward")
+        self.calls.append(("post_backward", tuple(id(p) for p in parameters)))
         self.release(parameters)
 
 
@@ -62,7 +62,10 @@ def test_grouped_weights_are_gathered_before_saved_views_are_unpacked():
     ]
     hook = ReleasingHook(inputs[1:])
     with patch.object(torch, "_grouped_mm", grouped_reference, create=True):
-        expected = GroupedMMExperts._compute_mlp(tokens, counts, gate_up, down, F.silu)
+        # Explicit math without parameter hooks or private production helpers.
+        offsets = counts.cumsum(0).to(torch.int32)
+        gate, up = grouped_reference(tokens, gate_up.transpose(1, 2), offs=offsets).chunk(2, -1)
+        expected = grouped_reference(F.silu(gate) * up, down.transpose(1, 2), offs=offsets)
         expected.square().sum().backward()
         try:
             with ColoParamOpHookManager.use_hooks(hook):
@@ -73,6 +76,14 @@ def test_grouped_weights_are_gathered_before_saved_views_are_unpacked():
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             for candidate, reference in zip(inputs, (tokens, gate_up, down)):
                 torch.testing.assert_close(candidate.grad, reference.grad, rtol=0, atol=0)
-            assert hook.calls == ["pre_forward", "post_forward", "pre_backward", "post_backward"]
+            # main's shared wrapper gathers one expert weight at a time.
+            assert all(len(parameters) == 1 for _, parameters in hook.calls)
+            for parameter in inputs[1:]:
+                assert [event for event, parameters in hook.calls if id(parameter) in parameters] == [
+                    "pre_forward",
+                    "post_forward",
+                    "pre_backward",
+                    "post_backward",
+                ]
         finally:
             hook.restore(inputs[1:])
