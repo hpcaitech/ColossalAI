@@ -2,8 +2,8 @@
 
 The framework in this directory runs on Ascend as it does on CUDA: it reaches the device through
 `colossalai.accelerator`, and `metrics/compute.py` already carries the 910B2's peaks. This page is the part that is
-not in `README.md`: how to run it on a shared Ascend host, what the NPU line owes, and which figure the reports do
-not yet carry. Read `README.md` first — everything there applies here unchanged.
+not in `README.md`: how to run it on a shared Ascend host, what the NPU line owes, and how the figures that come
+from the Ascend profiler are read. Read `README.md` first — everything there applies here unchanged.
 
 ## What the NPU line delivers
 
@@ -61,25 +61,56 @@ unpacked from an archive reports `unknown`, and the comparison then warns that t
 machine. Clone the branch on the GPU host rather than copying a tree to it; `git bundle` from this repository does
 not work, because the checkout here is shallow and the bundle references parent commits it does not carry.
 
+## How the communication share is read on Ascend
+
+`metrics/parallel.py` derives the share from the device timeline that `runner/timeline.py` builds from a Chrome
+trace. `spans_from_trace` reads the CUDA trace; `spans_from_npu_trace` reads the Ascend one. Both return the same
+three things — each step's range on the device, and the device time in which communication and other kernels ran —
+so the metric has one definition and only the reading differs. In particular `exposed` is still derived by
+`metrics/parallel.py`, by subtracting compute from communication, on both devices.
+
+The two traces say the same thing differently. Measured on a 910B2 (CANN 9.1.0, torch_npu 2.13.0rc1):
+
+| | CUDA | Ascend |
+| --- | --- | --- |
+| Trace shape | `{"traceEvents": [...]}` | a bare JSON array |
+| `ts` | number | string, to keep digits a float would round |
+| A step | `gpu_user_annotation`, already projected onto the device timeline | `cpu_op` on the host; the projection is not in the trace |
+| A kernel | `cat == "kernel"` | `ph == "X"` in the process metadata names `Ascend Hardware`, with `args["Task Type"]` |
+| Communication | a `kernel` whose name holds `nccl` | its own process, `Communication`, tasks named `hcom_*` |
+
+**Two of those are worth stating plainly, because guessing either one wrong produces a plausible number rather than
+no number.**
+
+*Communication is recognized by its process, not by its name.* Nothing on the Ascend device timeline is named
+`hccl`: an all-reduce appears as `hcom_allReduce__612_0_1` in the `Communication` process, while the name `HcclAllreduce`
+appears only host-side, on `cpu_op`, `enqueue` and `dequeue`. Matching `COMMUNICATION_KERNELS` against device task
+names therefore finds nothing at all.
+
+*A step's device range comes from the flows, not from a correlation id on the annotation.* Neither `cpu_op` nor the
+device tasks carry a correlation id — only `enqueue` and `dequeue` do. What links the two timelines is the
+`async_npu` flow pair: its `s` event sits on the host at the call that launched the work, its `f` event on the device
+at the task itself. A task belongs to the step whose annotation contains the host end of its flow, and a step's
+range on the device is from the first of its tasks to the last. So the annotation being host-side is not an
+obstacle: the flow carries the projection the CUDA profiler does for us.
+
+The Ascend profiler also publishes its own `Overlap Analysis` process, with `Computing`, `Communication`,
+`Communication(Not Overlapped)` and `Free` lanes. The reports do not read it — that would give Ascend a different
+definition of the metric than CUDA has — but `npu_overlap_analysis` returns its lane totals, which is how the
+derivation above is checked against the profiler's own: on a single-rank trace the lanes agree to a fraction of a
+microsecond (communication 8.25 against 8.30, compute 396.00 against 396.12, the difference being the overlap that
+`union` does not double-count).
+
+### Read the share against the efficiency before concluding from it
+
+The share is measured on `PROFILED_STEPS` steps run *after* the timed ones, not on the timed steps, so it is not a
+decomposition of the step time the rest of the report describes. Measured here, 1/2/4 boards: communication 0.8% /
+50.7% / 66.3%, exposed 0.7% / 35.0% / 47.6%, against scaling efficiency 100% / 90.0% / 88.8%. A device said to wait
+47.6% of a step whose throughput only fell 11% is a tension, not a finding, and the CUDA side shows the same shape
+(an H20 at 4 devices: 20.5% communication, 16.5% exposed, efficiency 102%). Treat the share as a pointer to where
+to look, not as the quantity that explains the efficiency.
+
 ## What these reports do not carry on Ascend
-
-**The communication share.** `metrics/parallel.py` derives it from the device timeline that
-`runner/timeline.py` builds from a Chrome trace, and `runner/timeline.profile` only profiles on CUDA. The
-reason is not that the Ascend profiler is missing — `torch_npu.profiler` has the same `profile(activities=...)`
-and `export_chrome_trace` shape — but that its trace is categorized differently. Measured here on a 910B2
-(CANN 9.1.0, torch_npu 2.13.0rc1), a trace of annotated steps contains:
-
-| Category | What the CUDA parser wants |
-| --- | --- |
-| `cpu_op`, `enqueue`, `dequeue`, `async_task_queue`, `HostToDevice`, `async_npu` | `gpu_user_annotation` for a step, `kernel` for a kernel |
-
-So `spans_from_trace` would find no steps and no kernels rather than a wrong number. A `record_function("benchmark/step0")`
-annotation does appear, but as `cpu_op`: a host-side span, where the CUDA path uses the annotation already projected
-onto the device timeline. Reading the share on Ascend therefore means correlating the host annotation to its device
-work, not renaming a category — which is why this is left undone rather than approximated. `COMMUNICATION_KERNELS`
-in that module already lists `hccl`, so the kernel-matching half needs nothing.
-
-Single-device reports are unaffected: a one-rank run has no communication to attribute.
 
 **Current clock and drawn power.** `runner/environment.py` records the board's driver, nominal AI core clock and
 core count, and deliberately not its current clock or power: the capture runs after the timed steps, with the board
