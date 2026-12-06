@@ -41,6 +41,7 @@ from .chunk import Chunk, ChunkManager, TensorState, init_chunk_manager
 from .gemini_hook import GeminiZeROHook
 from .gemini_mgr import GeminiManager
 from .memory_tracer import MemStats, OrderedParamGenerator
+from .param_op import enable_gemini_experts_implementation, restore_gemini_experts_implementation
 from .utils import get_temp_total_chunk_on_cuda
 
 try:
@@ -101,6 +102,7 @@ class GeminiDDP(ModelWrapper):
         enable_async_reduce: bool = True,
         fp8_communication: bool = False,
         use_fp8: bool = False,
+        enable_composite_param_op: bool = True,
     ) -> None:
         assert mixed_precision in (torch.float16, torch.bfloat16)
         reuse_fp16_chunk = master_weights if not enable_gradient_accumulation else False
@@ -155,6 +157,8 @@ class GeminiDDP(ModelWrapper):
 
         self.master_weights = master_weights
         self.enable_async_reduce = enable_async_reduce
+        self.enable_composite_param_op = enable_composite_param_op
+        self._wrapped_hf_experts = False
 
         if enable_async_reduce:
             self.async_reduce_stream = get_accelerator().Stream()
@@ -209,12 +213,19 @@ class GeminiDDP(ModelWrapper):
                     )
                 )
 
+        if self.enable_composite_param_op:
+            self._wrapped_hf_experts = enable_gemini_experts_implementation(self.module)
+
     def remove_hooks(self):
+        if getattr(self, "_wrapped_hf_experts", False) and hasattr(self, "module"):
+            restore_gemini_experts_implementation(self.module)
+            self._wrapped_hf_experts = False
+        if not hasattr(self, "module"):
+            return
         for p in self.module.parameters():
             if is_ddp_ignored(p):
                 continue
-            if p.requires_grad:
-                assert hasattr(p, "_grad_handle")
+            if p.requires_grad and hasattr(p, "_grad_handle"):
                 p._grad_handle.remove()
                 delattr(p, "_grad_handle")
 
