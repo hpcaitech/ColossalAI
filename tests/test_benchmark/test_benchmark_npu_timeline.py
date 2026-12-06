@@ -21,12 +21,22 @@ def metadata():
         {"ph": "M", "name": "process_name", "pid": COMMUNICATION_PID, "tid": 0, "args": {"name": "Communication"}},
         {"ph": "M", "name": "process_name", "pid": OVERLAP_PID, "tid": 0, "args": {"name": "Overlap Analysis"}},
         {"ph": "M", "name": "thread_name", "pid": DEVICE_PID, "tid": 1, "args": {"name": "Stream 1"}},
-        {"ph": "M", "name": "thread_name", "pid": COMMUNICATION_PID, "tid": 0,
-         "args": {"name": "Group g Communication"}},
+        {
+            "ph": "M",
+            "name": "thread_name",
+            "pid": COMMUNICATION_PID,
+            "tid": 0,
+            "args": {"name": "Group g Communication"},
+        },
         {"ph": "M", "name": "thread_name", "pid": OVERLAP_PID, "tid": 0, "args": {"name": "Computing"}},
         {"ph": "M", "name": "thread_name", "pid": OVERLAP_PID, "tid": 1, "args": {"name": "Communication"}},
-        {"ph": "M", "name": "thread_name", "pid": OVERLAP_PID, "tid": 2,
-         "args": {"name": "Communication(Not Overlapped)"}},
+        {
+            "ph": "M",
+            "name": "thread_name",
+            "pid": OVERLAP_PID,
+            "tid": 2,
+            "args": {"name": "Communication(Not Overlapped)"},
+        },
         {"ph": "M", "name": "thread_name", "pid": OVERLAP_PID, "tid": 3, "args": {"name": "Free"}},
     ]
 
@@ -38,21 +48,41 @@ def annotation(name, ts, dur):
 def task(flow, host_ts, ts, dur, name="aclnnMatmul", task_type="KERNEL_AICORE", pid=DEVICE_PID, tid=1):
     """A device task and the ``async_npu`` flow that links it to the host call at ``host_ts``."""
     return [
-        {"ph": "s", "cat": "async_npu", "name": "torch_to_npu", "id": flow, "pid": HOST_PID, "tid": HOST_PID,
-         "ts": str(host_ts)},
+        {
+            "ph": "s",
+            "cat": "async_npu",
+            "name": "torch_to_npu",
+            "id": flow,
+            "pid": HOST_PID,
+            "tid": HOST_PID,
+            "ts": str(host_ts),
+        },
         {"ph": "f", "cat": "async_npu", "name": "torch_to_npu", "id": flow, "pid": pid, "tid": tid, "ts": str(ts)},
-        {"ph": "X", "name": name, "pid": pid, "tid": tid, "ts": str(ts), "dur": dur,
-         "args": {"Task Type": task_type}},
+        {"ph": "X", "name": name, "pid": pid, "tid": tid, "ts": str(ts), "dur": dur, "args": {"Task Type": task_type}},
     ]
 
 
 def communication(flow, host_ts, ts, dur, name="hcom_allReduce__1_0_1"):
     # the Ascend trace gives HCCL tasks no task type and does not name them "hccl"
     return [
-        {"ph": "s", "cat": "async_npu", "name": "torch_to_npu", "id": flow, "pid": HOST_PID, "tid": HOST_PID,
-         "ts": str(host_ts)},
-        {"ph": "f", "cat": "async_npu", "name": "torch_to_npu", "id": flow, "pid": COMMUNICATION_PID, "tid": 0,
-         "ts": str(ts)},
+        {
+            "ph": "s",
+            "cat": "async_npu",
+            "name": "torch_to_npu",
+            "id": flow,
+            "pid": HOST_PID,
+            "tid": HOST_PID,
+            "ts": str(host_ts),
+        },
+        {
+            "ph": "f",
+            "cat": "async_npu",
+            "name": "torch_to_npu",
+            "id": flow,
+            "pid": COMMUNICATION_PID,
+            "tid": 0,
+            "ts": str(ts),
+        },
         {"ph": "X", "name": name, "pid": COMMUNICATION_PID, "tid": 0, "ts": str(ts), "dur": dur, "args": {}},
     ]
 
