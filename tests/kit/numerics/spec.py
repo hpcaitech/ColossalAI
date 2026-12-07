@@ -95,6 +95,10 @@ class NumericsSpec:
         fp16_loss_scale: Optional initial FP16 loss scale for acceptance recipes, applied equally to reference and
             plugin and recorded in the report. Models can need a smaller scale than the default 65536. Overflow and
             skipped optimizer updates still fail; this does not change the numerical judge or its tolerance.
+        use_model_loss: Backward through the selected scalar ``loss`` instead of the default random output
+            projection. All selected outputs are still compared. Equal-size DP microbatches then retain the model's
+            own reduction; ``token_weighted=True`` remains an explicit TokenLoss scenario. A missing, detached or
+            non-scalar loss is an error, not a fallback to the projection.
         blank_control_fn: Optional same-name model factory for the blank control only, when the candidate deliberately
             changes arithmetic (e.g. grouped GEMM versus native HF). It runs on both sides of that control to validate
             the reference precision recipe itself. Independent-implementation checks still run the original candidate
@@ -111,4 +115,9 @@ class NumericsSpec:
     tied_params: Tuple[Tuple[str, ...], ...] = ()
     # Initial scale for both FP16 acceptance runs (reference and plugin). Overflow remains a failure.
     fp16_loss_scale: Optional[float] = None
+    # Opt in to backward through the scalar "loss" selected by output_fn,
+    # while still comparing all selected outputs. Default entries retain the
+    # existing mean random projection. This also makes equal-size DP batches
+    # follow a model's per-example training objective without TokenLoss.
+    use_model_loss: bool = False
     blank_control_fn: Optional[Callable[[], nn.Module]] = None

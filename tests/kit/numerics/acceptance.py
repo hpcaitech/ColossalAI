@@ -166,6 +166,7 @@ def run_acceptance(
         "environment": _environment(),
         "steps": steps,
         "recipe_overrides": {"fp16_initial_loss_scale": spec.fp16_loss_scale},
+        "backward_objective": "model_loss" if spec.use_model_loss else "output_projection",
         "blank_control_factory": (
             repr(spec.blank_control_fn) if spec.blank_control_fn is not None else "entry candidate (default)"
         ),

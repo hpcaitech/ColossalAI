@@ -76,6 +76,7 @@ case "${BATCH}" in
             tests/test_checkpoint_io/test_optimizer_safetensors_v2.py
             tests/test_config/test_load_config.py
             tests/test_diffusion/test_objective.py
+            tests/test_diffusion/test_categorical.py
             tests/test_infer/test_async_engine/test_request_tracer.py
             tests/test_benchmark/test_benchmark_compare.py
             tests/test_benchmark/test_benchmark_core.py
@@ -88,6 +89,7 @@ case "${BATCH}" in
             tests/test_moe/test_grad_sync_plan.py
             tests/test_numerics/test_numerics_core.py
             tests/test_model_zoo/test_gemma4.py
+            tests/test_diffusiongemma
             tests/test_model_zoo/test_gemma4_moe.py
             tests/test_numerics/test_numerics_data_parallel.py
             tests/test_numerics/test_numerics_independent_impl.py
@@ -213,6 +215,9 @@ case "${BATCH}" in
             tests/test_booster/test_plugin/test_low_level_zero_plugin.py
             tests/test_booster/test_plugin/test_gemma4_training.py
             tests/test_booster/test_plugin/test_gemma4_moe_training.py
+            tests/test_diffusiongemma/test_cuda_preparation.py
+            tests/test_diffusiongemma/test_cuda_shared_experts.py
+            tests/test_diffusiongemma/test_cuda_distributed.py
             tests/test_booster/test_plugin/test_gemma4_alignment.py
             tests/test_booster/test_plugin/test_ouro.py
             tests/test_model_zoo/test_ouro_model_zoo.py
