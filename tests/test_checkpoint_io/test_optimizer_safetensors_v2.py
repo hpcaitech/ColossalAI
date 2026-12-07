@@ -573,6 +573,65 @@ def test_migration_rejects_destination_suffix_before_decoding(tmp_path, monkeypa
     assert not destination.exists()
 
 
+@pytest.mark.parametrize("contents", ["legacy", "master_only", "master_and_moments", "bad_index"])
+def test_moe_zero_loads_optimizer_master(tmp_path, cpu_sync, contents):
+    from colossalai.checkpoint_io.moe_checkpoint import MoECheckpointIO
+    from colossalai.interface import OptimizerWrapper
+
+    # Simulate the second DP rank with two local FP32 shards. The destination has
+    # already trained, so a missing state in the older checkpoint must clear stale moments.
+    full = torch.tensor([[1.001, 2.002], [3.003, 4.004]])
+    working = [torch.nn.Parameter(full.bfloat16()) for _ in range(2)]
+    masters = [torch.nn.Parameter(p.detach().flatten()[2:].float()) for p in working]
+    wrapped = OptimizerWrapper(torch.optim.AdamW(masters))
+    for master in masters:
+        master.grad = torch.ones_like(master)
+    wrapped.optim.step()
+    with torch.no_grad():
+        for master, param in zip(masters, working):
+            master.copy_(param.detach().flatten()[2:])
+    wrapped.get_master_to_working_map = lambda: {id(m): p for m, p in zip(masters, working)}
+    wrapped.param_info = {
+        "param2id": {id(p): i for i, p in enumerate(working)},
+        "param2shape": {id(p): p.shape for p in working},
+    }
+    state = {}
+    if contents != "legacy":
+        state["_colossalai_master_param"] = full
+    if contents != "master_only":
+        state.update(step=torch.tensor(4.0), exp_avg=full * 0.1, exp_avg_sq=full.square() * 0.01)
+    write_v2(tmp_path / "groups.safetensors", {"param_groups": wrapped.optim.state_dict()["param_groups"]})
+    write_v2(tmp_path / "states.safetensors", {0: state})
+    index = {"0": "states.safetensors"}
+    if contents == "bad_index":
+        index["1"] = "states.safetensors"
+    (tmp_path / "optimizer.index.json").write_text(
+        json.dumps({"metadata": {"param_groups": "groups.safetensors"}, "weight_map": index})
+    )
+    io = object.__new__(MoECheckpointIO)
+    GeneralCheckpointIO.__init__(io)
+    io.verbose = False
+    io.use_zero, io.tp_size, io.global_dp_size, io.global_dp_rank = True, 1, 2, 1
+    if contents == "bad_index":
+        with pytest.raises(ValueError, match="missing indexed parameter IDs"):
+            io.load_optimizer(wrapped, str(tmp_path))
+        return
+    io.load_optimizer(wrapped, str(tmp_path))
+    expected = full if contents != "legacy" else full.bfloat16().float()
+    torch.testing.assert_close(masters[0], expected.flatten()[2:], rtol=0, atol=0)
+    assert masters[1] not in wrapped.optim.state
+    if contents == "master_only":
+        assert masters[0] not in wrapped.optim.state
+        wrapped.optim.step()
+        assert wrapped.optim.state[masters[0]]["step"].item() == 1
+    else:
+        restored = wrapped.optim.state[masters[0]]
+        assert restored.keys() == {"step", "exp_avg", "exp_avg_sq"}
+        assert restored["step"].item() == 4
+        for key in ("exp_avg", "exp_avg_sq"):
+            torch.testing.assert_close(restored[key], state[key].flatten()[2:], rtol=0, atol=0)
+
+
 def test_moe_loads_migrated_shards_at_format_boundary(tmp_path, cpu_sync):
     from types import SimpleNamespace
 
