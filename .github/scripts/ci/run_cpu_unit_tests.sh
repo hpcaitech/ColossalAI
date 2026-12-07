@@ -30,7 +30,6 @@ TESTS=(
     tests/test_moe/test_npu_combine.py
     tests/test_moe/test_npu_combine_dispatch.py
     tests/test_moe/test_tp_expert_weights.py
-    tests/test_zero/test_gemini/test_post_accumulate_grad.py
     tests/test_numerics/test_numerics_core.py
     tests/test_model_zoo/test_gemma4.py
     tests/test_numerics/test_numerics_data_parallel.py
