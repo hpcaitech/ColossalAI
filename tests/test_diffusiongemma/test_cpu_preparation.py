@@ -22,6 +22,18 @@ def build():
     return DiffusionGemmaTrainingModel(backbone, official_per_example_loss)
 
 
+@pytest.fixture
+def single_cpu_thread():
+    # Keep the accumulation reference and spawned Gloo ranks on the same
+    # reduction recipe. The workers explicitly use one thread as well.
+    previous = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(previous)
+
+
 def test_structure_and_parameter_identity():
     model = build()
     base = model.backbone
@@ -258,10 +270,16 @@ def test_native_hf_save_and_readback(tmp_path):
         expected = model(**batch)
     aliases = parameter_aliases(model.backbone)
     model.backbone.save_pretrained(tmp_path)
-    backbone = DiffusionGemmaForBlockDiffusion.from_pretrained(tmp_path, attn_implementation="eager")
+    # HF does not serialize the requested runtime expert backend. Its default
+    # may select grouped_mm on readback, changing the CPU arithmetic recipe.
+    backbone = DiffusionGemmaForBlockDiffusion.from_pretrained(
+        tmp_path, attn_implementation="eager", experts_implementation="eager"
+    )
     freeze_non_text(backbone)
     restored = DiffusionGemmaTrainingModel(backbone, official_per_example_loss).eval()
     assert parameter_aliases(restored.backbone) == aliases
+    for name, parameter in model.state_dict().items():
+        torch.testing.assert_close(restored.state_dict()[name], parameter, rtol=0, atol=0, msg=name)
     with torch.no_grad():
         actual = restored(**batch)
     for name in ("loss", "logits", "encoder_logits"):
@@ -376,7 +394,7 @@ def _dp_worker(rank, rendezvous, results):
         dist.destroy_process_group()
 
 
-def test_two_process_gloo_matches_accumulation(tmp_path):
+def test_two_process_gloo_matches_accumulation(tmp_path, single_cpu_thread):
     import torch.multiprocessing as mp
 
     reference = build()
@@ -392,6 +410,6 @@ def test_two_process_gloo_matches_accumulation(tmp_path):
     for rank in range(2):
         actual = torch.load(tmp_path / f"rank{rank}.pt", weights_only=True)
         for name, value in reference.state_dict().items():
-            torch.testing.assert_close(actual["model"][name], value, rtol=0, atol=0)
+            torch.testing.assert_close(actual["model"][name], value, rtol=0, atol=0, msg=name)
         for name, grad in expected_grads.items():
-            torch.testing.assert_close(actual["gradients"][name], grad, rtol=0, atol=0)
+            torch.testing.assert_close(actual["gradients"][name], grad, rtol=0, atol=0, msg=name)
