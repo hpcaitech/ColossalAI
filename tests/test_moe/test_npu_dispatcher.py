@@ -12,6 +12,7 @@ import torch.multiprocessing as mp
 import colossalai.moe.npu_dispatcher as npu_dispatcher
 from colossalai.moe.dispatcher import NCCLAllToAllDispatcher
 from colossalai.moe.npu_dispatcher import NPUAllToAllDispatcher
+from tests.kit.numerics.scenarios._distributed import destroy_worker_process_group
 
 
 class _ContractOps:
@@ -230,7 +231,7 @@ def _run_ep2(rank, rendezvous, empty_source):
         torch.testing.assert_close(weights.grad, ref_weights.grad, rtol=0, atol=0)
         assert [call[0] for call in ops.calls] == ["permute", "permute", "unpermute", "unpermute"]
     finally:
-        dist.destroy_process_group()
+        destroy_worker_process_group()
 
 
 @pytest.mark.parametrize("empty_source", [False, True])
