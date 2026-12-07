@@ -240,8 +240,13 @@ class ModelManifestTests(unittest.TestCase):
         ):
             invalid = list(good)
             invalid[field] = value
-            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
-                manifest.import_2g1_tsv(self.write_tsv([invalid]), "qwen", "rev")
+            with self.subTest(field=field, value=value):
+                source = self.write_tsv([])
+                # Write the malformed row verbatim: Python 3.10's csv.writer rejects NUL before validation.
+                with source.open("a", encoding="utf-8", newline="") as stream:
+                    stream.write("\t".join(invalid) + "\n")
+                with self.assertRaises(ValueError):
+                    manifest.import_2g1_tsv(source, "qwen", "rev")
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             manifest.import_2g1_tsv(self.write_tsv([good, good]), "qwen", "rev")
 
