@@ -43,6 +43,12 @@ def arguments():
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--checkpointing", action="store_true")
     parser.add_argument(
+        "--offload-optim-frac",
+        type=float,
+        default=0.0,
+        help="Fraction of optimizer/master state placed on CPU; parameter sharding is unchanged",
+    )
+    parser.add_argument(
         "--expected-world-size",
         type=int,
         choices=[2, 8],
@@ -51,6 +57,8 @@ def arguments():
     )
     parser.add_argument("--save", action="store_true", help="Save a model/optimizer/RNG checkpoint after this run")
     args = parser.parse_args()
+    if not 0.0 <= args.offload_optim_frac <= 1.0:
+        parser.error("--offload-optim-frac must be finite and between zero and one")
     if args.steps < (1 if args.resume else 3):
         parser.error("Use at least three initial optimizer steps, or one resumed step")
     if not args.tiny and args.expected_world_size != 8:
@@ -136,7 +144,13 @@ def main():
         steps=[],
         torch=torch.__version__,
         scope="selected single canvas, full text parameters, frozen vision",
-        sharding=dict(plugin="Gemini", precision="bf16", shard_param_frac=1.0),
+        sharding=dict(
+            plugin="Gemini",
+            precision="bf16",
+            shard_param_frac=1.0,
+            offload_optim_frac=args.offload_optim_frac,
+            offload_param_frac=0.0,
+        ),
     )
     report_path = output / f"rank-{rank}.json"
     try:
@@ -181,7 +195,7 @@ def main():
             precision="bf16",
             placement_policy="static",
             shard_param_frac=1.0,
-            offload_optim_frac=0.0,
+            offload_optim_frac=args.offload_optim_frac,
             offload_param_frac=0.0,
             chunk_config_dict={world: dict(chunk_size=chunk_size, keep_gathered=False)},
             enable_gradient_accumulation=False,
@@ -205,6 +219,7 @@ def main():
             full_elements=sum(c.chunk_size for c in chunks),
             local_elements=sum(c.payload.numel() for c in chunks),
             keep_gathered=False,
+            master_devices=sorted({str(c.payload.device) for c in masters}),
         )
         generator = torch.Generator().manual_seed(args.seed + 1009 * rank)
         start = 0
@@ -238,6 +253,14 @@ def main():
             assert overflow.item() == 0, "Non-finite sharded gradients"
             optimizer.step()
             scheduler.step()
+            report["optimizer_state_devices"] = sorted(
+                {
+                    str(value.device)
+                    for state in optimizer.optim.state.values()
+                    for value in state.values()
+                    if torch.is_tensor(value)
+                }
+            )
             assert manager.accessed_mem == 0, "Gathered chunks leaked after the training step"
             assert all(torch.isfinite(c.payload).all() for c in masters), "Non-finite FP32 master shard"
             changed = sum(not torch.equal(old, witness(c)) for old, c in zip(before, masters))

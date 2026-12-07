@@ -1,6 +1,6 @@
 # DiffusionGemma training integration
 
-Selected-canvas text training orchestration, shared Gemma experts, candidate
+Selected-canvas text training orchestration, shared Gemma experts, shared
 categorical objectives and checkpoint-budget inspection for phase-two 2C4.
 See [scope, shared contract and commands](../../../docs/DIFFUSIONGEMMA-PREPARATION.md).
 
@@ -17,20 +17,29 @@ under `tests/test_diffusiongemma` are test-only.
 frozen vision, BF16 and Gemini parameter/gradient/optimizer sharding. It forces
 `keep_gathered=False`, checks local chunk sizes, finite gradients and master
 weights, sampled master updates and shared parameter aliases after each step.
+The H20 recipe below explicitly offloads optimizer/master state to CPU, leaving
+room for repeated encoder/decoder gathers. Parameter sharding remains eight-way
+and parameter offload is disabled. `--offload-optim-frac` defaults to zero;
+record the chosen fraction rather than treating offloaded and GPU-only runs as
+the same recipe. Keep the fraction consistent when resuming.
 Real checkpoints are loaded as BF16 CPU weights; reserve host RAM for all eight
 copies and loading temporaries before launching. The script enables train mode
 after loading so that HF gradient checkpointing actually runs.
 
 Use only eight allocated idle GPUs in the maintained image, with a read-only
-local snapshot and a personal output directory. Run the tiny commands first:
+local snapshot and a personal output directory. `zero3_worker.sh` gives every
+rank a separate local Triton/Inductor cache before importing Torch. Its default
+root is `/tmp/diffusiongemma`; `DIFFUSIONGEMMA_CACHE_ROOT` can select personal
+local storage. Explicit loopback rendezvous also works in network-isolated
+containers whose hostnames cannot be resolved. Run the tiny commands first:
 
 ```bash
-torchrun --standalone --nproc_per_node=8 \
-  -m examples.language.diffusiongemma.train_zero3 \
-  --tiny --checkpointing --steps 3 --save --output /task/results/tiny
-torchrun --standalone --nproc_per_node=8 \
-  -m examples.language.diffusiongemma.train_zero3 \
-  --tiny --checkpointing --steps 1 \
+torchrun --nnodes=1 --nproc_per_node=8 --master_addr=127.0.0.1 --master_port=29501 \
+  --no-python bash examples/language/diffusiongemma/zero3_worker.sh \
+  --tiny --checkpointing --offload-optim-frac 1 --steps 3 --save --output /task/results/tiny
+torchrun --nnodes=1 --nproc_per_node=8 --master_addr=127.0.0.1 --master_port=29502 \
+  --no-python bash examples/language/diffusiongemma/zero3_worker.sh \
+  --tiny --checkpointing --offload-optim-frac 1 --steps 1 \
   --resume /task/results/tiny/checkpoint --output /task/results/tiny-resumed
 ```
 
@@ -52,6 +61,8 @@ bitwise uninterrupted comparison for real weights. The script does not allocate
 or reserve shared GPUs; the launcher must check locks, actual occupancy, host and
 container memory, and checkpoint storage before starting it.
 
-2D2 API consolidation, full official multi-canvas/real data equivalence and
-real eight-GPU ZeRO-3 smoke remain acceptance gates. A tiny report must not be
-presented as real-weight training, convergence or multimodal full training.
+The categorical sampler/loss use the merged 2D2 modules. Full official
+multi-canvas/real data equivalence remains a separate integration requirement.
+Real eight-GPU acceptance must record its actual offload recipe, three training
+steps and the resumed step. A tiny report must not be presented as real-weight
+training, convergence or multimodal full training.

@@ -5,7 +5,7 @@ import torch
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
-from examples.language.diffusiongemma.train_zero3 import prepare_tokens, smoke_batch, witness
+from examples.language.diffusiongemma.train_zero3 import arguments, prepare_tokens, smoke_batch, witness
 
 
 def test_real_entry_requests_flat_chat_token_ids(monkeypatch):
@@ -71,3 +71,17 @@ def test_master_witness_includes_exact_endpoints_for_large_shards(size):
     assert torch.count_nonzero(sampled[1:-1]) == 0
     payload.zero_()
     assert sampled[-1].item() == 23  # The update witness owns its snapshot.
+
+
+@pytest.mark.parametrize("extra,expected", [([], 0.0), (["--offload-optim-frac", "1"], 1.0)])
+def test_optimizer_offload_is_explicit(monkeypatch, extra, expected):
+    monkeypatch.setattr("sys.argv", ["train_zero3", "--tiny", "--output", "unused", *extra])
+    assert arguments().offload_optim_frac == expected
+
+
+@pytest.mark.parametrize("value", ["-0.1", "1.1", "nan"])
+def test_reject_invalid_optimizer_offload(monkeypatch, value):
+    monkeypatch.setattr("sys.argv", ["train_zero3", "--tiny", "--output", "unused", "--offload-optim-frac", value])
+    with pytest.raises(SystemExit) as error:
+        arguments()
+    assert error.value.code == 2
