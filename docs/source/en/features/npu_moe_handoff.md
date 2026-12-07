@@ -10,8 +10,25 @@ from the validated integration snapshot
 receiving repository with that older fork.
 
 The receiving Qwen3.5/GDN, Gemma4, model registry, numerics, LowLevelZero master
-checkpoint support and device CI remain in place. The separate Gemini
-post-accumulate hook fix is not part of this handoff.
+checkpoint support and device CI remain in place. A subsequent supplement adds
+the Gemini post-accumulate hook repair and its focused tests; other historical
+experiment entries and the expanded evidence catalog remain outside this PR.
+
+## Gemini gradient hook repair
+
+The old pre-accumulate hook returned a placeholder whose storage had already
+been released. A subsequent autograd copy/clone could read that invalid storage.
+The repair registers a post-accumulate hook on each trainable leaf, passes its
+valid `param.grad` to the existing chunk reduction, and clears `param.grad` in
+`finally`. Chunk reduction, gradient offload and gradient accumulation retain
+their existing implementation. The receiving parameter/buffer deduplication
+and state-loading behavior are preserved.
+
+`tests/test_zero/test_gemini/test_post_accumulate_grad.py` checks consecutive
+backwards, contiguous/noncontiguous incoming gradients and cleanup on reducer
+errors on CPU. Eight additional two-device cases cover BF16/FP16, synchronous/
+asynchronous reduction and gradient accumulation, checking real gradient shards,
+Adam state and master/working weights. CPU skips are not hardware validation.
 
 ## Components
 
