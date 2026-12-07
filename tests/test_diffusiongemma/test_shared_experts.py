@@ -10,6 +10,7 @@ from colossalai.shardformer.modeling.diffusion_gemma import parameter_aliases, r
 from colossalai.shardformer.modeling.gemma4 import Gemma4GroupedExperts
 from tests.kit.model_zoo import model_zoo
 from tests.kit.model_zoo.transformers.diffusion_gemma import diffusiongemma_data, diffusiongemma_reference
+from tests.kit.numerics import assert_aligned
 from tests.kit.numerics.capture.training import prepare
 
 ENTRY = "transformers_diffusiongemma_for_block_diffusion"
@@ -95,14 +96,20 @@ def test_numerics_entry_has_independent_experts_and_complete_ties():
     assert spec.token_loss is None and spec.unused_params == ()
     assert prepared.model.backbone.is_gradient_checkpointing
     assert prepared.reference.backbone.is_gradient_checkpointing
+    # Keep both tested implementations in FP32. Calibrate their different
+    # expert token/reduction orders against the native FP64 baseline, as the
+    # public L2 tests do, rather than imposing an uncalibrated absolute floor.
+    truth_model = copy.deepcopy(prepared.reference).double()
     for batch in prepared.batches:
         assert batch["canvas_mask"].sum(-1).tolist() == [4, 2]
         state = torch.get_rng_state().clone()
         expected = prepared.reference(**batch)
         actual = prepared.model(**batch)
+        truth = truth_model(**batch)
         assert torch.equal(state, torch.get_rng_state())
-        for name in ("logits", "encoder_logits", "loss"):
-            torch.testing.assert_close(actual[name], expected[name], rtol=1e-6, atol=1e-6)
+        selected = lambda output: {name: output[name] for name in ("logits", "encoder_logits", "loss")}
+        report = assert_aligned(selected(actual), selected(expected), selected(truth), tol=1e-6)
+        print(report.format())
 
 
 def test_numerics_projection_excludes_padding_and_has_finite_truth_gradients():
