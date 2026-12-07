@@ -127,8 +127,7 @@ class SourceCheckoutTests(unittest.TestCase):
 
     def test_transient_fetch_failure_retries_the_same_commit(self):
         marker = self.root / "fetch-attempts"
-        result = self.checkout(
-            wrapper=f"""
+        result = self.checkout(wrapper=f"""
             from pathlib import Path
             if 'fetch' in sys.argv:
                 path = Path({str(marker)!r})
@@ -137,25 +136,21 @@ class SourceCheckoutTests(unittest.TestCase):
                 if not previous:
                     sys.exit(1)
             os.execv(real_git, [real_git, *sys.argv[1:]])
-        """
-        )
+        """)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(marker.read_text().splitlines(), [self.sha, self.sha])
 
     def test_fetched_commit_mismatch_is_rejected(self):
-        result = self.checkout(
-            wrapper="""
+        result = self.checkout(wrapper="""
             if sys.argv[-2:] == ['rev-parse', 'FETCH_HEAD']:
                 print('0' * 40)
                 sys.exit(0)
             os.execv(real_git, [real_git, *sys.argv[1:]])
-        """
-        )
+        """)
         self.assert_rejected(result)
 
     def test_modified_checkout_is_rejected(self):
-        result = self.checkout(
-            wrapper="""
+        result = self.checkout(wrapper="""
             from pathlib import Path
             if 'checkout' in sys.argv:
                 subprocess.run([real_git, *sys.argv[1:]], check=True)
@@ -163,8 +158,7 @@ class SourceCheckoutTests(unittest.TestCase):
                 (repo / 'tracked.txt').write_text('uncommitted modification')
                 sys.exit(0)
             os.execv(real_git, [real_git, *sys.argv[1:]])
-        """
-        )
+        """)
         self.assert_rejected(result)
         self.assertIn("differs from the pinned commit", result.stderr)
 
