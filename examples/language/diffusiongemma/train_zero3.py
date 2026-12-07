@@ -105,7 +105,10 @@ def smoke_batch(prompt, response, vocab_size, generator):
 
 def witness(chunk):
     value = chunk.payload
-    indices = torch.linspace(0, value.numel() - 1, min(32, value.numel()), device=value.device).long()
+    # FP32 linspace can round a large shard's last valid index up to numel.
+    # Keep the sampling arithmetic in int64, including both endpoints.
+    indices = torch.arange(min(32, value.numel()), device=value.device, dtype=torch.long)
+    indices = indices * (value.numel() - 1) // max(indices.numel() - 1, 1)
     return value[indices].detach().clone()
 
 
