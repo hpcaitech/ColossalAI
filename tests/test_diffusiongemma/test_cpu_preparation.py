@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from examples.language.diffusiongemma.training import DiffusionGemmaTrainingModel, freeze_non_text, parameter_aliases
 from tests.test_diffusiongemma.reference import (
+    assert_native_readback_output,
     official_per_example_loss,
     replay_batch,
     tiny_diffusiongemma,
@@ -283,7 +284,7 @@ def test_native_hf_save_and_readback(tmp_path):
     with torch.no_grad():
         actual = restored(**batch)
     for name in ("loss", "logits", "encoder_logits"):
-        torch.testing.assert_close(actual[name], expected[name], rtol=0, atol=0)
+        assert_native_readback_output(actual[name], expected[name], model, restored)
 
 
 @pytest.mark.parametrize("field", ["valid_mask", "canvas_mask", "encoder_target_mask", "self_conditioning"])
