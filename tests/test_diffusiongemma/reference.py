@@ -9,60 +9,15 @@ The formula is independently expressed with logsumexp and gather here.
 import torch
 
 
-def assert_native_readback_output(actual, expected, native, loaded):
-    """Keep exact comparisons and expose native loader/kernel state on failure."""
-    try:
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    except AssertionError:
-        import json
-
-        stages = []
-        for model in (native, loaded):
-            outputs = {}
-            handles = []
-
-            def record(name, module, args, output):
-                if torch.is_tensor(output):
-                    outputs.setdefault(name, []).append(output.detach().clone())
-
-            for name, module in model.named_modules():
-                handles.append(module.register_forward_hook(lambda m, a, o, name=name: record(name, m, a, o)))
-            try:
-                with torch.no_grad():
-                    model(**training_batch())
-            finally:
-                for handle in handles:
-                    handle.remove()
-            stages.append(outputs)
-        differences = []
-        for name, values in stages[0].items():
-            for index, value in enumerate(values):
-                other = stages[1][name][index]
-                if not torch.equal(value, other):
-                    differences.append((name, index, float((value - other).abs().max())))
-        native_buffers, loaded_buffers = dict(native.named_buffers()), dict(loaded.named_buffers())
-        buffers = {
-            name: (str(value.dtype), str(loaded_buffers[name].dtype), float((value - loaded_buffers[name]).abs().max()))
-            for name, value in native_buffers.items()
-            if not torch.equal(value, loaded_buffers[name])
-        }
-        print(
-            "READBACK_DIAGNOSTICS="
-            + json.dumps(
-                dict(
-                    torch=torch.__version__,
-                    threads=torch.get_num_threads(),
-                    cpu=torch.backends.cpu.get_cpu_capability(),
-                    stages=differences[:24],
-                    buffers=buffers,
-                    experts=[
-                        [m.config._experts_implementation for n, m in model.named_modules() if n.endswith(".experts")]
-                        for model in (native, loaded)
-                    ],
-                )
-            )
-        )
-        raise
+def align_cpu_parameter_storage(model):
+    """Use the same CPU allocation layout for bitwise serialization checks."""
+    # Safetensors mmap offsets need not have the alignment of torch allocations.
+    # Torch 2.5 fallback GEMM can then round differently despite exact weights.
+    # Copy storage only, after checking the raw loaded state; keep Parameter
+    # objects and their encoder/decoder/head ties intact.
+    for parameter in model.parameters():
+        assert parameter.device.type == "cpu"
+        parameter.data = parameter.detach().clone()
 
 
 def official_per_example_loss(logits, labels, mask):

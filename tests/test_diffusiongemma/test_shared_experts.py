@@ -145,7 +145,7 @@ def test_shared_backbone_hf_readback_preserves_weights_and_aliases(tmp_path):
 
     from colossalai.shardformer.modeling.diffusion_gemma import DiffusionGemmaTrainingModel, freeze_non_text
     from tests.kit.model_zoo.transformers.diffusion_gemma import diffusiongemma_candidate
-    from tests.test_diffusiongemma.reference import assert_native_readback_output, official_per_example_loss
+    from tests.test_diffusiongemma.reference import align_cpu_parameter_storage, official_per_example_loss
 
     model = diffusiongemma_candidate().eval()
     # Compare serialization in the same native HF arithmetic on both sides.
@@ -161,8 +161,10 @@ def test_shared_backbone_hf_readback_preserves_weights_and_aliases(tmp_path):
     assert parameter_aliases(loaded) == parameter_aliases(model)
     for name, parameter in model.state_dict().items():
         torch.testing.assert_close(loaded.state_dict()[name], parameter, rtol=0, atol=0)
+    align_cpu_parameter_storage(loaded)
+    assert parameter_aliases(loaded) == parameter_aliases(model)
     batch = diffusiongemma_data()
     with torch.no_grad():
         expected, actual = native_before_save(**batch), loaded(**batch)
     for name in ("logits", "encoder_logits"):
-        assert_native_readback_output(actual[name], expected[name], native_before_save, loaded)
+        torch.testing.assert_close(actual[name], expected[name], rtol=0, atol=0)

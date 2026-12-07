@@ -8,7 +8,7 @@ import torch.nn.functional as F
 
 from examples.language.diffusiongemma.training import DiffusionGemmaTrainingModel, freeze_non_text, parameter_aliases
 from tests.test_diffusiongemma.reference import (
-    assert_native_readback_output,
+    align_cpu_parameter_storage,
     official_per_example_loss,
     replay_batch,
     tiny_diffusiongemma,
@@ -281,10 +281,12 @@ def test_native_hf_save_and_readback(tmp_path):
     assert parameter_aliases(restored.backbone) == aliases
     for name, parameter in model.state_dict().items():
         torch.testing.assert_close(restored.state_dict()[name], parameter, rtol=0, atol=0, msg=name)
+    align_cpu_parameter_storage(restored)
+    assert parameter_aliases(restored.backbone) == aliases
     with torch.no_grad():
         actual = restored(**batch)
     for name in ("loss", "logits", "encoder_logits"):
-        assert_native_readback_output(actual[name], expected[name], model, restored)
+        torch.testing.assert_close(actual[name], expected[name], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("field", ["valid_mask", "canvas_mask", "encoder_target_mask", "self_conditioning"])
