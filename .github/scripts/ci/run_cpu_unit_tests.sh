@@ -18,6 +18,18 @@ TESTS=(
     tests/test_numerics/test_numerics_acceptance.py
     tests/test_moe/test_ep_moe_layer_vs_hf.py
     tests/test_moe/test_grad_sync_plan.py
+    tests/test_moe/test_moe_zero2_config.py
+    tests/test_moe/test_moe_zero2_schedule.py
+    tests/test_moe/test_moe_zero2_local.py
+    tests/test_moe/test_model_manifest.py
+    tests/test_moe/test_moe_backend_selection.py
+    tests/test_moe/test_moe_combine.py
+    tests/test_moe/test_moe_combine_wiring.py
+    tests/test_moe/test_npu_dispatcher.py
+    tests/test_moe/test_npu_experts.py
+    tests/test_moe/test_npu_combine.py
+    tests/test_moe/test_npu_combine_dispatch.py
+    tests/test_moe/test_tp_expert_weights.py
     tests/test_numerics/test_numerics_core.py
     tests/test_model_zoo/test_gemma4.py
     tests/test_numerics/test_numerics_data_parallel.py
