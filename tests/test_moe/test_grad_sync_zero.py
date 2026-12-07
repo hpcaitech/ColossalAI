@@ -2,10 +2,12 @@
 
 import faulthandler
 from contextlib import nullcontext
+from time import monotonic
 
 import pytest
 import torch
 import torch.distributed as dist
+import torch.multiprocessing as mp
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -16,7 +18,7 @@ from colossalai.booster.plugin import MoeHybridParallelPlugin
 from colossalai.moe import EPMoELayer
 from colossalai.shardformer.policies.base_policy import Policy
 from colossalai.tensor.moe_tensor.api import ExpertGradScale
-from colossalai.testing import rerun_if_address_is_in_use, spawn
+from colossalai.testing import free_port, rerun_if_address_is_in_use
 
 WORLD_SIZE = 4
 EP_SIZE = 2
@@ -116,8 +118,9 @@ def _run_case(stage, grad_scale, overlap, empty_experts):
         overlap_communication=overlap,
         custom_policy=NoOpPolicy(),
     )
-    if stage == 2 or overlap:
-        assert plugin.zero_stage == 1
+    assert plugin.zero_stage == stage
+    assert plugin.zero_config["partition_grad"] is (stage == 2)
+    if overlap:
         assert plugin.zero_config["overlap_communication"] is False
     model = TinyMoeModel(plugin.ep_group, grad_scale, empty_experts=empty_experts)
     booster = Booster(plugin=plugin)
@@ -138,13 +141,33 @@ def _run_case(stage, grad_scale, overlap, empty_experts):
             optimizer.backward((out * upstream[mine].cuda()).sum())
 
     errors = []
+    # Check local storage on every rank before get_param_grad performs all-gather.
+    # A missing zero-valued shard must not be accepted as a correct zero gradient.
+    for group_id, parameters in optimizer._working_param_groups.items():
+        for param in parameters:
+            store = optimizer.pid_to_grad_store[id(param)]
+            shards = store.get_partitioned_gradients_by_param_id(group_id, id(param))
+            count = 1 if stage == 2 else store.world_size
+            size = (param.numel() + optimizer.get_param_padding_size(param)) // store.world_size
+            if len(shards) != count or any(shard.numel() != size for shard in shards):
+                errors.append(f"invalid gradient storage: count={len(shards)}, expected={count}, shard_size={size}")
+    invalid = torch.tensor([int(bool(errors))], dtype=torch.int32, device=next(model.parameters()).device)
+    dist.all_reduce(invalid, op=dist.ReduceOp.MAX)
+    assert not invalid.item(), "; ".join(errors) or "another rank has missing or invalid gradient shards"
+    expected_updates = {}
     local = model.unwrap().experts.local_expert_range
     for name, param in model.unwrap().named_parameters():
         got = optimizer.get_param_grad(param)
         expected = reference[name].grad.detach().cpu() / WORLD_SIZE
         if name.startswith("experts."):
             expected = expected[local.start : local.stop]
-        got = torch.zeros_like(expected) if got is None else got.detach().cpu().float()
+        assert got is not None, f"missing gradient for {name}"
+        # The independent full-model reference below checks the gradient. Use the
+        # verified reduced gradient to isolate SGD's shard update and write-back.
+        updated = param.detach().float().clone()
+        updated.add_(got.detach().float(), alpha=-0.1)
+        expected_updates[name] = updated.to(param.dtype)
+        got = got.detach().cpu().float()
         error = (got - expected).norm()
         allowance = GRAD_RTOL * expected.norm() + 1e-6
         if error > allowance:
@@ -152,9 +175,16 @@ def _run_case(stage, grad_scale, overlap, empty_experts):
                 f"{name}: relative L2={error.item() / max(expected.norm().item(), 1e-12):.4f}, "
                 f"got/reference norm={got.norm().item() / max(expected.norm().item(), 1e-12):.4f}"
             )
+    invalid.fill_(int(bool(errors)))
+    dist.all_reduce(invalid, op=dist.ReduceOp.MAX)
     assert (
-        not errors
-    ), f"stage={stage}, scale={grad_scale.value}, overlap={overlap}, empty={empty_experts}: " + "; ".join(errors)
+        not invalid.item()
+    ), f"stage={stage}, scale={grad_scale.value}, overlap={overlap}, empty={empty_experts}: " + (
+        "; ".join(errors) or "another rank failed the independent gradient comparison"
+    )
+    optimizer.step()
+    for name, param in model.unwrap().named_parameters():
+        torch.testing.assert_close(param, expected_updates[name], rtol=0, atol=0)
 
 
 CASES = [
@@ -162,6 +192,9 @@ CASES = [
     (1, ExpertGradScale.IN_REDUCTION, False, False),
     (1, ExpertGradScale.IN_REDUCTION, True, False),
     (2, ExpertGradScale.IN_REDUCTION, False, False),
+    (2, ExpertGradScale.IN_FORWARD, False, False),
+    (2, ExpertGradScale.IN_FORWARD, False, True),
+    (2, ExpertGradScale.IN_REDUCTION, False, True),
     (1, ExpertGradScale.IN_REDUCTION, False, True),
 ]
 
@@ -186,7 +219,24 @@ def _run_dist(rank, world_size, port, case):
 @pytest.mark.parametrize("case", CASES)
 @rerun_if_address_is_in_use()
 def test_grad_sync_zero(case):
-    spawn(_run_dist, WORLD_SIZE, case=case)
+    context = mp.spawn(_run_dist, args=(WORLD_SIZE, free_port(), case), nprocs=WORLD_SIZE, join=False)
+    deadline = monotonic() + 180
+    try:
+        while monotonic() < deadline:
+            if context.join(timeout=1):
+                return
+        raise TimeoutError(f"MoE gradient synchronization exceeded 180 seconds: {case}")
+    finally:
+        for process in context.processes:
+            if process.is_alive():
+                process.terminate()
+        for process in context.processes:
+            process.join(timeout=5)
+        for process in context.processes:
+            if process.is_alive():
+                process.kill()
+        for process in context.processes:
+            process.join(timeout=5)
 
 
 if __name__ == "__main__":
