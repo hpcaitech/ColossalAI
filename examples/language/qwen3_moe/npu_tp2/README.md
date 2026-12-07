@@ -1,5 +1,11 @@
 # Qwen3 MoE on eight Ascend NPUs
 
+These training and resume recipes require the independent MoE ZeRO-2
+synchronization and MoE checkpoint restoration fixes in addition to the Ascend
+backend. The backend-only PR does not yet satisfy those prerequisites. Integrate
+both fixes before running the commands below; Gemini is not required for this
+ZeRO-2 recipe.
+
 This example reproduces the December 2026 smoke run of Qwen3-30B-A3B-Base. It uses BF16, TP=2, DP=4, EP=1, ZeRO-2, and CPU AdamW. Each TP pair sees the same two examples per step. The two checkpointed forwards feed one backward, for eight distinct examples per optimizer update. The scripts fix the topology, model shape, dataset digest, optimizer, and step counts.
 
 Run the commands from this directory with this checkout installed in the active Linux environment. The original run recorded PyTorch `2.13.0+cpu`, torch_npu `2.13.0.rc1`, and Transformers `5.17.0`. The eight local ranks need access to the same model, data and output directories. Allow host RAM for CPU optimizer state and at least 62 GB of free storage for the exported weights.

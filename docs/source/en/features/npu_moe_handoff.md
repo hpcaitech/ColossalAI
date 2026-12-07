@@ -11,7 +11,17 @@ receiving repository with that older fork.
 
 The receiving Qwen3.5/GDN, Gemma4, model registry, numerics, LowLevelZero master
 checkpoint support and device CI remain in place. The separate Gemini
-post-accumulate hook fix is not part of this handoff.
+post-accumulate hook fix is not part of this backend change.
+
+## Independent prerequisite fixes
+
+The backend PR contains expert computation and model integration. MoE ZeRO-2
+participation scheduling and MoE checkpoint restoration are separate prerequisite
+PRs targeting the same receiving baseline. The ZeRO-2 model tests and frozen TP2
+recipes below require both fixes to be integrated first. Until then, this backend
+branch can validate component contracts but cannot establish the full training
+and resume acceptance. Gemini is a separate ZeRO-3 fix, not a prerequisite for
+this ZeRO-2 path.
 
 ## Components
 
@@ -19,13 +29,16 @@ post-accumulate hook fix is not part of this handoff.
   first-order GMM input/weight backward.
 - Shared combine precision selection and NPU `hf_eager` combine: fused
   Triton-Ascend forward, PyTorch first-order backward, no silent fallback.
-- MoE ZeRO-2 whole-Parameter participation agreement and fixed reduction order.
-  Stage 2 is no longer silently downgraded to stage 1. This implementation
-  retains complete local gradients until backward ends before reducing them;
-  it is not the Gemini per-parameter hook implementation.
-- Existing TP2 expert slicing dependencies, checkpoint resume support and the
-  frozen Qwen3-MoE experiment entries in `examples/language/qwen3_moe/npu_tp2`.
-- Existing component, model, synchronization, optimizer and resume tests.
+- TP2 expert slicing and the frozen Qwen3-MoE experiment entries in
+  `examples/language/qwen3_moe/npu_tp2`.
+- Component and model regressions, including optimizer and resume integration
+  cases to run after the prerequisite fixes land.
+
+The separate MoE ZeRO-2 fix retains complete local gradients until backward
+ends before reducing/sharding them. It does not restore communication overlap
+or the peak-memory behavior of reduction during backward. Its TP topology
+validation accompanies the synchronization fix; the actual expert weight slicing
+is supplied by this backend change.
 
 ## Public expert interface
 

@@ -24,7 +24,6 @@ from colossalai.cluster.process_group_mesh import ProcessGroupMesh
 from colossalai.interface import ModelWrapper, OptimizerWrapper
 from colossalai.interface.optimizer import DistributedOptim
 from colossalai.logging import get_dist_logger
-from colossalai.moe._zero2_sync import MoeZero2GradSync
 from colossalai.nn.optimizer import cast_to_distributed
 from colossalai.pipeline.schedule.interleaved_pp import InterleavedSchedule
 from colossalai.pipeline.schedule.one_f_one_b import OneForwardOneBackwardSchedule
@@ -33,47 +32,11 @@ from colossalai.pipeline.stage_manager import PipelineStageManager
 from colossalai.shardformer.policies.base_policy import Policy
 from colossalai.shardformer.shard.grad_ckpt_config import GradientCheckpointConfig
 from colossalai.shardformer.shard.shard_config import SUPPORT_SP_MODE, ShardConfig
-from colossalai.tensor.d_tensor import is_customized_distributed_tensor
-from colossalai.tensor.moe_tensor.api import is_moe_tensor, is_moe_tensor_ep_fused
+from colossalai.tensor.moe_tensor.api import is_moe_tensor
 from colossalai.tensor.moe_tensor.grad_sync import GradSyncSpec, build_grad_sync_plan, has_reduction_scaled_experts
 
 
-def _check_moe_zero2_config(
-    *,
-    tp_size,
-    pp_size,
-    ep_size,
-    sequence_parallelism,
-    overlap_communication,
-    overlap_allgather,
-    fp8_communication,
-    use_fp8=False,
-    precision=None,
-):
-    unsupported = []
-    for enabled, name in (
-        (tp_size != 1 and (tp_size != 2 or ep_size != 1), "tensor parallelism outside TP=2, EP=1"),
-        (pp_size != 1, "pipeline parallelism"),
-        (sequence_parallelism, "sequence parallelism"),
-        (overlap_communication, "communication overlap"),
-        (overlap_allgather, "all-gather overlap"),
-        (fp8_communication or use_fp8, "FP8"),
-        (precision is not None and precision not in ("fp16", "bf16"), "precision other than fp16/bf16"),
-    ):
-        if enabled:
-            unsupported.append(name)
-    if unsupported:
-        raise ValueError("MoE ZeRO-2 post-backward synchronization does not support " + ", ".join(unsupported))
-
-
 class MoeHybridParallelZeroOptimizer(HybridParallelZeroOptimizer):
-    """MoE ZeRO optimizer with fixed post-backward synchronization for stage 2.
-
-    Stage 2 agrees whole-Parameter participation within each replica group before
-    reducing deterministic buckets. Gradients are partitioned after reduction,
-    but complete local gradients remain on device until backward finishes.
-    """
-
     def __init__(
         self,
         optimizer: Optimizer,
@@ -102,53 +65,6 @@ class MoeHybridParallelZeroOptimizer(HybridParallelZeroOptimizer):
         overlap_allgather: bool = False,
         grad_sync_plan: Optional[Dict[torch.nn.Parameter, GradSyncSpec]] = None,
     ):
-        model_parameter_ids = {id(param) for param in model.parameters()}
-        tracked_parameters = tuple(
-            param for group in optimizer.param_groups for param in group["params"] if id(param) in model_parameter_ids
-        )
-        if partition_grad:
-            shard_config = getattr(model, "shard_config", None)
-            tp_size = dist.get_world_size(tp_process_group) if tp_process_group is not None else 1
-            if getattr(shard_config, "enable_tensor_parallelism", False):
-                tp_size = max(tp_size, getattr(shard_config, "tensor_parallel_size", 1))
-            pp_size = dist.get_world_size(pp_process_group) if pp_process_group is not None else 1
-            if getattr(model, "stage_manager", None) is not None:
-                pp_size = max(pp_size, 2)
-            _check_moe_zero2_config(
-                tp_size=tp_size,
-                pp_size=pp_size,
-                ep_size=getattr(shard_config, "expert_parallel_size", None),
-                sequence_parallelism=getattr(shard_config, "enable_sequence_parallelism", False),
-                overlap_communication=overlap_communication,
-                overlap_allgather=overlap_allgather,
-                fp8_communication=getattr(shard_config, "fp8_communication", False),
-                use_fp8=getattr(model, "use_fp8", False),
-            )
-            dense_group = dp_process_group if dp_process_group is not None else dist.group.WORLD
-            expert_group = moe_dp_group if moe_dp_group is not None else dist.group.WORLD
-            if tp_size == 2:
-                if (
-                    tp_process_group is None
-                    or getattr(shard_config, "tensor_parallel_process_group", None) is not tp_process_group
-                ):
-                    raise ValueError("MoE ZeRO-2 tensor parallelism requires the model's explicit TP group")
-                dense_ranks = dist.get_process_group_ranks(dense_group)
-                tp_ranks = dist.get_process_group_ranks(tp_process_group)
-                if (
-                    len(tp_ranks) != 2
-                    or len(set(tp_ranks).intersection(dense_ranks)) != 1
-                    or dist.get_process_group_ranks(expert_group) != dense_ranks
-                ):
-                    raise ValueError("MoE ZeRO-2 requires orthogonal TP and DP groups and EP=1")
-                experts = [param for param in model.parameters() if is_moe_tensor(param)]
-                if not experts or not all(
-                    is_moe_tensor_ep_fused(param) and is_customized_distributed_tensor(param) for param in experts
-                ):
-                    raise ValueError("MoE ZeRO-2 TP requires fused experts with registered TP slices")
-            if not set(dist.get_process_group_ranks(expert_group)).issubset(dist.get_process_group_ranks(dense_group)):
-                raise ValueError("MoE ZeRO-2 expert replica groups must be subgroups of the dense DP group")
-            if grad_sync_plan is None:
-                grad_sync_plan = build_grad_sync_plan(model.parameters(), dp_process_group, moe_dp_group)
         if dp_process_group is moe_dp_group:
             pg_param_list = {
                 dp_process_group: list(model.parameters()),
@@ -190,59 +106,6 @@ class MoeHybridParallelZeroOptimizer(HybridParallelZeroOptimizer):
             grad_norm_process_group=dp_process_group,
             grad_sync_plan=grad_sync_plan,
         )
-        if self._partition_grads:
-            self._moe_zero2_sync = MoeZero2GradSync(
-                self._working_param_groups,
-                self.param_to_pg,
-                model.named_parameters(),
-                list(self.pg_to_bucket_store),
-                tracked_parameters=tracked_parameters,
-                tp_group=tp_process_group if tp_size > 1 else None,
-            )
-
-    def _attach_reduction_hook(self):
-        if not self._partition_grads:
-            super()._attach_reduction_hook()
-
-    def _assert_zero2_buckets_empty(self):
-        if any(store.num_elements_in_bucket() or store._param_list for store in self.pg_to_bucket_store.values()):
-            raise RuntimeError("MoE ZeRO-2 must flush every bucket before switching replica groups")
-
-    def _zero2_optimizer_error(self):
-        try:
-            if len(self.optim.param_groups) != self.num_param_groups or any(
-                len(group["params"]) != len(self._master_param_groups_of_current_rank[group_id])
-                or any(
-                    actual is not expected
-                    for actual, expected in zip(group["params"], self._master_param_groups_of_current_rank[group_id])
-                )
-                for group_id, group in enumerate(self.optim.param_groups)
-            ):
-                return "optimizer parameter groups changed after MoE ZeRO-2 initialization"
-        except (AttributeError, KeyError, TypeError, ValueError):
-            return "optimizer parameter groups became invalid after MoE ZeRO-2 initialization"
-        return None
-
-    def _reduce_grad(self, partition_grad):
-        if not partition_grad:
-            return super()._reduce_grad(partition_grad)
-        self._moe_zero2_sync.reduce(
-            self._add_to_bucket,
-            self._run_reduction,
-            self._assert_zero2_buckets_empty,
-            invalid_reason=self._zero2_optimizer_error(),
-        )
-
-    def step(self, *args, **kwargs):
-        if self._partition_grads:
-            invalid_reason = self._zero2_optimizer_error()
-            try:
-                if any(param.grad is not None for params in self._working_param_groups.values() for param in params):
-                    invalid_reason = "MoE ZeRO-2 requires optimizer.backward() or backward_by_grad() before step()"
-            except (AttributeError, TypeError):
-                invalid_reason = "MoE ZeRO-2 working parameter groups became invalid"
-            self._moe_zero2_sync.validate(invalid_reason=invalid_reason)
-        return super().step(*args, **kwargs)
 
 
 class MoeHybridParallelPlugin(HybridParallelPlugin):
@@ -272,8 +135,6 @@ class MoeHybridParallelPlugin(HybridParallelPlugin):
                                     Auto-mixied precision will be used when this argument is set to 'fp16' or 'bf16', otherwise model is trained with 'fp32'.
                                     Defaults to 'fp16'.
         zero_stage (int, optional): The stage of ZeRO for data parallelism. Can only be choosed from [0, 1, 2].
-            Stage 2 uses experimental post-backward reduction and requires PP=1, TP=1 or (TP=2 and EP=1), no sequence parallelism,
-            no FP8 and no communication/all-gather overlap. It retains complete gradients until backward ends.
                                         When set to 0, ZeRO will not be used. Defaults to 0.
         enable_all_optimization (bool, optional): Whether to switch on all the optimizations supported by Shardformer.
                                                     Currently all the optimization methods include fused normalization, flash attention and JIT.
@@ -373,23 +234,12 @@ class MoeHybridParallelPlugin(HybridParallelPlugin):
         cast_buffers: bool = True,
     ) -> None:
         self.logger = get_dist_logger()
-        if zero_stage == 2:
-            _check_moe_zero2_config(
-                tp_size=tp_size,
-                pp_size=pp_size,
-                ep_size=ep_size,
-                sequence_parallelism=enable_sequence_parallelism,
-                overlap_communication=overlap_communication,
-                overlap_allgather=overlap_allgather,
-                fp8_communication=fp8_communication,
-                use_fp8=use_fp8,
-                precision=precision,
-            )
-        elif overlap_communication:
+        if overlap_communication or zero_stage == 2:
             overlap_communication = False
             zero_stage = 1
             self.logger.warning(
-                "MoE communication overlap is not supported; using zero_stage=1 " "with overlap_communication=False.",
+                f"overlap_communication and zero_stage are set to False and 1 because "
+                f"ZeRO-2 or comm overlap cause program hang when some experts are not routed.",
                 ranks=[0],
             )
 
