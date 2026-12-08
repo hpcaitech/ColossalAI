@@ -184,10 +184,11 @@ class GeminiDDP(ModelWrapper):
                 param_name = m_name + "." + p_name if m_name else p_name
                 self.name2param[param_name] = p_var
 
+        effective_offload_param_frac = getattr(self.gemini_manager.placement_policy, "offload_param_frac", 0.0)
         self._init_chunks(
             param_order=param_order,
             strict_ddp_mode=strict_ddp_mode,
-            cpu_offload=not (self.gemini_manager.policy_name == "static" and offload_param_frac == 0),
+            cpu_offload=not (self.gemini_manager.policy_name == "static" and effective_offload_param_frac == 0),
             pin_memory=pin_memory,
         )
         super().__init__(module)
