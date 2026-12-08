@@ -63,10 +63,10 @@ def transformer_blocks(model: nn.Module) -> List[nn.Module]:
 
 def fsdp2_bf16(model: nn.Module, device: torch.device) -> nn.Module:
     """Shard ``model`` (float32, on the CPU) over the default process group with FSDP2, bf16 compute and float32
-    gradient reduction; it is moved to ``device`` first."""
+    gradient reduction. ``fully_shard`` moves each block to ``device`` as it shards it, so a device only ever holds one
+    whole block besides its shards: moving the whole model first would not fit a model larger than one device."""
     fully_shard, MixedPrecisionPolicy = _fsdp2()
     policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
-    model.to(device)
     for block in transformer_blocks(model):
         fully_shard(block, mp_policy=policy)
     fully_shard(model, mp_policy=policy)

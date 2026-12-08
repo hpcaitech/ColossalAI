@@ -1,5 +1,6 @@
 """Maximum search: the largest sequence length (at micro-batch 1) or micro-batch (at a fixed sequence length) that
-trains on one device, by changing that one field of the setup.
+trains on the setup's devices, by changing that one field of the setup. A model that does not fit on one device is
+searched on the fewest devices it fits on.
 
 Each probe is a full run (``runner.measure``): as many full steps (forward, backward, optimizer step) as the
 measurement, in a fresh process. Near the limit the allocator's high-water mark keeps rising for a while as its cache
