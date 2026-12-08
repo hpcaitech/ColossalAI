@@ -82,6 +82,7 @@ case "${BATCH}" in
             tests/test_benchmark/test_benchmark_core.py
             tests/test_benchmark/test_benchmark_search.py
             tests/test_benchmark/test_benchmark_scaling.py
+            tests/test_booster/test_plugin/test_gemini_plugin_pin_memory_cpu.py
             tests/test_lazy/test_chatglm_cpu.py
             tests/test_moe/test_ep_moe_layer_cpu.py
             tests/test_numerics/test_numerics_acceptance.py
@@ -225,6 +226,7 @@ case "${BATCH}" in
             tests/test_booster/test_mixed_precision/test_bf16.py
             tests/test_checkpoint_io/test_low_level_zero_master_resume.py
             tests/test_checkpoint_io/test_gemini_master_resume.py
+            tests/test_zero/test_gemini/test_gemini_pin_memory.py
             tests/test_zero/test_gemini/test_grad_accum_reduction.py
             tests/test_zero/test_gemini/test_tied_accumulation_resume.py
             tests/test_lora/test_lora.py
@@ -288,6 +290,7 @@ case "${BATCH}" in
             --ignore=tests/test_booster/test_accelerator.py
             --ignore=tests/test_booster/test_mixed_precision/test_fp16_torch.py
             --ignore=tests/test_booster/test_plugin/test_dp_plugin_base.py
+            --ignore=tests/test_booster/test_plugin/test_gemini_plugin_pin_memory_cpu.py
             --ignore=tests/test_booster/test_plugin/test_torch_ddp_plugin.py
             --ignore=tests/test_booster/test_plugin/test_torch_fsdp_plugin.py
             --ignore=tests/test_booster/test_plugin/test_low_level_zero_plugin.py
@@ -297,6 +300,7 @@ case "${BATCH}" in
             --ignore=tests/test_booster/test_mixed_precision/test_bf16.py
             --ignore=tests/test_checkpoint_io/test_low_level_zero_master_resume.py
             --ignore=tests/test_checkpoint_io/test_gemini_master_resume.py
+            --ignore=tests/test_zero/test_gemini/test_gemini_pin_memory.py
             --ignore=tests/test_zero/test_gemini/test_grad_accum_reduction.py
             --ignore=tests/test_zero/test_gemini/test_tied_accumulation_resume.py
             --ignore=tests/test_optimizer/test_lr_scheduler.py
