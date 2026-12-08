@@ -90,12 +90,17 @@ def _machine(report: Dict[str, Any]) -> str:
 
 # metrics a report does not cover unless its scenario does, listed so that a missing number is never read as zero
 NOT_COVERED = {
-    "seq_len": "maximum sequence length on one device",
-    "micro_batch": "maximum micro-batch on one device",
+    "seq_len": "maximum sequence length",
+    "micro_batch": "maximum micro-batch",
     SCALING: "data-parallel scaling efficiency",
     COMPARISON: "comparison with another setup (e.g. the plain-PyTorch baseline, another implementation)",
 }
 SEARCH_NAMES = {"seq_len": "sequence length", "micro_batch": "micro-batch"}
+
+
+def _on(devices: int) -> str:
+    """Where a maximum was searched: it depends on the device count, since the plugins shard over the devices."""
+    return "on one device" if devices == 1 else f"on {devices} devices"
 
 
 def render_markdown(report: Dict[str, Any]) -> str:
@@ -122,7 +127,7 @@ def render_markdown(report: Dict[str, Any]) -> str:
     ]
     search = report.get("search")
     if search is not None:
-        lines[-1:-1] = [f"Maximum {SEARCH_NAMES[search['field']]} on one device: **{search['max']}**."]
+        lines[-1:-1] = [f"Maximum {SEARCH_NAMES[search['field']]} {_on(summary['devices'])}: **{search['max']}**."]
     flags = summary["flags"] + (search or {}).get("flags", [])
     lines += [f"> **Warning:** {flag}" for flag in flags] + ([""] if flags else [])
     lines += [
@@ -197,7 +202,7 @@ def render_markdown(report: Dict[str, Any]) -> str:
         f"{peak['nominal_source'] or 'unknown'} |",
         f"| Peak, measured | {_tflops(peak['measured_tflops'])}: {peak['measured_source'] or 'not measured'} |",
         "",
-        *_search_section(search),
+        *_search_section(search, summary["devices"]),
         *_scaling_section(report.get("scaling"), setup["profile_steps"]),
         *_comparison_section(report.get(COMPARISON), summary, repo),
         "## Environment and reproduction",
@@ -278,14 +283,14 @@ def _scaling_section(scaling: Optional[Dict[str, Any]], profiled: int) -> List[s
     return lines + [""] + [f"> **Warning:** {flag}" for flag in flagged] + ([""] if flagged else [])
 
 
-def _search_section(search: Optional[Dict[str, Any]]) -> List[str]:
+def _search_section(search: Optional[Dict[str, Any]], devices: int) -> List[str]:
     if search is None:
         return []
     name = SEARCH_NAMES[search["field"]]
     fixed = ", ".join(f"{SEARCH_NAMES[k]} {v}" for k, v in search["fixed"].items())
     bound = f", at most {search['upper']}" if search["upper"] else ""
     lines = [
-        f"## Maximum {name} on one device",
+        f"## Maximum {name} {_on(devices)}",
         "",
         f"**{search['max']}** (multiples of {search['granularity']}{bound}; {fixed}). Each probe trained "
         f"{search['probe_steps']} full steps, as many as the measurement, in a fresh process; the metrics above are "

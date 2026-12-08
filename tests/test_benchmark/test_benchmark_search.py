@@ -90,17 +90,19 @@ def test_runs_record_out_of_memory_and_raise_other_errors(monkeypatch):
         probe(_setup(micro_batch=7, seq_len=8), LIMITED)
 
 
+@pytest.mark.parametrize("devices, where", [(1, "on one device"), (2, "on 2 devices")])
 @rerun_if_address_is_in_use()
-def test_search_then_measure_at_the_maximum(monkeypatch):
+def test_search_then_measure_at_the_maximum(monkeypatch, devices, where):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
-    setup = _setup(seq_len=32, warmup_steps=1, timed_steps=2)
+    setup = _setup(seq_len=32, warmup_steps=1, timed_steps=2, devices=devices)
     found = run_search(setup, "seq_len", granularity=16, upper=1024, repeats=1, spec=LIMITED)
     search, measurement = found["search"], found["measurement"]
     assert search["max"] == search["measured_at"] == LIMIT and search["flags"] == []
     assert measurement["setup"]["seq_len"] == LIMIT and measurement["setup"]["timed_steps"] == 2
     assert search["probe_steps"] == 3  # as many as the measurement: 1 warmup + 2 timed
     markdown = render_markdown(build_report(measurement, {}, [], search=search))
-    assert "## Maximum sequence length on one device" in markdown
-    assert f"Maximum sequence length on one device: **{LIMIT}**." in markdown
-    assert "- maximum sequence length on one device" not in markdown
-    assert "- maximum micro-batch on one device" in markdown
+    assert measurement["summary"]["devices"] == devices
+    assert f"## Maximum sequence length {where}" in markdown
+    assert f"Maximum sequence length {where}: **{LIMIT}**." in markdown
+    assert "- maximum sequence length" not in markdown
+    assert "- maximum micro-batch" in markdown
