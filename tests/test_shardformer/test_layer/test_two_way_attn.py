@@ -415,6 +415,46 @@ def test_two_way_with_sdpa_matches_the_reference():
     torch.testing.assert_close(auto_dm, expected_dm, rtol=1e-8, atol=1e-10)
 
 
+@pytest.mark.parametrize(
+    "use_gen_keys,use_gather_index",
+    [(False, False), (True, True)],
+    ids=["shared_ar_keys", "separate_gen_keys_with_gather_index"],
+)
+def test_two_way_with_sdpa_backpropagates_like_the_reference(use_gen_keys, use_gather_index):
+    meta = TwoWayPackedMeta([3, 2], [5, 4])
+    ar, dm = _random_packed_tensors(meta, dtype=torch.float64, seed=36)
+    gen_key_seed = torch.Generator().manual_seed(37)
+    base_gen_keys = torch.randn(ar[1].shape, dtype=torch.float64, generator=gen_key_seed) if use_gen_keys else None
+    weight_gen = torch.Generator().manual_seed(38)
+    grad_ar = torch.randn(ar[0].shape, dtype=torch.float64, generator=weight_gen)
+    grad_dm = torch.randn(dm[0].shape, dtype=torch.float64, generator=weight_gen)
+    gather_index = build_two_way_kv_gather_index(meta) if use_gather_index else None
+
+    reference_inputs = [tensor.clone().requires_grad_(True) for tensor in (*ar, *dm)]
+    sdpa_inputs = [tensor.clone().requires_grad_(True) for tensor in (*ar, *dm)]
+    reference_gen_keys = None if base_gen_keys is None else base_gen_keys.clone().requires_grad_(True)
+    sdpa_gen_keys = None if base_gen_keys is None else base_gen_keys.clone().requires_grad_(True)
+
+    reference_ar, reference_dm = naive_two_way_flat_attention(
+        *reference_inputs, meta, k_ar_for_gen=reference_gen_keys, kv_gather_index=gather_index
+    )
+    ((reference_ar * grad_ar).sum() + (reference_dm * grad_dm).sum()).backward()
+
+    sdpa_ar, sdpa_dm = two_way_flat_attention(
+        *sdpa_inputs, meta, backend="sdpa", k_ar_for_gen=sdpa_gen_keys, kv_gather_index=gather_index
+    )
+    ((sdpa_ar * grad_ar).sum() + (sdpa_dm * grad_dm).sum()).backward()
+
+    torch.testing.assert_close(sdpa_ar, reference_ar, rtol=1e-8, atol=1e-10)
+    torch.testing.assert_close(sdpa_dm, reference_dm, rtol=1e-8, atol=1e-10)
+    for reference, actual in zip(reference_inputs, sdpa_inputs):
+        assert actual.grad is not None
+        torch.testing.assert_close(actual.grad, reference.grad, rtol=1e-8, atol=1e-10)
+    if base_gen_keys is not None:
+        assert sdpa_gen_keys.grad is not None
+        torch.testing.assert_close(sdpa_gen_keys.grad, reference_gen_keys.grad, rtol=1e-8, atol=1e-10)
+
+
 def test_two_way_drops_zero_length_segments_before_the_kernel(monkeypatch):
     meta = TwoWayPackedMeta([0, 3], [5, 0])
     ar, dm = _random_packed_tensors(meta, dtype=torch.float32, seed=32)
