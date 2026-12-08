@@ -24,7 +24,7 @@ from colossalai.booster import Booster
 from colossalai.booster.plugin import GeminiPlugin, LowLevelZeroPlugin, TorchDDPPlugin, TorchFSDPPlugin
 from colossalai.nn.optimizer import HybridAdam
 from colossalai.shardformer import ShardConfig, ShardFormer
-from colossalai.testing import spawn
+from colossalai.testing import rerun_if_address_is_in_use, spawn
 from tests.kit.model_zoo.transformers.gemma4 import gemma4_data, tiny_gemma4
 from tests.kit.numerics import assert_aligned, full_precision_matmul
 
@@ -417,6 +417,7 @@ def _run_alignment(rank, world_size, port, recipe, directory):
 
 @pytest.mark.parametrize("recipe", RECIPES)
 @pytest.mark.parametrize("world_size", [1, 2])
+@rerun_if_address_is_in_use()
 def test_gemma4_plugin_alignment(recipe, world_size, tmp_path):
     assert get_accelerator().device_count() >= world_size, f"Requires {world_size} allocated devices"
     spawn(_run_alignment, world_size, recipe=recipe, directory=str(tmp_path))
