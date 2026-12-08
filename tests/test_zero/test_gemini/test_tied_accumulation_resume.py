@@ -4,6 +4,8 @@ import pytest
 import torch
 from torch import nn
 
+from colossalai.testing import rerun_if_address_is_in_use
+
 
 class TiedModel(nn.Module):
     def __init__(self):
@@ -45,6 +47,7 @@ def _entry():
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
 @pytest.mark.parametrize("keep_gathered", [False, True])
+@rerun_if_address_is_in_use()
 def test_gemini_accumulation_and_tied_resume(keep_gathered):
     from functools import partial
 
