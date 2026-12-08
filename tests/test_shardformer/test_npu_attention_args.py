@@ -17,7 +17,7 @@ from colossalai.kernel.kernel_loader import (
     FlashAttentionWithCustomMaskLoader,
     KernelLoader,
 )
-from colossalai.shardformer.layer import AttnMaskType, ColoAttention, TwoWayPackedMeta, npu_two_way_flat_attention
+from colossalai.shardformer.layer import AttnMaskType, ColoAttention, TwoWayPackedMeta, two_way_flat_attention
 
 BATCH = 2
 HEADS = 4
@@ -548,7 +548,7 @@ def test_two_way_packed_gqa_reaches_the_kernel(monkeypatch):
     v_ar = torch.randn(meta.total_ar_tokens, KV_HEADS, HEAD_DIM, generator=generator)
     v_dm = torch.randn(meta.total_dm_tokens, KV_HEADS, HEAD_DIM, generator=generator)
 
-    npu_two_way_flat_attention(q_ar, k_ar, v_ar, q_dm, k_dm, v_dm, meta)
+    two_way_flat_attention(q_ar, k_ar, v_ar, q_dm, k_dm, v_dm, meta, backend="npu")
 
     assert len(recorder.calls) == 2
     for arguments, keywords in recorder.calls:

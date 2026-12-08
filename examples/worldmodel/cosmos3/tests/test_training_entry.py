@@ -56,14 +56,20 @@ def test_invalid_configurations_fail_before_loading_weights(extra):
 
 
 def test_backend_and_compiler_resolution_are_independent():
-    assert resolve_attention_backend("auto", "npu") == "npu"
-    assert resolve_attention_backend("auto", "cuda") == "cuda"
+    assert resolve_attention_backend("auto", "npu") == "auto"
+    assert resolve_attention_backend("auto", "cuda") == "auto"
     assert resolve_attention_backend("auto", "cpu") == "naive"
     assert resolve_attention_backend("naive", "cuda") == "naive"
+    assert resolve_attention_backend("fa2", "cuda") == "fa2"
+    assert resolve_attention_backend("fa3", "cuda") == "fa3"
+    assert resolve_attention_backend("sdpa", "cuda") == "sdpa"
+    assert resolve_attention_backend("npu", "npu") == "npu"
     assert resolve_compile_backend("auto", "cuda") == "inductor"
     assert resolve_compile_backend("auto", "npu") == "npugraph_ex"
     with pytest.raises(ValueError, match="requires"):
         resolve_attention_backend("npu", "cuda")
+    with pytest.raises(ValueError, match="requires"):
+        resolve_attention_backend("fa2", "npu")
     with pytest.raises(ValueError, match="requires"):
         resolve_compile_backend("npugraph_ex", "cuda")
 

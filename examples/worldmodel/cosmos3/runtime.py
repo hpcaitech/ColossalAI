@@ -67,17 +67,21 @@ class VisitRandomness:
 def resolve_attention_backend(requested: str, device_type: str) -> str:
     """Resolve attention independently of the accelerator and communication backend.
 
-    ``cuda`` names the native PyTorch varlen adapter. Availability is checked by its loader;
-    requesting an unavailable adapter must raise instead of changing the training kernel.
+    ``auto`` keeps the ``ColoAttention`` dispatch on CUDA and NPU, where it selects FA3, FA2 or SDPA in registry
+    order, or the NPU fusion backend. On CPU it resolves to the ``naive`` reference because no fused adapter is
+    available there. Explicit ``fa2``/``fa3``/``cuda`` require CUDA; ``npu`` requires an Ascend device. An
+    unavailable adapter must raise instead of changing the training kernel.
     """
-    if requested not in ("auto", "naive", "npu", "cuda"):
-        raise ValueError(f"Unknown attention backend {requested!r}")
-    resolved = device_type if requested == "auto" and device_type in ("npu", "cuda") else requested
-    if resolved == "auto":
-        resolved = "naive"
-    if resolved in ("npu", "cuda") and resolved != device_type:
-        raise ValueError(f"Attention backend {resolved!r} requires that device, got {device_type!r}")
-    return resolved
+    allowed = ("auto", "naive", "npu", "cuda", "fa2", "fa3", "sdpa")
+    if requested not in allowed:
+        raise ValueError(f"Unknown attention backend {requested!r}; expected one of {allowed}")
+    if requested == "auto":
+        return "auto" if device_type in ("npu", "cuda") else "naive"
+    if requested in ("cuda", "fa2", "fa3") and device_type != "cuda":
+        raise ValueError(f"Attention backend {requested!r} requires a CUDA device, got {device_type!r}")
+    if requested == "npu" and device_type != "npu":
+        raise ValueError(f"Attention backend 'npu' requires an Ascend device, got {device_type!r}")
+    return requested
 
 
 def resolve_compile_backend(requested: str, device_type: str) -> str:

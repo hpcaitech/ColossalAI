@@ -175,13 +175,9 @@ def _cp_contract_worker(rank, path):
         dist.destroy_process_group()
 
 
-def test_diffusers_backend_setting_is_effective_or_rejected(monkeypatch):
+def test_diffusers_backend_setting_is_effective_or_rejected():
     from colossalai.shardformer.modeling.cosmos3 import ColossalTwoWayAttnProcessor
 
-    monkeypatch.setattr(
-        "colossalai.shardformer.modeling.cosmos3._load_cuda_varlen_attention",
-        lambda: None,
-    )
     processor = ColossalTwoWayAttnProcessor()
     processor._attention_backend = "cuda"
     assert processor.backend == "cuda"

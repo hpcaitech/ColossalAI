@@ -45,8 +45,8 @@ class Cosmos3OmniPolicy(Policy):
     Args:
         backend (str, optional): Attention backend for
             :class:`~colossalai.shardformer.modeling.cosmos3.ColossalTwoWayAttnProcessor`: ``"naive"`` (portable),
-            ``"npu"`` (Ascend fusion kernel) or ``"cuda"`` (PyTorch's native packed CUDA kernel). Defaults to
-            ``"naive"``.
+            ``"cuda"`` (PyTorch's native packed CUDA kernel), or the ``ColoAttention`` explicit choices
+            ``"auto"``, ``"fa2"``, ``"fa3"``, ``"sdpa"`` and ``"npu"``. Defaults to ``"naive"``.
         processor (optional): A ready-made processor to install instead of building one from ``backend``. Use this to
             share a processor with code that already holds one, e.g. a script that pre-sets pack metadata.
         selective_checkpointing (bool, optional): Recompute only the MLP half of each decoder layer and keep the

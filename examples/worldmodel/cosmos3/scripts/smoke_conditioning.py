@@ -34,7 +34,7 @@ def parse_args():
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--device", help="Defaults to the current ColossalAI accelerator.")
-    parser.add_argument("--backend", choices=("auto", "npu", "cuda", "naive"), default="auto")
+    parser.add_argument("--backend", choices=("auto", "fa2", "fa3", "sdpa", "npu", "cuda", "naive"), default="auto")
     parser.add_argument("--vae-dtype", choices=("bfloat16", "float32"), default="bfloat16")
     parser.add_argument("--samples", type=int, default=2)
     parser.add_argument("--max-episodes", type=int, default=4)

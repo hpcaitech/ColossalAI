@@ -26,9 +26,7 @@ from .segmented_attn import (
 from .two_way_attn import (
     TwoWayPackedMeta,
     build_two_way_kv_gather_index,
-    cuda_two_way_flat_attention,
     naive_two_way_flat_attention,
-    npu_two_way_flat_attention,
     two_way_flat_attention,
     validate_two_way_varlen_limits,
 )
@@ -77,7 +75,5 @@ __all__ = [
     "build_two_way_kv_gather_index",
     "validate_two_way_varlen_limits",
     "naive_two_way_flat_attention",
-    "npu_two_way_flat_attention",
-    "cuda_two_way_flat_attention",
     "two_way_flat_attention",
 ]
