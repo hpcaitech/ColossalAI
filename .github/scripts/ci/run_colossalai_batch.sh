@@ -95,6 +95,7 @@ case "${BATCH}" in
             tests/test_numerics/test_numerics_independent_impl.py
             tests/test_numerics/test_numerics_resume.py
             tests/test_optimizer/test_lr_scheduler.py
+            tests/test_optimizer/test_torch_adam_update.py
             tests/test_pipeline/test_pipeline_utils/test_t5_pipeline_utils.py
             tests/test_pipeline/test_pipeline_utils/test_whisper_pipeline_utils.py
             tests/test_pipeline/test_schedule/test_pipeline_schedule_utils.py
@@ -300,6 +301,7 @@ case "${BATCH}" in
             --ignore=tests/test_zero/test_gemini/test_grad_accum_reduction.py
             --ignore=tests/test_zero/test_gemini/test_tied_accumulation_resume.py
             --ignore=tests/test_optimizer/test_lr_scheduler.py
+            --ignore=tests/test_optimizer/test_torch_adam_update.py
             --ignore=tests/test_optimizer/test_adam_kernel.py
             --ignore=tests/test_optimizer/test_adam_optim.py
             --ignore=tests/test_pipeline/test_pipeline_utils/test_t5_pipeline_utils.py
