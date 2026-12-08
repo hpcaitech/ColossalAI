@@ -501,9 +501,7 @@ class GeminiPlugin(DPPluginBase):
         effective_offload_param_frac = (
             offload_param_frac if (shard_param_frac == 1.0 and offload_optim_frac == 1.0) else 0.0
         )
-        has_cpu_offload = (
-            placement_policy != "static" or offload_optim_frac > 0.0 or effective_offload_param_frac > 0.0
-        )
+        has_cpu_offload = placement_policy != "static" or offload_optim_frac > 0.0 or effective_offload_param_frac > 0.0
         if pin_memory is None:
             pin_memory = bool(enable_async_reduce and has_cpu_offload)
             if pin_memory:
