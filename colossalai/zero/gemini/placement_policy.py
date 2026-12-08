@@ -8,7 +8,6 @@ import torch
 import torch.distributed as dist
 
 from colossalai.accelerator import get_accelerator
-from colossalai.zero.gemini.chunk import Chunk
 
 from .chunk import Chunk, ChunkManager
 from .memory_tracer import ChunkMemStatsCollector
@@ -86,13 +85,13 @@ class StaticPlacementPolicy(PlacementPolicy):
     def setup_grads_device(
         self, params: List[torch.Tensor], grads_device_map: Dict[torch.Tensor, torch.device]
     ) -> None:
-        total_chunk_mem = sum(self.chunk_manager.get_chunk(p).chunk_mem for p in params)
+        chunks = list(dict.fromkeys(self.chunk_manager.get_chunk(p) for p in params))
+        total_chunk_mem = sum(chunk.chunk_mem for chunk in chunks)
 
         offload_optim_chunk_mem = total_chunk_mem * self.offload_optim_frac
         offloaded_optim_chunk_mem = 0
-        chunks = set(self.chunk_manager.get_chunk(p) for p in params)
         for chunk in chunks:
-            params = chunk.get_tensors()
+            chunk_params = chunk.get_tensors()
             # init offload optim settings
             # keep gathered chunks are in CUDA
             if chunk.keep_gathered or offloaded_optim_chunk_mem >= offload_optim_chunk_mem:
@@ -101,7 +100,7 @@ class StaticPlacementPolicy(PlacementPolicy):
                 device = torch.device("cpu")
                 # real offloaded mem is chunk.shard_mem, for simplicity we use chunk mem here
                 offloaded_optim_chunk_mem += chunk.chunk_mem
-            for p in params:
+            for p in chunk_params:
                 grads_device_map[p] = device
         self.keep_gathered_chunk_mem = total_chunk_mem * (1 - self.shard_param_frac)
         self.keep_cuda_chunk_mem = total_chunk_mem * (1 - self.offload_param_frac)
