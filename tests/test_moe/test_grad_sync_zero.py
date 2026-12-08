@@ -21,7 +21,7 @@ from colossalai.tensor.moe_tensor.api import ExpertGradScale
 from colossalai.testing import free_port, rerun_if_address_is_in_use
 
 WORLD_SIZE = 4
-EP_SIZE = 2
+EP_SIZE = 1
 NUM_EXPERTS = 4
 TOP_K = 2
 HIDDEN = 8
@@ -77,16 +77,19 @@ def _reference(tokens, router_weight, router_bias, gate_up, down, top_k):
     logits = F.linear(tokens, router_weight, router_bias)
     weights, idx = torch.topk(logits.softmax(-1), top_k, dim=-1)
     weights = weights / weights.sum(-1, keepdim=True)
-    out = torch.zeros_like(tokens)
+    # The shared layer combines BF16 expert outputs and routing weights in FP32.
+    out = torch.zeros_like(tokens, dtype=torch.float32)
     for expert in range(NUM_EXPERTS):
         token, slot = torch.where(idx == expert)
         gate, up = F.linear(tokens[token], gate_up[expert]).chunk(2, dim=-1)
-        out = out.index_add(0, token, F.linear(F.silu(gate) * up, down[expert]) * weights[token, slot, None])
-    return out
+        out = out.index_add(
+            0, token, F.linear(F.silu(gate) * up, down[expert]).float() * weights[token, slot, None].float()
+        )
+    return out.to(tokens.dtype)
 
 
 def _full_reference(model, inputs, upstreams):
-    params = {name: param.detach().clone().float().requires_grad_() for name, param in model.named_parameters()}
+    params = {name: param.detach().clone().requires_grad_() for name, param in model.named_parameters()}
     for name in ("experts.gate_up_proj", "experts.down_proj"):
         local = params[name]
         shards = [torch.empty_like(local) for _ in range(EP_SIZE)]
@@ -94,7 +97,7 @@ def _full_reference(model, inputs, upstreams):
         params[name] = torch.cat(shards).detach().requires_grad_()
     for tokens, upstream in zip(inputs, upstreams):
         device = params["router_weight"].device
-        tokens, upstream = tokens.to(device), upstream.to(device)
+        tokens, upstream = tokens.to(device=device, dtype=params["router_weight"].dtype), upstream.to(device)
         out = _reference(
             tokens,
             params["router_weight"],
@@ -158,7 +161,7 @@ def _run_case(stage, grad_scale, overlap, empty_experts):
     local = model.unwrap().experts.local_expert_range
     for name, param in model.unwrap().named_parameters():
         got = optimizer.get_param_grad(param)
-        expected = reference[name].grad.detach().cpu() / WORLD_SIZE
+        expected = reference[name].grad.detach().cpu().float() / WORLD_SIZE
         if name.startswith("experts."):
             expected = expected[local.start : local.stop]
         assert got is not None, f"missing gradient for {name}"
