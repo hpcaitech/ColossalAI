@@ -42,13 +42,12 @@ def test_gemini_leaf_grad_is_released_on_reducer_error():
 
 
 def _run_reduce(rank, world_size, port, precision, enable_async_reduce, enable_gradient_accumulation):
-    import torch.distributed as dist
-
     import colossalai
     from colossalai.accelerator import get_accelerator
     from colossalai.booster import Booster
     from colossalai.booster.plugin import GeminiPlugin
     from colossalai.nn.optimizer import HybridAdam
+    from tests.kit.numerics.scenarios._distributed import destroy_worker_process_group
 
     accelerator = get_accelerator()
     accelerator.set_device(rank)
@@ -141,7 +140,7 @@ def _run_reduce(rank, world_size, port, precision, enable_async_reduce, enable_g
                 torch.testing.assert_close(value, torch.full_like(value, expected_weight), atol=0, rtol=0)
     finally:
         gemini_ddp._reduce_accumulated_grad = original_hook
-        dist.destroy_process_group()
+        destroy_worker_process_group()
 
 
 @pytest.mark.parametrize("precision", ["bf16", "fp16"])
