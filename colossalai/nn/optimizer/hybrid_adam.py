@@ -125,8 +125,7 @@ class HybridAdam(CPUAdam):
                     self._pre_update(p, "exp_avg", "exp_avg_sq")
                     if p.grad.dtype is torch.bfloat16 or p.grad.device.type == "npu":
                         # cpu adam kernel does not support bf16 now
-                        bias_correction1 = 1 - beta1 ** state["step"]
-                        bias_correction2 = 1 - beta2 ** state["step"]
+                        bias_correction1, bias_correction2 = self._bias_corrections(group, state["step"], beta1, beta2)
                         self.torch_adam_update(
                             p.data,
                             p.grad.data,
@@ -140,6 +139,7 @@ class HybridAdam(CPUAdam):
                             bias_correction1,
                             bias_correction2,
                             self.adamw_mode,
+                            div_scale,
                         )
                     else:
                         self.cpu_adam_op.step(
