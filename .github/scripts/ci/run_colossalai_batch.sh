@@ -103,6 +103,7 @@ case "${BATCH}" in
             tests/test_tensor/test_dtensor/test_dtensor_sharding_spec.py
             tests/test_tensor/test_shape_consistency.py
             tests/test_tensor/test_sharding_spec.py
+            tests/test_zero/test_gemini/test_post_accumulate_grad.py
         )
         ;;
     2|02)
