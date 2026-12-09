@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import torch
 import transformers
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from colossalai.testing import rerun_if_address_is_in_use
 from tests.kit.benchmark import BenchmarkSpec, decoder_flops_per_token
@@ -33,7 +34,7 @@ from tests.kit.benchmark.metrics.compute import (
 from tests.kit.benchmark.metrics.memory import GiB
 from tests.kit.benchmark.metrics.summary import summarize
 from tests.kit.benchmark.metrics.time import percentile, slowest_rank_steps, time_metrics
-from tests.kit.benchmark.runner.counting import AttentionCounter, attended_pairs
+from tests.kit.benchmark.runner.counting import AttentionCounter, attended_pairs, count_on_device
 from tests.kit.benchmark.runner.measure import COMPLETED
 from tests.kit.benchmark.scenarios import report as report_module
 from tests.kit.benchmark.scenarios.compare import run_compare
@@ -656,3 +657,47 @@ def test_qwen3_moe_colossalai_implementation_compares_on_cpu(monkeypatch):
     assert compared["ratios"]["throughput_ratio"] > 0
     markdown = render_markdown(build_report(ours, {}, [], comparison=compared))
     assert "differ only in `implementation`" in markdown and "| colossalai_moe |" in markdown
+
+
+def test_count_on_device_avoids_math_sdpa_double_count_and_counts_moe_backends():
+    torch.manual_seed(0)
+    q_ref = torch.randn(2, 4, 16, 8, requires_grad=True)
+    k_ref = torch.randn(2, 2, 16, 8, requires_grad=True)
+    v_ref = torch.randn(2, 2, 16, 8, requires_grad=True)
+    with sdpa_kernel(SDPBackend.MATH):
+        out_ref = torch.nn.functional.scaled_dot_product_attention(q_ref, k_ref, v_ref, is_causal=True, enable_gqa=True)
+        out_ref.pow(2).sum().backward()
+
+    q = q_ref.detach().clone().requires_grad_(True)
+    k = k_ref.detach().clone().requires_grad_(True)
+    v = v_ref.detach().clone().requires_grad_(True)
+    out_holder = {}
+
+    def run_math_sdpa():
+        with sdpa_kernel(SDPBackend.MATH):
+            out = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+            out_holder["out"] = out.detach()
+            out.pow(2).sum().backward()
+
+    flops, unseen = count_on_device(run_math_sdpa, {})
+    # Causal GQA over (2, 4, 16, 8): 3 * 2 * 2 * 4 * (16 * 16 // 2) * (8 + 8) = 98,304 FLOPs
+    assert unseen == 0 and flops == 3 * 2 * 2 * 4 * (16 * 16 // 2) * (8 + 8)
+    assert torch.allclose(out_holder["out"], out_ref.detach())
+    assert torch.allclose(q.grad, q_ref.grad)
+    assert torch.allclose(k.grad, k_ref.grad)
+    assert torch.allclose(v.grad, v_ref.grad)
+
+    input_ids = torch.randint(256, (2, 16))
+    for experts_impl in (None, "eager"):
+        torch.manual_seed(0)
+        model = tiny_qwen3_moe(experts_implementation=experts_impl)
+        model.train()
+        formula = moe_decoder_flops_per_token(model, 16)
+
+        def run_moe(mod=model):
+            with sdpa_kernel(SDPBackend.MATH):
+                mod(input_ids=input_ids, labels=input_ids).loss.backward()
+
+        moe_flops, moe_unseen = count_on_device(run_moe, {})
+        assert moe_unseen == 0
+        assert abs((moe_flops / input_ids.numel() - formula) / formula) < ROTARY_SHARE * 10
