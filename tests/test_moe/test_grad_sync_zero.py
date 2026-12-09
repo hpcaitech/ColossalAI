@@ -21,7 +21,6 @@ from colossalai.tensor.moe_tensor.api import ExpertGradScale
 from colossalai.testing import free_port, rerun_if_address_is_in_use
 
 WORLD_SIZE = 4
-EP_SIZE = 1
 NUM_EXPERTS = 4
 TOP_K = 2
 HIDDEN = 8
@@ -92,7 +91,7 @@ def _full_reference(model, inputs, upstreams):
     params = {name: param.detach().clone().requires_grad_() for name, param in model.named_parameters()}
     for name in ("experts.gate_up_proj", "experts.down_proj"):
         local = params[name]
-        shards = [torch.empty_like(local) for _ in range(EP_SIZE)]
+        shards = [torch.empty_like(local) for _ in range(dist.get_world_size(model.experts.ep_group))]
         dist.all_gather(shards, local, group=model.experts.ep_group)
         params[name] = torch.cat(shards).detach().requires_grad_()
     for tokens, upstream in zip(inputs, upstreams):
@@ -110,12 +109,12 @@ def _full_reference(model, inputs, upstreams):
     return params
 
 
-def _run_case(stage, grad_scale, overlap, empty_experts):
+def _run_case(stage, grad_scale, overlap, empty_experts, ep_size):
     rank = dist.get_rank()
     plugin = MoeHybridParallelPlugin(
         tp_size=1,
         pp_size=1,
-        ep_size=EP_SIZE,
+        ep_size=ep_size,
         zero_stage=stage,
         precision="bf16",
         overlap_communication=overlap,
@@ -123,6 +122,8 @@ def _run_case(stage, grad_scale, overlap, empty_experts):
     )
     assert plugin.zero_stage == stage
     assert plugin.zero_config["partition_grad"] is (stage == 2)
+    assert dist.get_world_size(plugin.ep_group) == ep_size
+    assert dist.get_world_size(plugin.moe_dp_group) == WORLD_SIZE // ep_size
     if overlap:
         assert plugin.zero_config["overlap_communication"] is False
     model = TinyMoeModel(plugin.ep_group, grad_scale, empty_experts=empty_experts)
@@ -202,7 +203,7 @@ CASES = [
 ]
 
 
-def _run_dist(rank, world_size, port, case):
+def _run_dist(rank, world_size, port, case, ep_size):
     set_accelerator("cuda")
     torch.cuda.set_device(rank)
     torch.empty(1, device=f"cuda:{rank}")
@@ -211,24 +212,25 @@ def _run_dist(rank, world_size, port, case):
         colossalai.launch(
             rank=rank, world_size=world_size, host="localhost", port=port, backend="nccl", local_rank=rank
         )
-        print(f"START rank={rank} case={case}", flush=True)
-        _run_case(*case)
-        print(f"END rank={rank} case={case}", flush=True)
+        print(f"START rank={rank} ep_size={ep_size} case={case}", flush=True)
+        _run_case(*case, ep_size=ep_size)
+        print(f"END rank={rank} ep_size={ep_size} case={case}", flush=True)
     finally:
         faulthandler.cancel_dump_traceback_later()
 
 
 @pytest.mark.dist
 @pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("ep_size", [1, 2], ids=["ep1", "ep2"])
 @rerun_if_address_is_in_use()
-def test_grad_sync_zero(case):
-    context = mp.spawn(_run_dist, args=(WORLD_SIZE, free_port(), case), nprocs=WORLD_SIZE, join=False)
+def test_grad_sync_zero(case, ep_size):
+    context = mp.spawn(_run_dist, args=(WORLD_SIZE, free_port(), case, ep_size), nprocs=WORLD_SIZE, join=False)
     deadline = monotonic() + 180
     try:
         while monotonic() < deadline:
             if context.join(timeout=1):
                 return
-        raise TimeoutError(f"MoE gradient synchronization exceeded 180 seconds: {case}")
+        raise TimeoutError(f"MoE gradient synchronization exceeded 180 seconds: ep_size={ep_size}, case={case}")
     finally:
         for process in context.processes:
             if process.is_alive():
@@ -243,5 +245,6 @@ def test_grad_sync_zero(case):
 
 
 if __name__ == "__main__":
-    for case in CASES:
-        test_grad_sync_zero(case=case)
+    for ep_size in (1, 2):
+        for case in CASES:
+            test_grad_sync_zero(case=case, ep_size=ep_size)
