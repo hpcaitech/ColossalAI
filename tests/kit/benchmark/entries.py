@@ -8,6 +8,8 @@ They are kept out of model_zoo because other tests select model_zoo entries by s
 
 from typing import Dict
 
+import torch
+
 from .config.data import LatentTokens, LatentVideo, PackedText, flow_matching_loss
 from .config.model import BenchmarkSpec, HFModel
 from .metrics.compute import moe_decoder_flops_per_token
@@ -28,6 +30,84 @@ FINEWEB_EDU = dict(
 # transformer cuts 1×2×2 patches; the umT5 text encoder gives 512 tokens of 4096
 WAN22_TI2V_480P = LatentVideo(channels=48, frames=21, height=30, width=52, patch=(1, 2, 2), text_len=512, text_dim=4096)
 
+
+class _AutoExperts:
+    """Use ``GroupedMMExperts`` on accelerators and ``ReferenceExperts`` on CPU."""
+
+    def __init__(self, grouped, reference):
+        self._grouped = grouped
+        self._reference = reference
+
+    def __call__(self, dispatched, gate_up_proj, down_proj, act_fn):
+        if dispatched.tokens.device.type == "cpu":
+            return self._reference(dispatched, gate_up_proj, down_proj, act_fn)
+        if self._grouped is None:
+            raise RuntimeError("GroupedMMExperts requires torch >= 2.8 with torch._grouped_mm on non-CPU devices")
+        return self._grouped(dispatched, gate_up_proj, down_proj, act_fn)
+
+
+def use_colossalai_moe(model):
+    """Replace HuggingFace ``Qwen3MoeExperts`` modules in place with ColossalAI's shared :class:`EPMoELayer`
+    (``ep_size=1``, zero-copy parameter binding) for data-parallel / ZeRO-3 benchmarking.
+
+    All experts stay local to every rank so data-parallel and Gemini ZeRO-3 plugins shard them without expert-parallel
+    all-to-all collectives. Original ``gate_up_proj`` and ``down_proj`` Parameter objects are bound directly without
+    cloning so 30B FP32 construction does not duplicate expert weights on the host.
+    """
+    import torch.distributed as dist
+    from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeExperts
+
+    from colossalai.moe import EPMoELayer, GroupedMMExperts, ReferenceExperts
+    from colossalai.tensor.moe_tensor.api import set_expert_grad_scale, set_moe_tensor_ep_fused, set_moe_tensor_ep_group
+
+    targets = [
+        (parent, name, child)
+        for parent in model.modules()
+        for name, child in parent.named_children()
+        if isinstance(child, Qwen3MoeExperts)
+    ]
+    if not targets:
+        raise ValueError(f"{type(model).__name__} has no Qwen3MoeExperts modules to replace")
+
+    ep_group = None
+    if dist.is_initialized():
+        if dist.get_world_size() == 1:
+            ep_group = dist.group.WORLD
+        else:
+            rank = dist.get_rank()
+            for r in range(dist.get_world_size()):
+                group = dist.new_group([r])
+                if r == rank:
+                    ep_group = group
+
+    try:
+        grouped = GroupedMMExperts()
+    except RuntimeError:
+        grouped = None
+    backend = _AutoExperts(grouped, ReferenceExperts())
+
+    for parent, name, experts in targets:
+        layer = EPMoELayer(
+            experts.num_experts,
+            experts.hidden_dim,
+            experts.intermediate_dim,
+            ep_group=ep_group,
+            act_fn=experts.act_fn,
+            experts=backend,
+            device="meta",
+        )
+        # Zero-copy binding: reuse the loaded Parameter objects directly instead of cloning 3D expert tensors.
+        layer.gate_up_proj = experts.gate_up_proj
+        layer.down_proj = experts.down_proj
+        for param in (layer.gate_up_proj, layer.down_proj):
+            set_moe_tensor_ep_group(param, ep_group)
+            set_expert_grad_scale(param, layer.expert_grad_scale)
+            set_moe_tensor_ep_fused(param)
+        layer.train(experts.training)
+        setattr(parent, name, layer)
+    return model
+
+
 ENTRIES: Dict[str, BenchmarkSpec] = {
     # Qwen3-MoE with its published weights and real text, so that the router balances the experts as in
     # training; FLOPs are counted on the devices, where the routing runs
@@ -37,12 +117,17 @@ ENTRIES: Dict[str, BenchmarkSpec] = {
                 QWEN3_MOE,
                 QWEN3_MOE_REVISION,
                 "transformers.Qwen3MoeForCausalLM",
-                config_overrides={"attn_implementation": "sdpa", "use_cache": False},
+                config_overrides={
+                    "attn_implementation": "sdpa",
+                    **({"experts_implementation": "grouped_mm"} if hasattr(torch, "_grouped_mm") else {}),
+                    "use_cache": False,
+                },
             )
         },
         seq_len=4096,
         batch_fn=PackedText(tokenizer=QWEN3_MOE, tokenizer_revision=QWEN3_MOE_REVISION, **FINEWEB_EDU),
         flops_fn=moe_decoder_flops_per_token,
+        implementations={"colossalai_moe": use_colossalai_moe},
         count_on_device=True,
     ),
     # the Wan2.2-TI2V-5B diffusion transformer on latents; no FLOPs formula yet
