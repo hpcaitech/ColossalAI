@@ -99,12 +99,24 @@ Execution path:
 ```text
 layer trigger
     -> reusable GPU workflow
+        -> hosted runner packs the exact shallow Git commit into an Actions artifact
+        -> GPU runner imports that artifact by the producing job's immutable ID
         -> verify the preloaded dependency image by immutable image ID
         -> run_gpu_batch.py (host GPU lock + idle-device checks)
             -> container_batch.py (one disposable container per batch)
                 -> run_container_batch.sh (install this source SHA)
                     -> run_colossalai_batch.sh (existing test membership)
 ```
+
+The source relay avoids Git smart-HTTP access from the private GPU network.
+It transfers Git objects, rather than executing a downloaded source script.
+The GPU runner rebuilds a private shallow repository, verifies the requested
+commit, checks object integrity and requires a clean working tree. It receives
+neither checkout credentials nor an alternate object store. The artifact ID is
+the output of the hosted job in this workflow run, so rerunning only a failed
+GPU job reuses the same producer's source artifact. If the artifact has expired,
+rerun the producer as well. Missing, corrupted or mismatched source fails closed.
+No proxy configuration or host Git configuration is required.
 
 `.github/scripts/ci/run_colossalai_batch.sh` is the source of truth for batch
 membership and per-batch GPU counts. Layer 2 selects the fast core subset;
