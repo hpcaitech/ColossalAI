@@ -41,7 +41,7 @@ from colossalai.checkpoint_io.utils import (
 from colossalai.interface import ModelWrapper, OptimizerWrapper
 from colossalai.tensor.d_tensor import is_customized_distributed_tensor
 from colossalai.tensor.moe_tensor.api import is_moe_tensor, is_moe_tensor_ep_fused
-from colossalai.utils import get_non_persistent_buffers_set
+from colossalai.utils import get_current_device, get_non_persistent_buffers_set
 
 try:
     from torch.nn.modules.module import _EXTRA_STATE_KEY_SUFFIX
@@ -832,7 +832,7 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
                 # dp_rank = get_dp_rank(param)
                 dp_rank = dist.get_rank(self.global_dp_group)
                 if dp_rank == 0:
-                    param = param.data.cuda()
+                    param = param.detach().to(get_current_device())
                     if ep_rank == 0:
                         all_param = [torch.zeros_like(param) for _ in range(ep_size)]
                     else:
@@ -918,16 +918,26 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
 
             # gather complete state from tp shards & dp shards
             param_id = optimizer.param_info["param2id"][id(working_param)]
-            local_states[param_id] = self.pre_save_optim(
+            local_states[param_id] = self.gather_from_sharded_optimizer_state(
                 state,
                 working_param,
+                original_shape=optimizer.param_info["param2shape"][id(working_param)],
+                global_dp_group=self.global_dp_group,
+                tp_group=self.tp_group,
+                moe_dp_group=self.moe_dp_group,
+                use_zero=self.use_zero,
+                is_moe_param=is_moe_tensor(working_param),
                 inplace=False,
-                device=torch.device("cuda"),
             )
+
+        # Serialize stable global parameter IDs, not the live Parameter tensors.
+        param_groups = copy.deepcopy(optimizer.optim.state_dict()["param_groups"])
+        for group, saved_group in zip(param_groups, optimizer.param_info["param_groups"]):
+            group["params"] = saved_group["params"]
 
         if self.pp_size == 1:
             # When pipeline is not used, let master rank directly save the collected state_dict.
-            state_dict = {"param_groups": optimizer.optim.param_groups, "state": local_states}
+            state_dict = {"param_groups": param_groups, "state": local_states}
             if self.coordinator.is_master():
                 save_state_dict(state_dict, checkpoint, use_safetensors=False)
         else:
@@ -939,7 +949,7 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
 
             # Only the master rank do the saving.
             if self.coordinator.is_master():
-                state_dict = {"param_groups": optimizer.optim.param_groups, "state": dict()}
+                state_dict = {"param_groups": param_groups, "state": dict()}
                 for _states in states_list:
                     state_dict["state"].update(_states)
                 save_state_dict(state_dict, checkpoint, use_safetensors=False)

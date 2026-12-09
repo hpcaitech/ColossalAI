@@ -28,12 +28,18 @@ from pathlib import Path
 # Directories that have been cleaned up and must stay device-agnostic, relative to the repo root.
 GUARDED = [
     "colossalai/booster/plugin",
+    "colossalai/checkpoint_io",
 ]
 
 # (pattern, what was found, what to use instead)
 PATTERNS = [
     (re.compile(r"\btorch\.cuda\."), "torch.cuda.*", "the matching get_accelerator() method"),
     (re.compile(r"\.cuda\(\)"), ".cuda()", ".to(get_accelerator().get_current_device())"),
+    (
+        re.compile(r"""\b(?:torch\.device\s*\(\s*|device\s*=\s*)["']cuda(?::\d+)?["']"""),
+        "hardcoded CUDA device",
+        "get_accelerator().get_current_device()",
+    ),
     (re.compile(r"""(?<![\w.])["']nccl["']"""), "hardcoded nccl backend", "the backend the accelerator reports"),
 ]
 

@@ -659,6 +659,87 @@ def singleton_gloo(tmp_path):
         destroy_worker_process_group()
 
 
+@pytest.fixture
+def singleton_accelerator():
+    import torch.distributed as dist
+
+    from colossalai.accelerator import get_accelerator
+    from colossalai.testing import free_port
+    from tests.kit.numerics.scenarios._distributed import destroy_worker_process_group
+
+    accelerator = get_accelerator()
+    if accelerator.name != "cpu":
+        accelerator.set_device(0)
+    assert not dist.is_initialized()
+    dist.init_process_group(
+        accelerator.communication_backend,
+        init_method=f"tcp://127.0.0.1:{free_port()}",
+        rank=0,
+        world_size=1,
+    )
+    try:
+        print(f"checkpoint device={accelerator.get_current_device()} backend={dist.get_backend()}", flush=True)
+        yield dist.group.WORLD
+    finally:
+        destroy_worker_process_group()
+
+
+def test_moe_unsharded_model_current_device(tmp_path, singleton_accelerator):
+    from colossalai.checkpoint_io.moe_checkpoint import MoECheckpointIO
+    from colossalai.interface import ModelWrapper
+    from colossalai.tensor.moe_tensor.api import set_moe_tensor_ep_group
+    from colossalai.utils import get_current_device
+
+    model = torch.nn.Module()
+    model.experts = torch.nn.Linear(2, 2, bias=False)
+    with torch.no_grad():
+        model.experts.weight.copy_(torch.arange(4).reshape(2, 2))
+    model.to(get_current_device())
+    set_moe_tensor_ep_group(model.experts.weight, singleton_accelerator)
+    wrapped = ModelWrapper(model)
+    io = MoECheckpointIO(*([singleton_accelerator] * 6), zero_stage=0, verbose=False)
+    checkpoint = tmp_path / "model.bin"
+    io.save_model(wrapped, str(checkpoint), shard=False)
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    expected = wrapped.state_dict()
+    for name, value in expected.items():
+        expected[name] = value.cpu()
+    assert_equal(expected, saved)
+    assert model.experts.weight.device == get_current_device()
+
+
+@pytest.mark.parametrize("zero_stage", [0, 2])
+def test_moe_unsharded_optimizer_current_device(tmp_path, singleton_accelerator, zero_stage):
+    from colossalai.checkpoint_io.moe_checkpoint import MoECheckpointIO
+    from colossalai.interface import OptimizerWrapper
+    from colossalai.tensor.moe_tensor.api import set_moe_tensor_ep_group
+    from colossalai.utils import get_current_device
+
+    working = torch.nn.Parameter(torch.ones(2, 2, device=get_current_device()))
+    set_moe_tensor_ep_group(working, singleton_accelerator)
+    # Offloaded masters/moments must be collected on the working parameter's device.
+    master = torch.nn.Parameter(working.detach().cpu().flatten().clone()) if zero_stage else working
+    wrapped = OptimizerWrapper(torch.optim.AdamW([master], lr=0.01))
+    wrapped.get_master_to_working_map = lambda: {id(master): working} if zero_stage else None
+    wrapped.param_info = {
+        "param2id": {id(working): 7},
+        "param2shape": {id(working): working.shape},
+        "param_groups": [{"params": [7]}],
+    }
+    master.grad = torch.full_like(master, 0.1)
+    wrapped.optim.step()
+    io = MoECheckpointIO(*([singleton_accelerator] * 6), zero_stage=zero_stage, verbose=False)
+    checkpoint = tmp_path / "optimizer.bin"
+    io.save_optimizer(wrapped, str(checkpoint), shard=False)
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    expected = wrapped.optim.state_dict()
+    expected["param_groups"][0]["params"] = [7]
+    assert_equal(expected["param_groups"], saved["param_groups"])
+    for key, value in expected["state"][0].items():
+        assert_equal(value.cpu(), saved["state"][7][key])
+    assert master.device == (torch.device("cpu") if zero_stage else get_current_device())
+
+
 @pytest.mark.parametrize("warmup_steps", [0, 2])
 @pytest.mark.parametrize(
     "writer",
