@@ -56,11 +56,7 @@ def use_colossalai_moe(model):
     from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeExperts
 
     from colossalai.moe import EPMoELayer, GroupedMMExperts, ReferenceExperts
-    from colossalai.tensor.moe_tensor.api import (
-        set_expert_grad_scale,
-        set_moe_tensor_ep_fused,
-        set_moe_tensor_ep_group,
-    )
+    from colossalai.tensor.moe_tensor.api import set_expert_grad_scale, set_moe_tensor_ep_fused, set_moe_tensor_ep_group
 
     targets = [
         (parent, name, child)
