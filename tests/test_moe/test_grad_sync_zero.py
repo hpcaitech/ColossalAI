@@ -1,4 +1,4 @@
-"""Exercise the gradient sync plan through the real MoE plugin and ZeRO optimizer on CUDA/NCCL."""
+"""Exercise the real MoE plugin and ZeRO gradient synchronization on CUDA/NCCL or NPU/HCCL."""
 
 import faulthandler
 from contextlib import nullcontext
@@ -12,13 +12,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import colossalai
-from colossalai.accelerator import set_accelerator
+from colossalai.accelerator import get_accelerator
 from colossalai.booster import Booster
 from colossalai.booster.plugin import MoeHybridParallelPlugin
-from colossalai.moe import EPMoELayer
+from colossalai.moe import EPMoELayer, ReferenceExperts
 from colossalai.shardformer.policies.base_policy import Policy
 from colossalai.tensor.moe_tensor.api import ExpertGradScale
 from colossalai.testing import free_port, rerun_if_address_is_in_use
+from tests.kit.numerics.scenarios._distributed import destroy_worker_process_group
 
 WORLD_SIZE = 4
 NUM_EXPERTS = 4
@@ -49,12 +50,16 @@ class TinyMoeModel(nn.Module):
         generator = torch.Generator().manual_seed(17)
         self.router_weight = nn.Parameter(torch.randn(NUM_EXPERTS, HIDDEN, generator=generator))
         self.router_bias = nn.Parameter(torch.zeros(NUM_EXPERTS))
+        # Keep CUDA's grouped matmul coverage. NPU uses native torch operations
+        # so this synchronization test does not depend on the separate fused backend.
+        experts = ReferenceExperts() if get_accelerator().name == "npu" else None
         self.experts = EPMoELayer(
             NUM_EXPERTS,
             HIDDEN,
             INTERMEDIATE,
             ep_group=ep_group,
             expert_grad_scale=grad_scale,
+            experts=experts,
         )
         gate_up = torch.randn(NUM_EXPERTS, 2 * INTERMEDIATE, HIDDEN, generator=generator)
         down = torch.randn(NUM_EXPERTS, HIDDEN, INTERMEDIATE, generator=generator)
@@ -130,6 +135,7 @@ def _run_case(stage, grad_scale, overlap, empty_experts, ep_size):
     booster = Booster(plugin=plugin)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
     model, optimizer, _, _, _ = booster.boost(model, optimizer)
+    device = get_accelerator().get_current_device()
 
     generator = torch.Generator().manual_seed(23)
     inputs = [torch.randn(WORLD_SIZE * LOCAL_TOKENS, HIDDEN, generator=generator) for _ in range(2)]
@@ -141,8 +147,8 @@ def _run_case(stage, grad_scale, overlap, empty_experts, ep_size):
         mine = slice(rank * LOCAL_TOKENS, (rank + 1) * LOCAL_TOKENS)
         sync_context = optimizer.no_sync() if microbatches == 2 and tokens is inputs[0] else nullcontext()
         with sync_context:
-            out = model(tokens[mine].cuda())
-            optimizer.backward((out * upstream[mine].cuda()).sum())
+            out = model(tokens[mine].to(device))
+            optimizer.backward((out * upstream[mine].to(device)).sum())
 
     errors = []
     # Check local storage on every rank before get_param_grad performs all-gather.
@@ -204,19 +210,31 @@ CASES = [
 
 
 def _run_dist(rank, world_size, port, case, ep_size):
-    set_accelerator("cuda")
-    torch.cuda.set_device(rank)
-    torch.empty(1, device=f"cuda:{rank}")
+    accelerator = get_accelerator()
+    accelerator.set_device(rank)
+    device = accelerator.get_current_device()
+    torch.empty(1, device=device)
     faulthandler.dump_traceback_later(120, repeat=True)
     try:
         colossalai.launch(
-            rank=rank, world_size=world_size, host="localhost", port=port, backend="nccl", local_rank=rank
+            rank=rank,
+            world_size=world_size,
+            host="localhost",
+            port=port,
+            backend=accelerator.communication_backend,
+            local_rank=rank,
         )
-        print(f"START rank={rank} ep_size={ep_size} case={case}", flush=True)
+        assert dist.get_backend() == accelerator.communication_backend
+        print(
+            f"START rank={rank} device={device} backend={dist.get_backend()} ep_size={ep_size} case={case}", flush=True
+        )
         _run_case(*case, ep_size=ep_size)
         print(f"END rank={rank} ep_size={ep_size} case={case}", flush=True)
     finally:
-        faulthandler.cancel_dump_traceback_later()
+        try:
+            destroy_worker_process_group()
+        finally:
+            faulthandler.cancel_dump_traceback_later()
 
 
 @pytest.mark.dist
@@ -224,6 +242,9 @@ def _run_dist(rank, world_size, port, case, ep_size):
 @pytest.mark.parametrize("ep_size", [1, 2], ids=["ep1", "ep2"])
 @rerun_if_address_is_in_use()
 def test_grad_sync_zero(case, ep_size):
+    accelerator = get_accelerator()
+    assert accelerator.name in ("cuda", "npu"), "This regression requires CUDA or NPU devices"
+    assert accelerator.device_count() >= WORLD_SIZE, f"This regression requires {WORLD_SIZE} visible devices"
     context = mp.spawn(_run_dist, args=(WORLD_SIZE, free_port(), case, ep_size), nprocs=WORLD_SIZE, join=False)
     deadline = monotonic() + 180
     try:
