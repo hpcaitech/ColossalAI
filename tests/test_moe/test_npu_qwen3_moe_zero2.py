@@ -371,7 +371,11 @@ def _worker(rank, port, offload, evidence, feature, world, accelerator):
                 continued = record["continuation"] = dict(step=step, errors={})
                 new_loss = loss_fn(transform(new_model(**batch)))
                 continued["loss"] = new_loss.item()
-                torch.testing.assert_close(new_loss, loss.detach(), atol=0, rtol=0)
+                continued["uninterrupted_loss"] = loss.item()
+                continued["loss_abs_diff"] = (new_loss.detach() - loss.detach()).abs().item()
+                # Use the same HF loss reference as uninterrupted training. The
+                # gradient digest and full restored state below still require exact equality.
+                _close(new_loss, reference_losses[rank], "resumed loss", errors=continued["errors"], kind="loss")
                 _checked_backward(new_booster, new_loss, new_optimizer, continued, accelerator)
                 new_params = dict(new_model.unwrap().named_parameters())
                 _check_shards(new_params, expected, new_optimizer, masters, continued, example_name, sample_index)
@@ -390,26 +394,10 @@ def _worker(rank, port, offload, evidence, feature, world, accelerator):
         destroy_worker_process_group()
 
 
-def _skip_dp1_for_two_visible_npus(accelerator="npu"):
-    if accelerator == "cuda":
-        visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-    else:
-        visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES") or os.environ.get("ASCEND_VISIBLE_DEVICES", "")
-    cards = [card.strip() for card in visible.split(",")]
-    if (
-        len(cards) == 2
-        and len(set(cards)) == 2
-        and all(card.isdecimal() or (accelerator == "cuda" and card.startswith("GPU-")) for card in cards)
-    ):
-        pytest.skip(f"DP1 requires one visible {accelerator} device; this run explicitly selected a pair")
-
-
 def _launch(tmp_path, offload, feature, world=2):
     accelerator = zero_accelerator(2)
     if os.environ.get(f"COLOSSAL_RUN_MOE_ZERO2_{accelerator.upper()}") != "1":
         pytest.skip(f"enable COLOSSAL_RUN_MOE_ZERO2_NPU or COLOSSAL_RUN_MOE_ZERO2_CUDA and expose {world} device(s)")
-    if world == 1:
-        _skip_dp1_for_two_visible_npus(accelerator)
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]

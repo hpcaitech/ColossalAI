@@ -22,13 +22,18 @@ def moe_backend(accelerator):
 
 
 def init_device(accelerator, rank, world):
+    """Bind a DP rank within one or two visible devices; DP1 uses logical device 0."""
     if accelerator == "npu":
         import torch_npu  # noqa: F401 -- registers torch.npu
 
     from colossalai.accelerator import set_accelerator
 
     runtime = getattr(torch, accelerator)
-    assert runtime.device_count() == world, f"expose exactly {world} {accelerator} device(s)"
+    visible = runtime.device_count()
+    assert visible in (1, 2), f"expose one or two authorized {accelerator} devices, got {visible}"
+    # A DP1 worker uses logical device 0 even when the same allocation also runs DP2 cases.
+    assert 1 <= world <= visible, f"DP{world} requires {world} {accelerator} devices, only {visible} visible"
+    assert 0 <= rank < world, f"rank {rank} is outside DP{world}"
     runtime.set_device(rank)
     set_accelerator(accelerator)
     return torch.device(accelerator, rank)
