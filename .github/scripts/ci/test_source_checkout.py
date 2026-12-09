@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -87,7 +88,7 @@ class SourceCheckoutTests(unittest.TestCase):
     @staticmethod
     def step_script(name):
         workflow = Path(__file__).resolve().parents[2] / "workflows/ci_reusable_gpu_batches.yml"
-        step = workflow.read_text().split(f"- name: {name}\n", 1)[1].split("\n      - name:", 1)[0]
+        step = re.split(r"\n      - (?:name|uses):", workflow.read_text().split(f"- name: {name}\n", 1)[1], 1)[0]
         return textwrap.dedent(step.split("run: |\n", 1)[1])
 
     def run_script(self, script, cwd=None, **environment):
