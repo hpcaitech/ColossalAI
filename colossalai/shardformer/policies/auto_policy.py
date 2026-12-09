@@ -274,6 +274,16 @@ _POLICY_LIST = {
         file_name="qwen3_5", class_name="Qwen3_5ForConditionalGenerationPolicy"
     ),
     # Qwen3.5-MoE
+    # Qwen4-MoE. transformers derives it from Qwen3.5-MoE; qwen4_moe exists from 5.26.0 onward.
+    "transformers.models.qwen4_moe.modeling_qwen4_moe.Qwen4MoeTextModel": PolicyLocation(
+        file_name="qwen4_moe", class_name="Qwen4MoeTextModelPolicy"
+    ),
+    "transformers.models.qwen4_moe.modeling_qwen4_moe.Qwen4MoeForCausalLM": PolicyLocation(
+        file_name="qwen4_moe", class_name="Qwen4MoeForCausalLMPolicy"
+    ),
+    "transformers.models.qwen4_moe.modeling_qwen4_moe.Qwen4MoeForConditionalGeneration": PolicyLocation(
+        file_name="qwen4_moe", class_name="Qwen4MoeForConditionalGenerationPolicy"
+    ),
     "transformers.models.qwen3_5_moe.modeling_qwen3_5_moe.Qwen3_5MoeTextModel": PolicyLocation(
         file_name="qwen3_5_moe", class_name="Qwen3_5MoeTextModelPolicy"
     ),
