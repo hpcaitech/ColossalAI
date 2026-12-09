@@ -18,6 +18,7 @@ from .qwen3 import *
 from .qwen3_5 import *
 from .qwen3_5_moe import *
 from .qwen3_moe import *
+from .qwen4_moe import *
 from .sam import *
 from .t5 import *
 from .vit import *
