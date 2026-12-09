@@ -140,6 +140,8 @@ def export_model(model, plugin, config, model_path, out_dir, step=50):
     import torch
     import torch.distributed as dist
 
+    from colossalai.utils.distributed import destroy_worker_process_group
+
     src, out = Path(model_path).resolve(), Path(out_dir).resolve()
     require(
         step == 50 and dist.get_world_size() == 8 and config.num_experts == 128,
@@ -255,8 +257,8 @@ def export_model(model, plugin, config, model_path, out_dir, step=50):
         return final
     finally:
         if rank in (0, 1):
-            dist.destroy_process_group(pair)
-        dist.destroy_process_group(all_cpu)
+            destroy_worker_process_group(pair)
+        destroy_worker_process_group(all_cpu)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ TESTS=(
     tests/test_numerics/test_numerics_core.py
     tests/test_model_zoo/test_gemma4.py
     tests/test_numerics/test_numerics_data_parallel.py
+    tests/test_numerics/test_worker_process_group.py
     tests/test_numerics/test_numerics_independent_impl.py
     tests/test_numerics/test_numerics_resume.py
     tests/test_optimizer/test_lr_scheduler.py

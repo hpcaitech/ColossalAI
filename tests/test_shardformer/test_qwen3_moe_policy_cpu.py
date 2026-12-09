@@ -14,6 +14,7 @@ from colossalai._compat import is_transformers_v5
 from colossalai.shardformer import ShardConfig, ShardFormer
 from colossalai.shardformer.policies.auto_policy import get_autopolicy
 from colossalai.testing import rerun_if_address_is_in_use, spawn
+from colossalai.utils.distributed import destroy_worker_process_group
 
 pytestmark = pytest.mark.skipif(not is_transformers_v5(), reason="Qwen3-MoE sharding needs transformers v5")
 
@@ -178,7 +179,7 @@ def _run_ep(rank, world_size, port):
                 atol=0,
             )
     finally:
-        dist.destroy_process_group()
+        destroy_worker_process_group()
 
 
 @pytest.mark.parametrize("ep_size", [2, 4])

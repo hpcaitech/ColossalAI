@@ -17,6 +17,8 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from colossalai.utils.distributed import destroy_worker_process_group
+
 ATOL, RTOL = 5e-3, 5e-2  # The registered BF16 SGD model's existing tolerances.
 
 
@@ -209,7 +211,7 @@ def _worker(rank, world, device_type, feature, port, run_dir):
         record["passed"] = True
     finally:
         (Path(run_dir) / f"rank-{rank}.json").write_text(json.dumps(record, indent=2))
-        dist.destroy_process_group()
+        destroy_worker_process_group()
 
 
 @pytest.mark.parametrize("feature", ["baseline", "checkpointing", "lazy", "checkpoint_io"])

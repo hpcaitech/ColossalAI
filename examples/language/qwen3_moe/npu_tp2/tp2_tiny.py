@@ -20,6 +20,7 @@ from colossalai.booster.plugin import MoeHybridParallelPlugin
 from colossalai.booster.plugin.moe_hybrid_parallel_plugin import MoeHybridParallelZeroOptimizer
 from colossalai.moe import EPMoELayer, NPUExperts
 from colossalai.moe.npu_dispatcher import NPUAllToAllDispatcher
+from colossalai.utils.distributed import destroy_worker_process_group
 
 
 def grad_partition(full, store):
@@ -299,4 +300,4 @@ if __name__ == "__main__":
             emit("failed", error=repr(e))
             raise
         else:
-            dist.destroy_process_group()
+            destroy_worker_process_group()

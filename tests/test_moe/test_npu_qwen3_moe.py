@@ -12,6 +12,8 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from colossalai.utils.distributed import destroy_worker_process_group
+
 
 @pytest.fixture
 def npu_ep1_metadata_group(tmp_path):
@@ -39,7 +41,7 @@ def npu_ep1_metadata_group(tmp_path):
     finally:
         try:
             if dist.is_initialized():
-                dist.destroy_process_group()
+                destroy_worker_process_group()
         finally:
             set_accelerator(previous_accelerator)
 

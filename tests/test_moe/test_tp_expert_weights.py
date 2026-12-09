@@ -4,6 +4,7 @@ from time import monotonic
 import torch
 
 from colossalai.moe._expert_tp import merge_expert_shards, split_expert_weight
+from colossalai.utils.distributed import destroy_worker_process_group
 
 
 def test_tp2_swiglu_pairing_forward_and_backward():
@@ -80,7 +81,7 @@ def _run_distributed_tp(rank, rendezvous):
             assert torch.equal(p.gather_fn(p.detach()), global_p)
             torch.testing.assert_close(p.gather_fn(p.grad), global_p.grad)
     finally:
-        dist.destroy_process_group()
+        destroy_worker_process_group()
 
 
 def test_shared_experts_tensor_parallel(tmp_path):

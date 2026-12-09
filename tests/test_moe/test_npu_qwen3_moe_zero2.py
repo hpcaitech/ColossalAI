@@ -20,6 +20,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from colossalai.utils.distributed import destroy_worker_process_group
 from tests.test_moe._zero_devices import (
     collective_backend,
     expert_counter,
@@ -386,7 +387,7 @@ def _worker(rank, port, offload, evidence, feature, world, accelerator):
         record["passed"] = True
     finally:
         Path(evidence, f"rank{rank}.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
-        dist.destroy_process_group()
+        destroy_worker_process_group()
 
 
 def _skip_dp1_for_two_visible_npus(accelerator="npu"):

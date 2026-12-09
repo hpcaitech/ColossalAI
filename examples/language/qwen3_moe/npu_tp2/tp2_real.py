@@ -551,6 +551,9 @@ def main():
         help="checkpoint all decoder layers; sum two per-example objectives before one backward",
     )
     args = parser.parse_args()
+
+    from colossalai.utils.distributed import destroy_worker_process_group
+
     rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     check(world == TP * DP == int(os.environ["LOCAL_WORLD_SIZE"]), "Expected eight ranks on one node")
     args.out.mkdir(parents=True, exist_ok=True)
@@ -574,7 +577,7 @@ def main():
             raise
         finally:
             if dist.is_initialized():
-                dist.destroy_process_group()
+                destroy_worker_process_group()
 
 
 if __name__ == "__main__":
