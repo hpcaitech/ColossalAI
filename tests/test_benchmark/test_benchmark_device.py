@@ -8,22 +8,35 @@ import transformers
 from colossalai.accelerator import get_accelerator
 from colossalai.testing import rerun_if_address_is_in_use
 from tests.kit.benchmark import BenchmarkSpec
-from tests.kit.benchmark.config.model import RANDOM, spec_of
+from tests.kit.benchmark.config.model import DEFAULT_IMPLEMENTATION, RANDOM, spec_of
 from tests.kit.benchmark.config.setup import Setup
-from tests.kit.benchmark.metrics.compute import counted_flops_per_token, lookup
+from tests.kit.benchmark.entries import use_colossalai_moe
+from tests.kit.benchmark.metrics.compute import DEVICE, counted_flops_per_token, lookup, moe_decoder_flops_per_token
 from tests.kit.benchmark.scenarios.compare import run_compare
 from tests.kit.benchmark.scenarios.scaling import run_scaling
 from tests.kit.benchmark.scenarios.search import probe
 from tests.kit.benchmark.scenarios.single import run_single
-from tests.test_benchmark.test_benchmark_core import TINY, tiny_llama
+from tests.test_benchmark.test_benchmark_core import TINY, tiny_llama, tiny_qwen3_moe
 
 
 def tiny_eager():
     return tiny_llama("eager")
 
 
+def tiny_qwen3_moe_grouped_mm():
+    return tiny_qwen3_moe("grouped_mm")
+
+
 # eager attention materializes the score matrix, so that long sequences need memory: for checkpointing and OOM tests
 EAGER = BenchmarkSpec(models={"tiny": tiny_eager}, seq_len=16, micro_batch=2)
+TINY_MOE_CUDA = BenchmarkSpec(
+    models={"tiny": tiny_qwen3_moe_grouped_mm},
+    seq_len=16,
+    micro_batch=2,
+    flops_fn=moe_decoder_flops_per_token,
+    implementations={"colossalai_moe": use_colossalai_moe},
+    count_on_device=True,
+)
 
 
 def _devices() -> int:
@@ -157,9 +170,10 @@ def test_fsdp2_baseline_trains_and_compares():
 
 def test_benchmark_only_entries_and_the_moe_formula():
     from tests.kit.benchmark.entries import ENTRIES
-    from tests.kit.benchmark.metrics.compute import moe_decoder_flops_per_token
 
     assert spec_of("qwen3_moe") is ENTRIES["qwen3_moe"] and spec_of("wan2_2_ti2v").searchable == ("micro_batch",)
+    assert ENTRIES["qwen3_moe"].models["30b-a3b"].config_overrides["experts_implementation"] == "grouped_mm"
+    assert "colossalai_moe" in ENTRIES["qwen3_moe"].implementations
     # Qwen3-30B-A3B, from its config.json: 30.5 B parameters, 3.3 B of them active per token
     config = transformers.Qwen3MoeConfig(
         vocab_size=151936,
@@ -181,3 +195,36 @@ def test_benchmark_only_entries_and_the_moe_formula():
     # (0.31 B, a lookup) and the norms
     active = moe_decoder_flops_per_token(model, 0) / 6
     assert active / 1e9 == pytest.approx(3.3 - 0.31, abs=0.1)
+
+
+@pytest.mark.skipif(
+    _devices() < 2 or get_accelerator().name != "cuda" or not hasattr(torch, "_grouped_mm"),
+    reason="needs two CUDA devices with torch._grouped_mm",
+)
+@rerun_if_address_is_in_use()
+def test_qwen3_moe_colossalai_implementation_compares_under_gemini_bf16():
+    ours = run_single(
+        _setup("gemini_bf16", devices=2, implementation="colossalai_moe"),
+        repeats=1,
+        spec=TINY_MOE_CUDA,
+    )
+    compared = run_compare(ours, "implementation", DEFAULT_IMPLEMENTATION, repeats=1, spec=TINY_MOE_CUDA)
+    for measurement in (ours, compared["measurement"]):
+        summary = measurement["summary"]
+        memory = summary["memory_bytes"]
+        assert summary["repeats"][0]["loss_finite"]
+        assert 0 < memory["allocated_peak"] <= memory["reserved_peak"] <= memory["device_peak"]
+        assert measurement["flops"]["counted_on"] == DEVICE
+        assert measurement["flops"]["unseen_masks"] == 0
+        assert abs(measurement["flops"]["difference"]) < 0.05
+    assert compared["ratios"]["throughput_ratio"] > 0
+
+    checkpointed = run_single(
+        _setup("gemini_bf16", devices=2, implementation="colossalai_moe", gradient_checkpointing=True),
+        repeats=1,
+        spec=TINY_MOE_CUDA,
+    )
+    assert checkpointed["summary"]["repeats"][0]["loss_finite"]
+    assert checkpointed["flops"]["counted_on"] == DEVICE
+    assert checkpointed["flops"]["unseen_masks"] == 0
+    assert checkpointed["flops"]["hardware_flops_per_token"] > checkpointed["flops"]["model_flops_per_token"]
