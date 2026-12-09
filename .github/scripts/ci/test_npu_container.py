@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 IMAGE = "sha256:" + "a" * 64
 CID = "c" * 64
@@ -78,13 +79,16 @@ class NPUContainerTests(unittest.TestCase):
 
     def launch(self, *selectors, results=None, pass_fds=(), **environment):
         self.calls.write_text("")
-        # Drop every COLOSSAL_NPU_* name the host happens to export before setting the ones a
-        # case wants. The reserved 910B2 host has to set COLOSSAL_NPU_SECCOMP and
+        # Drop every name the launcher reads from the ambient environment before setting the ones
+        # a case wants. The reserved 910B2 host has to set COLOSSAL_NPU_SECCOMP and
         # COLOSSAL_NPU_INIT in the shell profile its runs are launched from, and inheriting
         # those turned the two default-behaviour cases below red on exactly the machine the
         # suite is meant to protect. A test should state the launcher's inputs, not inherit them.
+        # The first fix here filtered COLOSSAL_NPU_* alone, which left ASCEND_UB_CAPACITY_BITS --
+        # added to the launcher afterwards, and exported by that same host -- inherited again, so
+        # match on every prefix the launcher forwards rather than on one family of names.
         env = dict(
-            {k: v for k, v in os.environ.items() if not k.startswith("COLOSSAL_NPU_")},
+            {k: v for k, v in os.environ.items() if not k.startswith(("COLOSSAL_", "ASCEND_"))},
             PATH=f"{self.root}:{os.environ['PATH']}",
             COLOSSAL_NPU_IMAGE=IMAGE,
             COLOSSAL_NPU_DEVICES="4,7",
@@ -122,6 +126,98 @@ class NPUContainerTests(unittest.TestCase):
         self.assertIn("COLOSSAL_NPU_PROFILE=core", create)
         self.assertIn(["rm", "-f", CID], calls)
         self.assertFalse(list(self.root.glob(".npu-ci.*")))
+
+    def test_moe_opt_in_switches_reach_the_container_only_for_this_accelerator(self):
+        """The Ascend MoE suites skip themselves unless their own switch is set.
+
+        The container environment is an explicit allowlist, so a selector naming one of those
+        suites without its switch forwarded is a silent skip, which is indistinguishable from a
+        run that passed. Each suite also accepts a _CUDA switch, which names a device no Ascend
+        container exposes, so only the NPU names belong here.
+        """
+        _, calls = self.launch()
+        create = next(call for call in calls if call[0] == "create")
+        self.assertNotIn("COLOSSAL_RUN_MOE", " ".join(create))
+
+        _, calls = self.launch(COLOSSAL_RUN_MOE_ZERO1_NPU="1", COLOSSAL_RUN_MOE_ZERO2_NPU="1")
+        create = next(call for call in calls if call[0] == "create")
+        self.assertIn("COLOSSAL_RUN_MOE_ZERO1_NPU=1", create)
+        self.assertIn("COLOSSAL_RUN_MOE_ZERO2_NPU=1", create)
+
+        _, calls = self.launch(COLOSSAL_RUN_MOE_ZERO1_CUDA="1", COLOSSAL_RUN_MOE_ZERO2_CUDA="1")
+        create = next(call for call in calls if call[0] == "create")
+        self.assertNotIn("COLOSSAL_RUN_MOE", " ".join(create))
+
+        for value in ("0", "true", "yes", "1 "):
+            result, calls = self.launch(COLOSSAL_RUN_MOE_ZERO1_NPU=value)
+            self.assertEqual(result.returncode, 2, f"{value!r} was accepted")
+            self.assertNotIn("create", [call[0] for call in calls])
+
+    def test_moe_ddp_world_size_follows_the_boards_the_run_selected(self):
+        """The suite asserts the visible device count equals the world size it is given.
+
+        The boards are chosen inside the pool lock from whatever is idle, so the launcher is the
+        only place that knows the answer. A caller-supplied world size would be a second source
+        of truth, and the nightly, which asks for a number of boards rather than named ones,
+        would fail the suite on its configuration whenever the two disagreed.
+        """
+        _, calls = self.launch(COLOSSAL_MOE_DDP_DEVICE="npu", COLOSSAL_NPU_DEVICES="4,7")
+        create = next(call for call in calls if call[0] == "create")
+        self.assertIn("COLOSSAL_MOE_DDP_DEVICE=npu", create)
+        self.assertIn("COLOSSAL_MOE_DDP_WORLD_SIZE=2", create)
+
+        _, calls = self.launch(COLOSSAL_MOE_DDP_DEVICE="npu", COLOSSAL_NPU_DEVICES="4")
+        create = next(call for call in calls if call[0] == "create")
+        self.assertIn("COLOSSAL_MOE_DDP_WORLD_SIZE=1", create)
+
+        # Auto selection decides the count after this launcher starts, which is the case a
+        # caller could not have answered in advance.
+        self.selector()
+        _, calls = self.launch(
+            COLOSSAL_MOE_DDP_DEVICE="npu",
+            COLOSSAL_NPU_DEVICES="auto",
+            COLOSSAL_NPU_DEVICE_COUNT="2",
+            SELECT_DEVICES="2,3",
+        )
+        create = next(call for call in calls if call[0] == "create")
+        self.assertIn("COLOSSAL_MOE_DDP_WORLD_SIZE=2", create)
+
+        _, calls = self.launch()
+        create = next(call for call in calls if call[0] == "create")
+        self.assertNotIn("COLOSSAL_MOE_DDP", " ".join(create))
+
+        result, calls = self.launch(COLOSSAL_MOE_DDP_DEVICE="cuda")
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertNotIn("create", [call[0] for call in calls])
+
+        result, calls = self.launch(COLOSSAL_MOE_DDP_DEVICE="npu", COLOSSAL_MOE_DDP_WORLD_SIZE="2")
+        self.assertEqual(result.returncode, 2, "a caller-supplied world size was accepted")
+        self.assertNotIn("create", [call[0] for call in calls])
+
+    def test_a_case_does_not_inherit_the_switches_the_host_exports(self):
+        """Every default-behaviour assertion in this file depends on this.
+
+        The reserved 910B2 host exports COLOSSAL_NPU_SECCOMP, COLOSSAL_NPU_INIT and
+        ASCEND_UB_CAPACITY_BITS from the profile its runs are launched from, and the MoE switches
+        join them once a nightly round enables those suites. Inheriting any of them turns the
+        strict-default cases red on exactly the machine this suite protects.
+        """
+        exported = {
+            "COLOSSAL_NPU_SECCOMP": "unconfined",
+            "COLOSSAL_NPU_INIT": "0",
+            "ASCEND_UB_CAPACITY_BITS": "1572864",
+            "COLOSSAL_RUN_MOE_ZERO1_NPU": "1",
+            "COLOSSAL_RUN_MOE_ZERO2_NPU": "1",
+            "COLOSSAL_MOE_DDP_DEVICE": "npu",
+        }
+        with mock.patch.dict(os.environ, exported):
+            result, calls = self.launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        create = next(call for call in calls if call[0] == "create")
+        self.assertNotIn("seccomp=unconfined", create)
+        self.assertIn("--init", create)
+        for name in ("ASCEND_UB_CAPACITY_BITS", "COLOSSAL_RUN_MOE", "COLOSSAL_MOE_DDP"):
+            self.assertNotIn(name, " ".join(create), f"{name} was inherited from the host")
 
     def test_launcher_avoids_flags_newer_than_docker_18_09(self):
         """The reserved 910B2 hosts ship Docker 18.09, so the launcher must stay inside that CLI.

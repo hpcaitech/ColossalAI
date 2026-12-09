@@ -55,6 +55,36 @@ python -m tests.kit.run_npu_nightly --output-dir ../results/npu-nightly \
   --qwen3-5-moe "$QWEN35_MOE_TEST"
 ```
 
+Some suites opt in by environment switch rather than by selector alone: they
+call `pytest.skip` unless their own name is set, and a skip looks very much
+like a pass. The container environment is an explicit allowlist, so the
+launcher forwards those switches by name. The Ascend MoE suites use
+`COLOSSAL_RUN_MOE_ZERO1_NPU=1`, `COLOSSAL_RUN_MOE_ZERO2_NPU=1` and
+`COLOSSAL_MOE_DDP_DEVICE=npu`; their `_CUDA` counterparts are not forwarded,
+because no Ascend container exposes that device. A forgotten switch does not
+report green -- `run_qwen_l1.py` grades any suite that records a skip as
+`incomplete` and returns 2 -- but the round still spends its cards without
+testing the model, so set the switch for every suite a selector names.
+
+`COLOSSAL_MOE_DDP_WORLD_SIZE` is deliberately **not** read from the caller. The
+TorchDDP MoE suite asserts that the visible device count equals the world size
+it is handed, and the boards are chosen inside the pool lock from whatever is
+idle, so the launcher derives the value from the boards the round actually
+selected. A round holding two boards therefore runs that suite's two-card
+configuration and not its one-card one; cover the other one with a separate
+round that asks for a single board.
+
+A suite that decides for itself how many boards it was given has to read
+`get_accelerator().device_count()`. The launcher restricts a round to its own
+boards with `--device /dev/davinciN` and leaves `ASCEND_RT_VISIBLE_DEVICES` and
+`ASCEND_VISIBLE_DEVICES` unset, so inside the container the device count is the
+only statement of what the round holds and a suite that parses those variables
+reads an empty string instead. One that parameterizes over several board counts
+and relies on such a variable to skip the configurations it cannot run will not
+skip them here: it runs them against the wrong count and fails on its own
+assertion. That makes it unusable as a nightly selector, because the nightly
+gives a backbone one selector and one board count per round.
+
 The `gdn` profile needs a C++ toolchain: the Triton-Ascend backend compiles a
 pybind11 extension on the fly during initialization and accepts only
 `clang++`, `g++`, or `CC`. The official images ship the toolchain and its
@@ -230,7 +260,11 @@ read-only driver directories. [Ascend container device mounting](https://www.hia
 
 The workflow runs on a private repository only. Under **CI / Ascend 910B** in
 Actions you can dispatch it by hand against your branch, choosing `core` or
-`gdn` and optionally one pytest node. When first configuring the runner,
+`gdn` and optionally one pytest node. A dispatched run takes **one board**:
+`BOARDS_REQUIRED` is fixed in the workflow's `env` and is not a dispatch input,
+so a selector that needs two or four boards skips or fails on the device count
+rather than running. Raise it on a scratch branch and dispatch that branch when
+a multi-board node has to be checked by hand. When first configuring the runner,
 export `COLOSSAL_NPU_IMAGE`, `COLOSSAL_NPU_DEVICES`, and `COLOSSAL_NPU_LOCK`
 and use the same launcher to validate the core path.
 

@@ -65,6 +65,33 @@ if [[ -n "${ASCEND_UB_CAPACITY_BITS:-}" ]]; then
     fi
     ub=(--env "ASCEND_UB_CAPACITY_BITS=$ASCEND_UB_CAPACITY_BITS")
 fi
+
+# The Ascend MoE suites are opt-in: each one skips itself unless its own switch is set, so naming
+# one as a selector without the switch produces a silent skip rather than a run. Forward only the
+# NPU switches -- the suites also accept a _CUDA pair, which names a device this container never
+# exposes -- and validate here, with the other inputs, so a typo fails before the job queues for
+# the device pool. COLOSSAL_MOE_DDP_WORLD_SIZE is derived below instead of taken from the caller.
+moe=()
+for switch in COLOSSAL_RUN_MOE_ZERO1_NPU COLOSSAL_RUN_MOE_ZERO2_NPU; do
+    if [[ -n "${!switch:-}" ]]; then
+        if [[ "${!switch}" != 1 ]]; then
+            echo "$switch must be 1 or unset, got ${!switch}" >&2
+            exit 2
+        fi
+        moe+=(--env "$switch=1")
+    fi
+done
+if [[ -n "${COLOSSAL_MOE_DDP_DEVICE:-}" ]]; then
+    if [[ "$COLOSSAL_MOE_DDP_DEVICE" != npu ]]; then
+        echo "COLOSSAL_MOE_DDP_DEVICE must be npu or unset: this container exposes no other accelerator" >&2
+        exit 2
+    fi
+    moe+=(--env "COLOSSAL_MOE_DDP_DEVICE=npu")
+fi
+if [[ -n "${COLOSSAL_MOE_DDP_WORLD_SIZE:-}" ]]; then
+    echo "COLOSSAL_MOE_DDP_WORLD_SIZE follows the boards this run selects; unset it" >&2
+    exit 2
+fi
 source_dir=$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 results=$(realpath -m -- "$results")
 if [[ "$results" == / || "$results" == "$source_dir" || "$results" == "$source_dir/"* || "$source_dir" == "$results/"* ]]; then
@@ -104,6 +131,15 @@ for card in "${cards[@]}"; do
     devices+=(--device "/dev/davinci$card")
 done
 for node in davinci_manager devmm_svm hisi_hdc; do devices+=(--device "/dev/$node"); done
+
+# The TorchDDP MoE suite asserts that the visible device count equals COLOSSAL_MOE_DDP_WORLD_SIZE,
+# and the boards above were chosen inside the lock from whatever was idle. A caller-supplied world
+# size would be a second source of truth that disagrees whenever a run gets a different number of
+# boards, failing the suite on its configuration instead of on the code under test. The suite's own
+# bound on the value stays the suite's to state, so it is not repeated here.
+if [[ -n "${COLOSSAL_MOE_DDP_DEVICE:-}" ]]; then
+    moe+=(--env "COLOSSAL_MOE_DDP_WORLD_SIZE=${#cards[@]}")
+fi
 image_id=$(docker image inspect --format '{{.Id}}' "$COLOSSAL_NPU_IMAGE")
 [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
 printf 'Image %s\nSmoke profile %s\nPhysical NPUs %s\n' "$image_id" "$profile" "$COLOSSAL_NPU_DEVICES"
@@ -150,7 +186,7 @@ docker create --cidfile "$control/cid" "${init[@]}" \
     --env HOME=/tmp/ci-home --env PYTHONDONTWRITEBYTECODE=1 \
     --env "COLOSSAL_NPU_PROFILE=$profile" \
     --env HF_HUB_OFFLINE=1 --env HF_DATASETS_OFFLINE=1 \
-    --env PIP_DISABLE_PIP_VERSION_CHECK=1 --env PIP_NO_INDEX=1 "${ub[@]}" \
+    --env PIP_DISABLE_PIP_VERSION_CHECK=1 --env PIP_NO_INDEX=1 "${ub[@]}" "${moe[@]}" \
     "${devices[@]}" "${mounts[@]}" \
     --mount "type=bind,src=$source_dir,dst=/ci-source,readonly" \
     --mount "type=bind,src=$results,dst=/ci-results" \
