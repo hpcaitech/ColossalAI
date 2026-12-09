@@ -172,7 +172,8 @@ def test_benchmark_only_entries_and_the_moe_formula():
     from tests.kit.benchmark.entries import ENTRIES
 
     assert spec_of("qwen3_moe") is ENTRIES["qwen3_moe"] and spec_of("wan2_2_ti2v").searchable == ("micro_batch",)
-    assert ENTRIES["qwen3_moe"].models["30b-a3b"].config_overrides["experts_implementation"] == "grouped_mm"
+    expected_experts = "grouped_mm" if hasattr(torch, "_grouped_mm") else None
+    assert ENTRIES["qwen3_moe"].models["30b-a3b"].config_overrides.get("experts_implementation") == expected_experts
     assert "colossalai_moe" in ENTRIES["qwen3_moe"].implementations
     # Qwen3-30B-A3B, from its config.json: 30.5 B parameters, 3.3 B of them active per token
     config = transformers.Qwen3MoeConfig(

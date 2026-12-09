@@ -76,9 +76,8 @@ class ColoTensor(torch.Tensor):
             # and make sure that it does not in `torch._C.DisableTorchFunction()` context
             if func is torch.Tensor.backward:
                 assert len(args) == 1  # only has 1 parameter
-                with torch._C.DisableTorchFunction():
-                    backward_tensor = torch.Tensor(args[0])
-                    tensor_kwargs = {k: torch.Tensor(v) if torch.is_tensor(v) else v for k, v in kwargs.items()}
+                backward_tensor = torch.Tensor(args[0])
+                tensor_kwargs = {k: torch.Tensor(v) if torch.is_tensor(v) else v for k, v in kwargs.items()}
                 return backward_tensor.backward(**tensor_kwargs)
 
         # replace the in-place function

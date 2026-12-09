@@ -502,7 +502,8 @@ def test_video_latents_and_the_flow_matching_loss():
     assert flow_matching_loss(Zero(), batch) == pytest.approx(float((batch["target"] ** 2).mean()))
 
 
-def tiny_qwen3_moe(experts_implementation="eager"):
+def tiny_qwen3_moe(experts_implementation=None):
+    extra = {"experts_implementation": experts_implementation} if experts_implementation is not None else {}
     config = transformers.Qwen3MoeConfig(
         vocab_size=256,
         hidden_size=32,
@@ -515,8 +516,8 @@ def tiny_qwen3_moe(experts_implementation="eager"):
         num_experts=4,
         num_experts_per_tok=2,
         attn_implementation="sdpa",
-        experts_implementation=experts_implementation,
         use_cache=False,
+        **extra,
     )
     return transformers.Qwen3MoeForCausalLM(config)
 
@@ -556,7 +557,8 @@ def test_moe_is_counted_on_the_device_and_matches_its_formula(monkeypatch):
 
 def test_qwen3_moe_entry_declares_grouped_mm_and_colossalai_moe():
     spec = ENTRIES["qwen3_moe"]
-    assert spec.models["30b-a3b"].config_overrides["experts_implementation"] == "grouped_mm"
+    expected_experts = "grouped_mm" if hasattr(torch, "_grouped_mm") else None
+    assert spec.models["30b-a3b"].config_overrides.get("experts_implementation") == expected_experts
     assert spec.models["30b-a3b"].config_overrides["attn_implementation"] == "sdpa"
     assert spec.reference_implementation == DEFAULT_IMPLEMENTATION
     assert spec.implementation_names == (DEFAULT_IMPLEMENTATION, "colossalai_moe")

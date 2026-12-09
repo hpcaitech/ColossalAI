@@ -8,6 +8,8 @@ They are kept out of model_zoo because other tests select model_zoo entries by s
 
 from typing import Dict
 
+import torch
+
 from .config.data import LatentTokens, LatentVideo, PackedText, flow_matching_loss
 from .config.model import BenchmarkSpec, HFModel
 from .metrics.compute import moe_decoder_flops_per_token
@@ -117,7 +119,7 @@ ENTRIES: Dict[str, BenchmarkSpec] = {
                 "transformers.Qwen3MoeForCausalLM",
                 config_overrides={
                     "attn_implementation": "sdpa",
-                    "experts_implementation": "grouped_mm",
+                    **({"experts_implementation": "grouped_mm"} if hasattr(torch, "_grouped_mm") else {}),
                     "use_cache": False,
                 },
             )
