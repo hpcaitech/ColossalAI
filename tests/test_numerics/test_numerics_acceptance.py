@@ -65,6 +65,12 @@ def test_acceptance_report():
     assert "unsupported" in format_report(report)
 
 
+# This file is on the CPU gate, where torch is built without torch_npu and ``torch.device("npu")`` does not
+# parse: that name exists only once torch_npu has registered Ascend into the PrivateUse1 slot. ``privateuseone``
+# is that slot, so it names an out-of-tree accelerator on any build, and the probe is keyed on the device type.
+NO_FLOAT64_MATMUL = torch.device("privateuseone:0")
+
+
 @pytest.fixture
 def probe_cache():
     """The float64-matmul probe memoises per device type; keep one test's answer out of the next."""
@@ -76,8 +82,8 @@ def probe_cache():
 
 def test_a_float64_truth_falls_back_to_the_cpu_where_the_accelerator_has_no_float64_matmul(probe_cache):
     # Ascend 910B2 holds float64 tensors but its Cube unit has no float64 matmul.
-    probe_cache["npu"] = False
-    assert training.reference_device(torch.float64, torch.device("npu:0")).type == "cpu"
+    probe_cache[NO_FLOAT64_MATMUL.type] = False
+    assert training.reference_device(torch.float64, NO_FLOAT64_MATMUL).type == "cpu"
 
 
 def test_a_float64_truth_stays_on_an_accelerator_that_has_float64_matmul(probe_cache):
@@ -88,9 +94,9 @@ def test_a_float64_truth_stays_on_an_accelerator_that_has_float64_matmul(probe_c
 def test_the_tested_precision_stays_on_the_accelerator_that_has_no_float64_matmul(probe_cache):
     # Load-bearing: only the truth may move. If the ref arm moved too, it would no longer run the recipe under
     # test on the device under test, and independent_impl would be comparing against a different machine.
-    probe_cache["npu"] = False
+    probe_cache[NO_FLOAT64_MATMUL.type] = False
     for dtype in (torch.bfloat16, torch.float32, torch.float16, None):
-        assert training.reference_device(dtype, torch.device("npu:0")) == torch.device("npu:0")
+        assert training.reference_device(dtype, NO_FLOAT64_MATMUL) == NO_FLOAT64_MATMUL
 
 
 def test_the_float64_probe_answers_for_the_cpu(probe_cache):
