@@ -14,6 +14,7 @@ from colossalai._compat import is_transformers_v5
 from colossalai.shardformer import ShardConfig, ShardFormer
 from colossalai.shardformer.policies.auto_policy import get_autopolicy
 from colossalai.testing import rerun_if_address_is_in_use, spawn
+from colossalai.utils.distributed import destroy_worker_process_group
 
 pytestmark = pytest.mark.skipif(not is_transformers_v5(), reason="Qwen3-MoE sharding needs transformers v5")
 
@@ -95,6 +96,29 @@ def test_without_ep_the_model_stays_native():
         assert torch.equal(model(input_ids=ids).logits, expected(input_ids=ids).logits)
 
 
+@pytest.mark.parametrize("backend", ["invalid", "npu"])
+def test_invalid_or_unconfigured_moe_backend_fails(backend):
+    config = ShardConfig(enable_tensor_parallelism=False, extra_kwargs={"moe_backend": backend})
+    with pytest.raises(ValueError, match="MoE backend"):
+        ShardFormer(config).optimize(_tiny_model())
+
+
+def test_npu_adapter_keeps_native_parameters_without_loading_kernels():
+    from colossalai.moe import NPUAllToAllDispatcher, NPUExperts
+    from colossalai.shardformer.modeling.qwen3_moe import Qwen3MoeEPExperts
+
+    native = _tiny_model().model.layers[0].mlp.experts
+    original_gate_up, original_down = native.gate_up_proj, native.down_proj
+    # No distributed runtime is needed to check the factory's parameter contract.
+    # Its NPU kernels are lazy and are not invoked in this CPU-only test.
+    layer = Qwen3MoeEPExperts.from_native_module(native, ep_group=object(), backend="npu")
+    assert layer.gate_up_proj is original_gate_up
+    assert layer.down_proj is original_down
+    assert layer.backend == "npu"
+    assert isinstance(layer.dispatcher, NPUAllToAllDispatcher)
+    assert isinstance(layer.experts, NPUExperts)
+
+
 def _init_gloo(rank, world_size, port):
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size)
 
@@ -155,7 +179,7 @@ def _run_ep(rank, world_size, port):
                 atol=0,
             )
     finally:
-        dist.destroy_process_group()
+        destroy_worker_process_group()
 
 
 @pytest.mark.parametrize("ep_size", [2, 4])
