@@ -139,3 +139,28 @@ was flagged, and the two are 0.8% apart in throughput — the spread moved by an
 it qualifies barely moved, because other people's jobs come and go on the host between runs. A
 flagged run is not a run to explain away; measure it again. Boards that were busy when you started the search are
 also the reason `--scaling` over 8 boards is the scenario to plan a quiet window around rather than to retry.
+
+## Checking the measurement against an independent method
+
+The framework's protocol is verified on CUDA by measuring the same run a second way and requiring both to agree
+within 2% (step time against the profiler's device timeline, peak memory against `nvidia-smi` polling). The same
+two checks on a 910B2, one board, `transformers_qwen3_for_causal_lm` 0.6b at `zero2_bf16`: step time **-0.315%**,
+peak memory **0.003%**. Three things make the difference between that and a number that looks wrong.
+
+**Put the profiler around the timed steps, not beside them.** A report's `timeline.steps` describes the
+`profile_steps` run *after* the timed ones, so comparing them with the reported step time compares different
+steps: here the profiler costs about **+48%** of a step (371-422 ms without it, 549 ms with it), which shows up
+as a 45% gap that is not a measurement error. Every step is annotated with `record_function`, so profiling the
+timed loop itself gives each `step_s` a device-timeline counterpart for the same step. Per step the device range
+then came out 0.28-0.32% shorter than the host timer, the host side's trailing `synchronize()` falling outside
+the annotation.
+
+**`npu-smi` and torch do not count the same memory.** `npu-smi`'s HBM-Usage is against the whole 65,536 MiB of
+the board, while `torch.npu.mem_get_info()` reports a total of 62,420 MiB: the 3,116 MiB difference is held by
+the driver and is never visible to the allocator, so `device_peak` does not include it. Subtract the difference
+of the two totals — both are recorded — before comparing, or a run that agrees to 0.9 MiB will look 9.9% apart.
+
+**Do not poll `npu-smi` during a run whose timing you intend to use.** One `npu-smi info` takes about 1.3 s, and
+the run polled for the memory check came back with a 13.6% repeat spread and was flagged. The peak is a plateau,
+so a 1.3 s interval finds it; the step times from that run are not usable, and the step-time check above is a
+separate run.
