@@ -61,6 +61,12 @@ TESTS=(
     tests/test_zero/test_gemini/test_post_accumulate_grad.py
     tests/test_zero/test_low_level/test_ordered_gradients.py
     tests/test_multimodal/test_attention_plan_and_mot_cp.py
+    examples/worldmodel/cloudrobo_wm/tests/test_policy12.py
+    examples/worldmodel/cloudrobo_wm/tests/test_flat_zero2.py
+    examples/worldmodel/cloudrobo_wm/tests/test_sampling12.py
+    examples/worldmodel/cloudrobo_wm/tests/test_accumulation12.py
+    examples/worldmodel/cloudrobo_wm/tests/test_zero2_accumulation12.py
+    examples/worldmodel/cloudrobo_wm/tests/test_opt12.py
 )
 
 if [[ ! "${COLOSSAL_SHARD}" =~ ^[0-9]+/[0-9]+$ ]]; then
