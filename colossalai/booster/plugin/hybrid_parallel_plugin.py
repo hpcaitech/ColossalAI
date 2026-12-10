@@ -43,7 +43,7 @@ from colossalai.tensor.colo_parameter import ColoParameter
 from colossalai.tensor.d_tensor.api import is_customized_distributed_tensor, is_distributed_tensor
 from colossalai.tensor.moe_tensor.grad_sync import GradSyncSpec
 from colossalai.tensor.param_op_hook import ColoParamOpHookManager
-from colossalai.zero.low_level import LowLevelZeroOptimizer
+from colossalai.zero.low_level import GradientOrderConfig, LowLevelZeroOptimizer
 from colossalai.zero.low_level.zero_hook import ZeroOpHook, wait_all_gather_handle
 
 from .pp_plugin_base import PipelinePluginBase
@@ -740,6 +740,9 @@ class HybridParallelZeroOptimizer(LowLevelZeroOptimizer):
         grad_norm_process_group: Optional[ProcessGroup] = None,
         replica_group: Optional[ProcessGroup] = None,  # the HSDP replica pg for the second-level grad all-reduce
         grad_sync_plan: Optional[Dict[torch.nn.Parameter, GradSyncSpec]] = None,
+        gradient_order: Optional[Union[List[torch.nn.Parameter], GradientOrderConfig]] = None,
+        allgather_bucket_size: Optional[int] = None,
+        reuse_fp32_grad: bool = False,
     ):
         self.model = model
         self.param_info = param_info
@@ -774,6 +777,9 @@ class HybridParallelZeroOptimizer(LowLevelZeroOptimizer):
             backward_context=model._hook_context,
             grad_norm_process_group=grad_norm_process_group,
             grad_sync_plan=grad_sync_plan,
+            gradient_order=gradient_order,
+            allgather_bucket_size=allgather_bucket_size,
+            reuse_fp32_grad=reuse_fp32_grad,
         )
 
     def sync_dp_grads(self):
@@ -973,6 +979,8 @@ class HybridParallelPlugin(PipelinePluginBase):
         zero_bucket_size_in_m (int, optional): Gradient reduce bucket size in million elements when using ZeRO. Defaults to 12.
         cpu_offload (bool, optional): Whether to open cpu_offload when using ZeRO. Defaults to False.
         communication_dtype (torch.dtype, optional): Communication dtype when using ZeRO. If not specified, the dtype of param will be used. Defaults to None.
+        zero_gradient_order (List[str], optional): Identical trainable parameter names in reduction order on every rank.
+            For data parallel ZeRO-2 with non-reentrant backward. Reduced gradients are kept in FP32.
         overlap_communication (bool, optional): Whether to overlap communication and computation when using ZeRO. Defaults to True.
         custom_policy (Policy, optional): Custom policy for Shardformer. Defaults to None.
         pp_style (str, optional): The style for pipeline parallelism. Defaults to '1f1b'.
@@ -1057,9 +1065,23 @@ class HybridParallelPlugin(PipelinePluginBase):
         inner_ring_size: int = None,
         cast_buffers: bool = True,
         hsdp_shard_size: Optional[int] = None,
+        zero_gradient_order: Optional[Union[List[str], GradientOrderConfig]] = None,
+        zero_allgather_bucket_size_in_m: Optional[int] = None,
+        zero_reuse_fp32_grad: bool = False,
     ) -> None:
         super().__init__()
         self.logger = get_dist_logger()
+        if zero_gradient_order is not None:
+            if isinstance(zero_gradient_order, GradientOrderConfig):
+                if zero_stage != 2 or pp_size != 1 or use_fp8:
+                    raise ValueError("GradientOrderConfig requires ZeRO-2 without pipeline parallelism or FP8")
+                self.zero_gradient_order = zero_gradient_order
+            else:
+                if zero_stage != 2 or tp_size != 1 or pp_size != 1 or sp_size != 1 or hsdp_shard_size is not None:
+                    raise ValueError("zero_gradient_order list supports pure data parallel ZeRO-2")
+                self.zero_gradient_order = tuple(zero_gradient_order)
+        else:
+            self.zero_gradient_order = None
 
         assert (
             dist.get_world_size() % (tp_size * pp_size) == 0
@@ -1278,8 +1300,14 @@ class HybridParallelPlugin(PipelinePluginBase):
             static_graph=static_graph,
         )
 
+        if zero_allgather_bucket_size_in_m is not None and zero_allgather_bucket_size_in_m < 1:
+            raise ValueError("zero_allgather_bucket_size_in_m must be positive")
         self.zero_config = dict(
             reduce_bucket_size=zero_bucket_size_in_m * 1024 * 1024,
+            allgather_bucket_size=(
+                None if zero_allgather_bucket_size_in_m is None else zero_allgather_bucket_size_in_m * 1024 * 1024
+            ),
+            reuse_fp32_grad=bool(zero_reuse_fp32_grad),
             communication_dtype=communication_dtype,
             overlap_communication=overlap_communication,
             cpu_offload=cpu_offload,
@@ -1446,6 +1474,26 @@ class HybridParallelPlugin(PipelinePluginBase):
                     )
 
                 assert self.precision != "fp32", "Please set precision to 'fp16' or 'bf16' when using ZeRO."
+                if self.zero_gradient_order is not None:
+                    named_parameters = dict(model.unwrap().named_parameters())
+                    if isinstance(self.zero_gradient_order, GradientOrderConfig):
+                        cfg = self.zero_gradient_order
+                        if cfg.mode == "explicit":
+                            resolved = [
+                                named_parameters[p] if isinstance(p, str) else p for p in (cfg.parameters or ())
+                            ]
+                            zero_config["gradient_order"] = GradientOrderConfig(
+                                mode="explicit",
+                                parameters=tuple(resolved),
+                                missing_grad_policy=cfg.missing_grad_policy,
+                                fp32_reduce=cfg.fp32_reduce,
+                                round_reduced_to_grad_dtype=cfg.round_reduced_to_grad_dtype,
+                                raise_on_nonfinite=cfg.raise_on_nonfinite,
+                            )
+                        else:
+                            zero_config["gradient_order"] = cfg
+                    else:
+                        zero_config["gradient_order"] = [named_parameters[name] for name in self.zero_gradient_order]
                 optimizer = HybridParallelZeroOptimizer(
                     optimizer,
                     model,

@@ -2,8 +2,9 @@
 import copy
 import math
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from functools import partial
-from typing import Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 from weakref import proxy
 
 import torch
@@ -39,6 +40,50 @@ from .bookkeeping import BucketStore, GradientStore, TensorBucket
 from .zero_hook import set_all_gather_handle, wait_all_gather_handle
 
 _MASTER_PARAM_STATE_KEY = "_colossalai_master_param"
+
+
+@dataclass(frozen=True)
+class GradientOrderConfig:
+    """Opt-in ordered gradient reduction policy for multimodal, MoT and MoE training.
+
+    Args:
+        mode: ``"reverse"`` (reversed parameter registration order per process group) or ``"explicit"``.
+        parameters: Explicit parameter or parameter-name sequence when ``mode == "explicit"``.
+        missing_grad_policy: ``"error"`` (raise if any rank skips a parameter) or ``"zero"`` (reduce zero shard).
+        fp32_reduce: Accumulate and keep reduced shards in FP32 before dividing by ``world_size``.
+        round_reduced_to_grad_dtype: Round reduced shards through the original gradient dtype.
+        raise_on_nonfinite: Raise ``FloatingPointError`` when ``global_norm`` is nonfinite instead of skipping step.
+    """
+
+    mode: str = "reverse"
+    parameters: Optional[Sequence[Any]] = None
+    missing_grad_policy: str = "error"
+    fp32_reduce: bool = True
+    raise_on_nonfinite: bool = False
+    round_reduced_to_grad_dtype: bool = False
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("reverse", "explicit"):
+            raise ValueError(f"GradientOrderConfig.mode must be 'reverse' or 'explicit', got {self.mode!r}")
+        if self.missing_grad_policy not in ("error", "zero"):
+            raise ValueError(
+                f"GradientOrderConfig.missing_grad_policy must be 'error' or 'zero', got {self.missing_grad_policy!r}"
+            )
+        if self.mode == "explicit" and not self.parameters:
+            raise ValueError("GradientOrderConfig(mode='explicit') requires a nonempty parameters sequence")
+
+
+class _OrderedPGQueue:
+    """Independent ordered gradient cursor for one reduction process group."""
+
+    def __init__(self, pg, bucket_store: BucketStore, items: Sequence[Tuple[nn.Parameter, int]]) -> None:
+        self.pg = pg
+        self.bucket_store = bucket_store
+        self.items = tuple(items)
+        self.positions = {id(p): idx for idx, (p, _) in enumerate(self.items)}
+        self.ready = set()
+        self.cursor = 0
+        self.pending_bytes = 0
 
 
 class LowLevelZeroFP16MixedPrecisionMixin(FP16MixedPrecisionMixin):
@@ -106,8 +151,17 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
         grad_norm_process_group: Optional[Union[ProcessGroup, Tuple[ProcessGroup, ...]]] = None,
         replica_group: Optional[ProcessGroup] = None,
         grad_sync_plan: Optional[Dict[nn.Parameter, GradSyncSpec]] = None,
+        gradient_order: Optional[Union[List[nn.Parameter], GradientOrderConfig]] = None,
+        allgather_bucket_size: Optional[int] = None,
+        reuse_fp32_grad: bool = False,
     ):
         super(LowLevelZeroOptimizer, self).__init__(optim=optimizer)
+        # Opt-in: clipping mutates stored gradients; callers must clear them after step.
+        self._reuse_fp32_grad = bool(reuse_fp32_grad)
+        self.grad_handles = []
+        if allgather_bucket_size is not None and allgather_bucket_size < 1:
+            raise ValueError("allgather_bucket_size must be positive")
+        self._allgather_bucket_size = allgather_bucket_size
 
         self._dtype = self.optim.param_groups[0]["params"][0].dtype
         self._logger = get_dist_logger()
@@ -245,18 +299,65 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
             # add the working params to working_param_groups for bookkeeping
             self._working_param_groups[group_id] = group_params
 
-            master_param_current_rank = self._create_master_param_current_rank(group_params)
-            self._master_param_groups_of_current_rank[group_id] = master_param_current_rank
-
-            # need to replace the params in the `params` field in the optimizer
-            # so that when the optimizer calls step(), it only updates the tensors
-            # managed by this data parallel rank
-            param_group["params"] = master_param_current_rank
-
         # reduction hook is only used if overlapping communication
         # or stage 2 is used
         # if it is stage 1 without overlapping, no hook will be attached
         self.grad_handles = []
+        self._ordered_gradients = None
+        self._ordered_config: Optional[GradientOrderConfig] = None
+        self._ordered_pg_queues: Dict[Any, _OrderedPGQueue] = {}
+        self._pid_to_ordered_queue: Dict[int, _OrderedPGQueue] = {}
+        self.peak_pending_grad_bytes: int = 0
+        if gradient_order is not None:
+            is_config_obj = isinstance(gradient_order, GradientOrderConfig)
+            if not is_config_obj:
+                if (
+                    not partition_grad
+                    or not master_weights
+                    or len(self.pg_to_param_list) != 1
+                    or isinstance(next(iter(self.pg_to_param_list)), tuple)
+                    or replica_group is not None
+                    or fp8_communication
+                    or grad_sync_plan
+                ):
+                    raise ValueError(
+                        "Ordered gradient reduction requires ZeRO-2 with FP32 masters and a single DP group"
+                    )
+                order_cfg = GradientOrderConfig(
+                    mode="explicit",
+                    parameters=tuple(gradient_order),
+                    missing_grad_policy="error",
+                    fp32_reduce=True,
+                    raise_on_nonfinite=True,
+                )
+            else:
+                if not partition_grad or not master_weights or fp8_communication:
+                    raise ValueError("GradientOrderConfig requires ZeRO-2 with FP32 masters and non-FP8 communication")
+                order_cfg = gradient_order
+
+            groups = {p: i for i, params in self._working_param_groups.items() for p in params}
+            if order_cfg.mode == "explicit":
+                full_order = list(order_cfg.parameters)
+                if not groups or len(groups) != len(full_order) or set(groups) != set(full_order):
+                    raise ValueError("Gradient order must cover all trainable optimizer parameters exactly once")
+            else:
+                ordered_all = [p for i in range(self.num_param_groups) for p in self._working_param_groups[i]]
+                full_order = list(reversed(ordered_all))
+                if not full_order:
+                    raise ValueError("GradientOrderConfig found no trainable optimizer parameters")
+
+            self._ordered_config = order_cfg
+            self._ordered_gradients = tuple((p, groups[p]) for p in full_order)
+            for pg, pg_params in self.pg_to_param_list.items():
+                pg_set = {id(p) for p in pg_params if p in groups}
+                pg_items = [(p, groups[p]) for p in full_order if id(p) in pg_set]
+                if pg_items:
+                    queue = _OrderedPGQueue(pg, self.pg_to_bucket_store[pg], pg_items)
+                    self._ordered_pg_queues[pg] = queue
+                    for p, _ in pg_items:
+                        self._pid_to_ordered_queue[id(p)] = queue
+        # Build masters only after the ordered policy has been validated.
+        self._init_master_params()
         if self._overlap_communication or self._partition_grads:
             self._attach_reduction_hook()
 
@@ -277,6 +378,12 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
         elif self._dtype is torch.bfloat16:
             self.mixed_precision_mixin = BF16MixedPrecisionMixin()
         self._current_grad_norm: Optional[float] = None
+
+    def _init_master_params(self):
+        for group_id, param_group in enumerate(self.optim.param_groups):
+            masters = self._create_master_param_current_rank(self._working_param_groups[group_id])
+            self._master_param_groups_of_current_rank[group_id] = masters
+            param_group["params"] = masters
 
     def __del__(self):
         for hook in self.grad_handles:
@@ -350,7 +457,19 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
         def _grad_handler(param, group_id):
             # if run with no_sync context, would not sync grad when backward
             if self_weakref.require_grad_sync:
-                self_weakref._add_to_bucket(param, group_id)
+                if self_weakref._ordered_gradients is None:
+                    self_weakref._add_to_bucket(param, group_id)
+                else:
+                    queue = self_weakref._pid_to_ordered_queue[id(param)]
+                    position = queue.positions[id(param)]
+                    if position < queue.cursor or position in queue.ready:
+                        raise RuntimeError("Ordered reduction requires one gradient accumulation hook per parameter")
+                    queue.ready.add(position)
+                    queue.pending_bytes += param.numel() * param.element_size()
+                    total_pending = sum(q.pending_bytes for q in self_weakref._ordered_pg_queues.values())
+                    if total_pending > self_weakref.peak_pending_grad_bytes:
+                        self_weakref.peak_pending_grad_bytes = total_pending
+                    self_weakref._drain_ordered_queue(queue)
 
         for group_id in range(self.num_param_groups):
             param_group = self._working_param_groups[group_id]
@@ -364,77 +483,139 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
     # Reduction Functions #
     #######################
 
+    def _add_to_single_bucket_store(self, param: nn.Parameter, group_id: int, bucket_store: BucketStore):
+        param_size = param.numel()
+        if (
+            bucket_store.num_elements_in_bucket() + param_size > self._reduce_bucket_size
+            or group_id != bucket_store.current_group_id
+        ):
+            self._run_single_bucket_reduction(bucket_store)
+
+        pre_divisor = self._grad_pre_divisor.get(id(param))
+        if pre_divisor is not None:
+            param.grad.div_(pre_divisor)
+
+        padding_size = self.get_param_padding_size(param)
+        bucket_store.add_param_grad(group_id, param, padding_size)
+
+    def _drain_ordered_queue(self, queue: _OrderedPGQueue):
+        while queue.cursor in queue.ready:
+            queue.ready.remove(queue.cursor)
+            param, group_id = queue.items[queue.cursor]
+            queue.pending_bytes -= param.numel() * param.element_size()
+            self._add_to_single_bucket_store(param, group_id, queue.bucket_store)
+            queue.cursor += 1
+
+    def _finish_ordered_gradients(self):
+        # Advance every slot per PG queue so peers parked at a reduction reach the epilogue cleanly.
+        missing_groups = []
+        for queue in self._ordered_pg_queues.values():
+            pg_missing = False
+            while queue.cursor < len(queue.items):
+                param, _ = queue.items[queue.cursor]
+                param.grad = torch.zeros_like(param)
+                pg_missing = True
+                queue.ready.add(queue.cursor)
+                queue.pending_bytes += param.numel() * param.element_size()
+                self._drain_ordered_queue(queue)
+            self._run_single_bucket_reduction(queue.bucket_store)
+            queue.cursor = 0
+            queue.pending_bytes = 0
+            missing_groups.append((queue, pg_missing))
+
+        if self._ordered_config.missing_grad_policy == "error":
+            any_missing = False
+            for queue, pg_missing in missing_groups:
+                flag = torch.tensor(int(pg_missing), device=queue.items[0][0].device, dtype=torch.int32)
+                groups = queue.pg if isinstance(queue.pg, tuple) else (queue.pg,)
+                for grp in groups:
+                    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=grp)
+                if flag.item():
+                    any_missing = True
+            if any_missing:
+                self.zero_grad()
+                raise RuntimeError("An ordered trainable parameter did not participate in backward on every DP rank")
+
+    def _run_single_bucket_reduction(self, bucket_store: BucketStore):
+        if bucket_store.num_elements_in_bucket() <= 0:
+            return
+
+        bucket_store.build_grad_in_bucket()
+
+        flat_grads = bucket_store.get_flatten_grad()
+        original_grad_dtype = flat_grads.dtype
+        if self._ordered_config is not None and self._ordered_config.fp32_reduce:
+            flat_grads = flat_grads.float()
+        flat_grads /= bucket_store.world_size
+
+        # ready to add other tensors to bucket
+        bucket_store.reset_num_elements_in_bucket()
+
+        if self._overlap_communication:
+            stream = bucket_store.comm_stream
+            # in case of the memory being reused in the default stream
+            flat_grads.record_stream(stream)
+            # waiting for ops in the default stream finishing
+            stream.wait_stream(get_accelerator().current_stream())
+        else:
+            stream = get_accelerator().current_stream()
+
+        with get_accelerator().stream(stream):
+            group_id = bucket_store.current_group_id
+
+            grad_dtype = flat_grads.dtype
+            if self._communication_dtype is not None:
+                flat_grads = flat_grads.to(self._communication_dtype)
+
+            if not self._partition_grads:
+                for i, sz in enumerate(bucket_store.sizes):
+                    grp = bucket_store.torch_pg if len(bucket_store.sizes) == 1 else bucket_store.torch_pg[i]
+                    if self._fp8_communication:
+                        all_reduce_fp8(flat_grads, group=grp)
+                    else:
+                        dist.all_reduce(flat_grads, group=grp)
+                self._all_reduce_across_replicas(flat_grads)
+                if flat_grads.dtype != grad_dtype:
+                    flat_grads = flat_grads.to(grad_dtype)
+                if self._replica_size > 1:
+                    flat_grads.div_(self._replica_size)
+
+                flat_grads_per_rank = flat_grads.split(flat_grads.numel() // bucket_store.world_size)
+                grad_in_bucket = bucket_store.get_grad()
+                self._update_unpartitoned_grad(bucket_store, grad_in_bucket.values(), flat_grads_per_rank, group_id)
+            else:
+                cur_flat_grads = flat_grads
+                for i, sz in enumerate(bucket_store.sizes):
+                    grp = bucket_store.torch_pg if len(bucket_store.sizes) == 1 else bucket_store.torch_pg[i]
+                    flat_grads_list = list(cur_flat_grads.split(len(cur_flat_grads) // sz))
+                    received_grad = torch.empty_like(flat_grads_list[0])
+                    if self._fp8_communication:
+                        reduce_scatter_fp8(
+                            received_grad,
+                            flat_grads_list,
+                            group=grp,
+                        )
+                    else:
+                        dist.reduce_scatter_tensor(received_grad, cur_flat_grads, group=grp)
+                    cur_flat_grads = received_grad
+
+                self._all_reduce_across_replicas(received_grad)
+                if received_grad.dtype != grad_dtype:
+                    received_grad = received_grad.to(grad_dtype)
+                if self._replica_size > 1:
+                    received_grad.div_(self._replica_size)
+
+                if self._ordered_config is not None and self._ordered_config.round_reduced_to_grad_dtype:
+                    received_grad = received_grad.to(original_grad_dtype).to(grad_dtype)
+
+                grad_in_bucket_current_rank = bucket_store.get_grad()[bucket_store.local_rank]
+                self._update_partitoned_grad(bucket_store, grad_in_bucket_current_rank, received_grad, group_id, 1)
+
+            bucket_store.reset()
+
     def _run_reduction(self):
         for bucket_store in self.pg_to_bucket_store.values():
-            if bucket_store.num_elements_in_bucket() <= 0:
-                continue
-
-            bucket_store.build_grad_in_bucket()
-
-            flat_grads = bucket_store.get_flatten_grad()
-            flat_grads /= bucket_store.world_size
-
-            # ready to add other tensors to bucket
-            bucket_store.reset_num_elements_in_bucket()
-
-            if self._overlap_communication:
-                stream = bucket_store.comm_stream
-                # in case of the memory being reused in the default stream
-                flat_grads.record_stream(stream)
-                # waiting for ops in the default stream finishing
-                stream.wait_stream(get_accelerator().current_stream())
-            else:
-                stream = get_accelerator().current_stream()
-
-            with get_accelerator().stream(stream):
-                group_id = bucket_store.current_group_id
-
-                grad_dtype = flat_grads.dtype
-                if self._communication_dtype is not None:
-                    flat_grads = flat_grads.to(self._communication_dtype)
-
-                if not self._partition_grads:
-                    for i, sz in enumerate(bucket_store.sizes):
-                        grp = bucket_store.torch_pg if len(bucket_store.sizes) == 1 else bucket_store.torch_pg[i]
-                        if self._fp8_communication:
-                            all_reduce_fp8(flat_grads, group=grp)
-                        else:
-                            dist.all_reduce(flat_grads, group=grp)
-                    self._all_reduce_across_replicas(flat_grads)
-                    if flat_grads.dtype != grad_dtype:
-                        flat_grads = flat_grads.to(grad_dtype)
-                    if self._replica_size > 1:
-                        flat_grads.div_(self._replica_size)
-
-                    flat_grads_per_rank = flat_grads.split(flat_grads.numel() // bucket_store.world_size)
-                    grad_in_bucket = bucket_store.get_grad()
-                    self._update_unpartitoned_grad(bucket_store, grad_in_bucket.values(), flat_grads_per_rank, group_id)
-                else:
-                    cur_flat_grads = flat_grads
-                    for i, sz in enumerate(bucket_store.sizes):
-                        grp = bucket_store.torch_pg if len(bucket_store.sizes) == 1 else bucket_store.torch_pg[i]
-                        flat_grads_list = list(cur_flat_grads.split(len(cur_flat_grads) // sz))
-                        received_grad = torch.empty_like(flat_grads_list[0])
-                        if self._fp8_communication:
-                            reduce_scatter_fp8(
-                                received_grad,
-                                flat_grads_list,
-                                group=grp,
-                            )
-                        else:
-                            dist.reduce_scatter_tensor(received_grad, cur_flat_grads, group=grp)
-                        cur_flat_grads = received_grad
-
-                    self._all_reduce_across_replicas(received_grad)
-                    if received_grad.dtype != grad_dtype:
-                        received_grad = received_grad.to(grad_dtype)
-                    if self._replica_size > 1:
-                        received_grad.div_(self._replica_size)
-
-                    grad_in_bucket_current_rank = bucket_store.get_grad()[bucket_store.local_rank]
-                    self._update_partitoned_grad(bucket_store, grad_in_bucket_current_rank, received_grad, group_id, 1)
-
-                bucket_store.reset()
+            self._run_single_bucket_reduction(bucket_store)
 
     def _all_reduce_across_replicas(self, flat_grad: Tensor) -> None:
         """Accumulate one gradient shard over the replica group (the second level of HSDP gradient sync).
@@ -662,9 +843,18 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
                     grad = grads[grad_index]
                     # no need to copy fp32 grad if master_weights is False
                     if self._master_weights:
-                        master_grad = self._master_grad_buffer(master_param)
-                        grad_casts.append((master_grad, grad))
-                        grad = master_grad
+                        if (
+                            self._reuse_fp32_grad
+                            and grad.dtype == master_param.dtype
+                            and grad.device == master_param.device
+                            and grad.shape == master_param.shape
+                            and grad.is_contiguous()
+                        ):
+                            grad = grad.detach()
+                        else:
+                            master_grad = self._master_grad_buffer(master_param)
+                            grad_casts.append((master_grad, grad))
+                            grad = master_grad
                     master_param.grad = grad
                     grad_partition_groups.append(grad)
                     group_grads[group_id].append(grad)
@@ -685,6 +875,16 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
 
         # unscale and clip grads
         global_norm = calculate_global_norm_from_list(norm_list=norm_groups)
+        if (
+            self._ordered_config is not None
+            and self._ordered_config.raise_on_nonfinite
+            and not math.isfinite(global_norm)
+        ):
+            for group_id, master_params in self._master_param_groups_of_current_rank.items():
+                self.optim.param_groups[group_id]["params"] = master_params
+                release_param_grad(master_params)
+            self.zero_grad()
+            raise FloatingPointError("Nonfinite ordered ZeRO-2 gradient norm")
         self._current_grad_norm = global_norm
         self._unscale_and_clip_grads(grad_partition_groups, global_norm)
 
@@ -697,7 +897,8 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
             release_param_grad(self._master_param_groups_of_current_rank[group_id])
 
         self.pg_to_tensor_bucket = {
-            pg: TensorBucket(self.pg_to_bucket_store[pg].reduce_bucket_size) for pg in self.pg_to_param_list
+            pg: TensorBucket(self._allgather_bucket_size or self.pg_to_bucket_store[pg].reduce_bucket_size)
+            for pg in self.pg_to_param_list
         }
 
         # update working partition updated by the current rank: the master shards go back to the working dtype in
@@ -984,7 +1185,9 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
     def _reduce_grad(self, partition_grad):
         # if not overlapping communication (no reduction hook is attached) when zero1
         # we need to manually reduce these gradients
-        if not partition_grad and not self._overlap_communication:
+        if self._ordered_gradients is not None:
+            self._finish_ordered_gradients()
+        elif not partition_grad and not self._overlap_communication:
             self._sync_grad()
         else:
             self._run_reduction()
