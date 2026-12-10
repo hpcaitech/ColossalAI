@@ -11,6 +11,65 @@ Two reports of the same model under the same setup, one on an H20 and one on a 9
 them. The line's charter is not to claim a performance figure for the hardware; it is to show that ColossalAI on
 Ascend does the same work as ColossalAI on a GPU. MFU is read against the measured peak, not the nominal one.
 
+## The entry needs a benchmark spec before any of this runs
+
+`--entry` does not take every model_zoo name. The entry has to carry a `BenchmarkSpec` — the sizes the model is
+actually trained at, how one batch is built, and the closed FLOPs formula the MFU is read against — and without one
+the command stops before it takes a board:
+
+```
+ValueError: transformers_qwen3_5_for_conditional_generation declares no ModelAttribute.benchmark
+```
+
+Four names carry one today, and they do not all live in the same place: `config/model.py:spec_of` looks in
+model_zoo first and then in `tests/kit/benchmark/entries.py`.
+
+| `--entry` | where its spec is written | `--size` |
+| --- | --- | --- |
+| `transformers_qwen3_for_causal_lm` | `tests/kit/model_zoo/transformers/qwen3.py` | `0.6b`, `1.7b`, `8b` |
+| `transformers_llama_for_causal_lm` | `tests/kit/model_zoo/transformers/llama.py` | `1b`, `8b` |
+| `qwen3_moe` | `tests/kit/benchmark/entries.py` | `30b-a3b` |
+| `wan2_2_ti2v` | `tests/kit/benchmark/entries.py` | `5b` |
+
+### Qwen3-MoE has an entry, and it reaches the Hub
+
+`qwen3_moe` is ready to measure at `30b-a3b`, with `moe_decoder_flops_per_token` and `count_on_device=True`, so
+the routed FLOPs are counted where the routing runs rather than assumed from the dense shape. What it does not
+have is a configuration written out in the repository, and that changes what the command needs: **`--weights
+random` does not make this entry offline.** The model is still built through `AutoConfig.from_pretrained`, and its
+batches come from `PackedText`, which needs the tokenizer and one `fineweb-edu` parquet file as well. Point
+`HF_HUB_CACHE` at a cache that already holds all three, or populate it once from a host that can reach the Hub; an
+Ascend host that cannot will fail while building the model, before it measures anything.
+
+`transformers_qwen3_for_causal_lm` is the contrast: its spec writes the configuration out in `qwen3.py`, so
+`--weights random` there needs no download at all. That is why the measured example further down this page uses
+it.
+
+### Adding one for a model that has none
+
+Follow `qwen3.py`: a dict of sizes, the default sequence length, and the FLOPs formula.
+
+```python
+benchmark = BenchmarkSpec(
+    models={size: qwen3(size) for size in QWEN3_SIZES},
+    seq_len=4096,
+    flops_fn=decoder_flops_per_token,
+)
+model_zoo.register(..., model_attribute=ModelAttribute(has_control_flow=True, benchmark=benchmark))
+```
+
+Two choices in it are worth making deliberately rather than by copying.
+
+**Which FLOPs formula.** `metrics/compute.py` carries `decoder_flops_per_token` and
+`moe_decoder_flops_per_token`. A mixture-of-experts model counted with the dense formula reports an MFU that is
+wrong by roughly the ratio of its total experts to its routed ones, and nothing downstream can detect that from
+the number alone.
+
+**model_zoo or `entries.py`.** `entries.py` is for a model that has no model_zoo entry yet, and its own docstring
+gives the reason to prefer it in that case: other tests select model_zoo entries by substring (`"transformers_qwen3"`),
+so an entry added there to be benchmarked is also picked up by suites that were not asking for it. When the model
+does get a model_zoo entry, the spec moves there and the `entries.py` one goes away.
+
 ## Running one measurement
 
 ```bash
@@ -60,6 +119,25 @@ different commits still renders, with a warning that the difference is not only 
 unpacked from an archive reports `unknown`, and the comparison then warns that the difference is not only the
 machine. Clone the branch on the GPU host rather than copying a tree to it; `git bundle` from this repository does
 not work, because the checkout here is shallow and the bundle references parent commits it does not carry.
+
+### The order the two halves go in
+
+The comparison is strict about the two runs matching, so most of the work is making them match before measuring
+rather than reconciling them afterwards.
+
+1. **Push the commit first.** Both sides report the commit of the checkout they ran from, and a pair that ran
+   different commits still renders — with a warning that the difference is not only the machine, which is enough
+   to make the report not worth submitting. Measure from a commit that exists on both machines.
+2. **Keep the same command on both sides**, including `--devices`: the device count is one of the fields that
+   must match, so an 8-device Ascend run and a 4-device GPU run are refused rather than compared.
+3. **Write the output outside the checkout.** `repository_state()` (in `tests/kit/numerics/trace.py`, which
+   `run.py` imports) reads `git status --porcelain`, and that counts untracked files, so a JSON report left in
+   the tree from the previous run marks the next one `(dirty tree)`.
+4. **Catch the Markdown.** `report --against` writes only JSON to `--out`; the table goes to stdout, so redirect
+   it or you keep the machine-readable half and lose the readable one.
+
+`report --against` is post-processing: it needs torch but no board, so the comparison itself does not queue for
+the device pool.
 
 ## How the communication share is read on Ascend
 
