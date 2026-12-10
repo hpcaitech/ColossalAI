@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "npu_moe" / "model_manifest.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "examples" / "language" / "qwen3_moe" / "model_manifest.py"
 spec = importlib.util.spec_from_file_location("model_manifest", SCRIPT)
 manifest = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(manifest)
