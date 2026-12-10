@@ -76,6 +76,16 @@ def _optimizer_checkpoint_states(optimizer):
                 yield param, state
 
 
+@torch.no_grad()
+def _restore_optimizer_master(param, state):
+    """Restore a local FP32 master without passing private metadata to the optimizer."""
+    master = state.pop(_MASTER_PARAM_STATE_KEY, None)
+    if master is not None:
+        if master.shape != param.shape:
+            raise ValueError(f"Master checkpoint shape {master.shape} does not match parameter {param.shape}")
+        param.copy_(master)
+
+
 def _route_padded_parameter_aliases(model: nn.Module, state_dict: Dict[str, torch.Tensor]) -> None:
     """Route shared padded weights only through padding-aware module loaders."""
     from colossalai.shardformer.layer.parallel_module import PaddingParallelModule
@@ -845,14 +855,7 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
                     dtype=dtype,
                     inplace=True,
                 )
-                master = new_states[param].pop(_MASTER_PARAM_STATE_KEY, None)
-                if master is not None:
-                    if master.shape != param.shape:
-                        raise ValueError(
-                            f"Master checkpoint shape {master.shape} does not match parameter {param.shape}"
-                        )
-                    with torch.no_grad():
-                        param.copy_(master)
+                _restore_optimizer_master(param, new_states[param])
                 # Do not create an empty Adam state: Adam initializes moments only for missing state entries.
                 if not new_states[param]:
                     del new_states[param]

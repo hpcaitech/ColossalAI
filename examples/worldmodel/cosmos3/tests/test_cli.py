@@ -30,8 +30,8 @@ def test_the_recipe_defaults_are_the_defaults(monkeypatch):
     assert (args.chunk_length, args.fps, args.resolution) == (32, 15.0, "480")
     assert args.activation_checkpointing == "full"
     assert args.attn_backend == "auto"
-    assert resolve_attention_backend(args.attn_backend, "npu") == "npu"
-    assert resolve_attention_backend(args.attn_backend, "cuda") == "cuda"
+    assert resolve_attention_backend(args.attn_backend, "npu") == "auto"
+    assert resolve_attention_backend(args.attn_backend, "cuda") == "auto"
     assert args.vae_dtype == "bfloat16"
 
 

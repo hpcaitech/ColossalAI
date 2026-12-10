@@ -559,7 +559,13 @@ def parse_args(argv=None):
         "measurable step time at 4 workers).",
     )
     parser.add_argument(
-        "--attn-backend", "--backend", dest="attn_backend", choices=("auto", "npu", "cuda", "naive"), default="auto"
+        "--attn-backend",
+        "--backend",
+        dest="attn_backend",
+        choices=("auto", "fa2", "fa3", "sdpa", "npu", "cuda", "naive"),
+        default="auto",
+        help="ColoAttention backend: auto follows the registry (FA3, FA2, SDPA on CUDA; NPU on Ascend); "
+        "fa2/fa3/sdpa/npu select one adapter; cuda is a legacy alias for the CUDA auto path; naive is the reference.",
     )
     parser.add_argument(
         "--activation-checkpointing",

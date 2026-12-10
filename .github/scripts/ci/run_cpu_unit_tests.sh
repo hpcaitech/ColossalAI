@@ -6,6 +6,9 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${COLOSSAL_REPO:-$(cd -- "${SCRIPT_DIR}/../../.." && pwd)}"
 RESULTS_ROOT="${COLOSSAL_RESULTS:-${RUNNER_TEMP:-/tmp}/colossalai-fork-pr-results}"
 PYTHON="${COLOSSAL_PYTHON:-python}"
+# "index/total": run only this slice of TESTS. The timeout below is per shard, so
+# splitting the list across runners buys headroom without blunting the hang detector.
+COLOSSAL_SHARD="${COLOSSAL_SHARD:-1/1}"
 
 TESTS=(
     .github/workflows/scripts/example_checks/test_run_test_ci.py
@@ -29,6 +32,9 @@ TESTS=(
     tests/test_moe/test_tp_expert_weights.py
     tests/test_moe/test_zero_devices.py
     tests/test_moe/test_zero_checkpoint_state.py
+    tests/test_moe/test_moe_zero2_config.py
+    tests/test_moe/test_moe_zero2_schedule.py
+    tests/test_moe/test_moe_zero2_local.py
     tests/test_numerics/test_numerics_core.py
     tests/test_model_zoo/test_gemma4.py
     tests/test_numerics/test_numerics_data_parallel.py
@@ -50,7 +56,32 @@ TESTS=(
     tests/test_tensor/test_dtensor/test_dtensor_sharding_spec.py
     tests/test_tensor/test_shape_consistency.py
     tests/test_tensor/test_sharding_spec.py
+    tests/test_zero/test_gemini/test_post_accumulate_grad.py
 )
+
+if [[ ! "${COLOSSAL_SHARD}" =~ ^[0-9]+/[0-9]+$ ]]; then
+    printf 'COLOSSAL_SHARD must be "index/total", got: %s\n' "${COLOSSAL_SHARD}" >&2
+    exit 2
+fi
+SHARD_INDEX="${COLOSSAL_SHARD%%/*}"
+SHARD_TOTAL="${COLOSSAL_SHARD##*/}"
+if (( SHARD_TOTAL < 1 || SHARD_INDEX < 1 || SHARD_INDEX > SHARD_TOTAL )); then
+    printf 'COLOSSAL_SHARD out of range: %s\n' "${COLOSSAL_SHARD}" >&2
+    exit 2
+fi
+
+# Round-robin, not a contiguous cut: these files differ by more than an order of
+# magnitude in runtime, so alternating keeps the slices closer in length.
+SHARD_TESTS=()
+for index in "${!TESTS[@]}"; do
+    if (( index % SHARD_TOTAL == SHARD_INDEX - 1 )); then
+        SHARD_TESTS+=("${TESTS[index]}")
+    fi
+done
+if (( ${#SHARD_TESTS[@]} == 0 )); then
+    printf 'Shard %s selected no tests out of %s\n' "${COLOSSAL_SHARD}" "${#TESTS[@]}" >&2
+    exit 2
+fi
 
 if [[ ! -d "${REPO}/tests" ]]; then
     printf 'Repository not found: %s\n' "${REPO}" >&2
@@ -85,7 +116,11 @@ assert not torch.cuda.is_available(), "CPU gate unexpectedly has CUDA access"
 assert torch.cuda.device_count() == 0
 PY
 
-RESULT_PREFIX="${RESULTS_ROOT}/cpu-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
+printf 'shard %s of %s: %s of %s test files\n' \
+    "${SHARD_INDEX}" "${SHARD_TOTAL}" "${#SHARD_TESTS[@]}" "${#TESTS[@]}"
+printf '  %s\n' "${SHARD_TESTS[@]}"
+
+RESULT_PREFIX="${RESULTS_ROOT}/cpu-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-shard${SHARD_INDEX}of${SHARD_TOTAL}"
 set +e
 timeout --signal=TERM --kill-after=60s 15m \
     "${PYTHON}" -m pytest \
@@ -93,7 +128,7 @@ timeout --signal=TERM --kill-after=60s 15m \
     --maxfail=10 \
     --durations=20 \
     --junitxml="${RESULT_PREFIX}.xml" \
-    "${TESTS[@]}" \
+    "${SHARD_TESTS[@]}" \
     2>&1 | tee "${RESULT_PREFIX}.log"
 PYTEST_STATUS="${PIPESTATUS[0]}"
 set -e

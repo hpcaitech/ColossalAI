@@ -21,7 +21,7 @@ The upstream augmentation, collate, packed layout, position and target regressio
 
 Install ColossalAI in the accelerator's supported PyTorch environment, then install this directory's [requirements.txt](requirements.txt). The value-transforming dependencies are pinned, including diffusers 0.40.0 and PyAV 18.1.0. Install torchvision matched to that environment's torch/torch_npu build. Run manifests record the resolved versions.
 
-The repository-wide diffusers 0.35.2 pin conflicts with this example, whose model classes require 0.40.0. This example does not change the repository-wide dependency contract. Transformers follows the repository's 5.17.0 pin. CUDA attention additionally needs a PyTorch CUDA build supplying `torch.nn.attention.varlen`; requesting it without the adapter raises an error.
+The repository-wide diffusers 0.35.2 pin conflicts with this example, whose model classes require 0.40.0. This example does not change the repository-wide dependency contract. Transformers follows the repository's 5.17.0 pin. CUDA attention uses the `ColoAttention` FA3/FA2/SDPA adapters; the legacy `cuda` label is an alias for that CUDA `auto` path, so PyTorch's native `torch.nn.attention.varlen` adapter is no longer required by this entry.
 
 A checkpoint directory must contain `transformer/`, `vae/` and `text_tokenizer/`. The dataset is DROID in LeRobot v3 layout. A parent containing both `success/` and `failure/` includes both roots; `--success-only` limits it to success. The episode split excludes validation episodes. Supply the recipe's `keep_ranges_1_0_1.json` through `--keep-ranges` to use the curated windows; omitting it trains all eligible windows and is recorded in the manifest.
 
@@ -62,7 +62,7 @@ python -m torch.distributed.run --nproc_per_node=1 train_sft.py \
     --samples-per-rank 1 --grad-accum 1 --max-iter 10 --max-episodes 8
 ```
 
-`--attn-backend auto` resolves to `npu`, `cuda` or the CPU reference. `--backend` is a compatible alias. `--optimizer hybrid-adam` preserves the FP32-master recipe optimizer; `--optimizer adamw --adamw-mode plain|foreach|fused|auto` selects an explicit comparison. Fused NPU AdamW rejects unsupported devices and missing implementations instead of falling back silently.
+`--attn-backend auto` delegates to the `ColoAttention` registry: FA3, FA2 and SDPA on CUDA, or the NPU fusion backend on Ascend; on CPU it resolves to the `naive` reference. `--attn-backend fa2|fa3|sdpa|npu` selects one adapter strictly, `--attn-backend cuda` is a legacy alias for the CUDA `auto` path, and `--attn-backend naive` is the portable reference. `--backend` is a compatible alias. `--optimizer hybrid-adam` preserves the FP32-master recipe optimizer; `--optimizer adamw --adamw-mode plain|foreach|fused|auto` selects an explicit comparison. Fused NPU AdamW rejects unsupported devices and missing implementations instead of falling back silently.
 
 ## Parallel and checkpoint contracts
 

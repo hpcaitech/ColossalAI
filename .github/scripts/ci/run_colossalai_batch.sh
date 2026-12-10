@@ -96,6 +96,9 @@ case "${BATCH}" in
             tests/test_moe/test_tp_expert_weights.py
             tests/test_moe/test_zero_devices.py
             tests/test_moe/test_zero_checkpoint_state.py
+            tests/test_moe/test_moe_zero2_config.py
+            tests/test_moe/test_moe_zero2_schedule.py
+            tests/test_moe/test_moe_zero2_local.py
             tests/test_numerics/test_numerics_core.py
             tests/test_model_zoo/test_gemma4.py
             tests/test_numerics/test_numerics_data_parallel.py
@@ -115,6 +118,7 @@ case "${BATCH}" in
             tests/test_tensor/test_dtensor/test_dtensor_sharding_spec.py
             tests/test_tensor/test_shape_consistency.py
             tests/test_tensor/test_sharding_spec.py
+            tests/test_zero/test_gemini/test_post_accumulate_grad.py
         )
         ;;
     2|02)

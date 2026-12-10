@@ -14,7 +14,7 @@ from colossalai.shardformer.layer.attn import ColoAttention
 from colossalai.shardformer.layer.two_way_attn import (
     TwoWayPackedMeta,
     naive_two_way_flat_attention,
-    npu_two_way_flat_attention,
+    two_way_flat_attention,
 )
 from tests.kit.numerics import judge
 from tests.test_shardformer.test_layer.test_attention_backends import _reference as _dense_precision_reference
@@ -268,7 +268,7 @@ def test_npu_two_way_gqa_forward_backward(native_calls, record_property, dtype, 
     inputs, reference_inputs = _inputs(shapes, dtype)
     options = {"k_ar_for_gen": inputs[-1]} if normalized_ar_keys else {}
     reference_options = {"k_ar_for_gen": reference_inputs[-1]} if normalized_ar_keys else {}
-    actual = npu_two_way_flat_attention(*inputs[:6], meta, **options)
+    actual = two_way_flat_attention(*inputs[:6], meta, backend="npu", **options)
     expected = naive_two_way_flat_attention(*reference_inputs[:6], meta, **reference_options)
     # The two-way API uses the usual default D**-0.5 scale.
     actual_flat = torch.cat(actual)

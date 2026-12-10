@@ -80,7 +80,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "against its sample lists: a training sample in the validation list, or an eval sample outside it, is an "
         "error rather than a number quietly measured on a different split.",
     )
-    parser.add_argument("--backend", "--attn-backend", default="auto", choices=("auto", "naive", "npu", "cuda"))
+    parser.add_argument(
+        "--backend",
+        "--attn-backend",
+        default="auto",
+        choices=("auto", "fa2", "fa3", "sdpa", "npu", "cuda", "naive"),
+    )
     parser.add_argument("--device", choices=("auto", "cpu", "cuda", "npu"), default="auto")
     parser.add_argument(
         "--replay-mode",

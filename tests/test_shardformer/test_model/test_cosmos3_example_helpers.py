@@ -186,7 +186,7 @@ def test_adamw_fused_mode_rejects_unsupported_devices_and_missing_torch_npu(monk
 
 
 def test_adamw_attention_backend_does_not_select_the_optimizer_device():
-    for backend in ("npu", "cuda", "naive"):
+    for backend in ("npu", "cuda", "naive", "auto", "fa2", "fa3", "sdpa"):
         optimizer = _build_optimizer(torch.nn.Linear(2, 2), 1e-5, backend=backend)
         assert optimizer.defaults["foreach"] in (None, False)
 
