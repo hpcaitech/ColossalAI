@@ -79,6 +79,72 @@ def test_gloo_owner_outlives_generic_cleanup(monkeypatch, fail):
     assert events == ["group released", "destroy finished", "backend released"]
 
 
+@pytest.mark.parametrize("world_backend", ["gloo", "nccl"])
+def test_world_cleanup_retains_registered_gloo_subgroups(monkeypatch, world_backend):
+    events = []
+
+    class Backend:
+        def __init__(self, name):
+            self.name = name
+
+        def __del__(self):
+            events.append(f"{self.name} backend released")
+
+    class Group:
+        def __init__(self, name):
+            self.name = name
+            self.backend = Backend(name)
+
+        def _get_backend(self, device):
+            assert device == torch.device("cpu")
+            events.append(f"{self.name} backend requested")
+            return self.backend
+
+        def __del__(self):
+            events.append(f"{self.name} released")
+
+    world_group = Group("world")
+    subgroup = Group("subgroup")
+    pg_map = {world_group: (world_backend, None), subgroup: ("gloo", None)}
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_backend", lambda group: world_backend)
+    monkeypatch.setattr(dist, "group", SimpleNamespace(WORLD=world_group))
+    monkeypatch.setattr(dist.distributed_c10d, "_world", SimpleNamespace(pg_map=pg_map))
+    del world_group, subgroup
+
+    def destroy(group):
+        assert group is None
+        pg_map.clear()
+        dist.group.WORLD = None
+        assert "subgroup released" in events
+        assert "subgroup backend released" not in events
+        if world_backend == "gloo":
+            assert "world released" in events
+            assert "world backend released" not in events
+        else:
+            assert "world backend requested" not in events
+        events.append("destroy finished")
+
+    monkeypatch.setattr(dist, "destroy_process_group", destroy)
+    destroy_worker_process_group()
+    assert events.index("subgroup backend released") > events.index("destroy finished")
+    if world_backend == "gloo":
+        assert events.index("world backend released") > events.index("destroy finished")
+
+
+def test_world_cleanup_handles_real_gloo_subgroups(tmp_path):
+    assert not dist.is_initialized()
+    dist.init_process_group(
+        "gloo", init_method=(tmp_path / "store").as_uri(), rank=0, world_size=1, timeout=timedelta(seconds=10)
+    )
+    subgroup = dist.new_group([0], backend="gloo")
+    cycle = [subgroup]
+    cycle.append(cycle)
+    del subgroup, cycle
+    destroy_worker_process_group()
+    assert not dist.is_initialized()
+
+
 def test_legacy_import_is_same_helper():
     from tests.kit.numerics.scenarios._distributed import destroy_worker_process_group as legacy
 
