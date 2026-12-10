@@ -1,12 +1,14 @@
 import json
 from types import SimpleNamespace
 
+import pytest
 import torch
 from torch import nn
 
 from colossalai.accelerator import get_accelerator
 from tests.kit.numerics import NumericsSpec
 from tests.kit.numerics.acceptance import format_report, run_acceptance
+from tests.kit.numerics.capture import training
 from tests.kit.numerics.scenarios.resume import unsharded_optimizer_reloads
 
 
@@ -61,3 +63,36 @@ def test_acceptance_report():
     assert passed["l2_item"] == "① ⑤" and passed["failures"] == [] and passed["tensors"] > 0
     json.loads(json.dumps(report))
     assert "unsupported" in format_report(report)
+
+
+@pytest.fixture
+def probe_cache():
+    """The float64-matmul probe memoises per device type; keep one test's answer out of the next."""
+    saved = dict(training._FP64_MATMUL)
+    yield training._FP64_MATMUL
+    training._FP64_MATMUL.clear()
+    training._FP64_MATMUL.update(saved)
+
+
+def test_a_float64_truth_falls_back_to_the_cpu_where_the_accelerator_has_no_float64_matmul(probe_cache):
+    # Ascend 910B2 holds float64 tensors but its Cube unit has no float64 matmul.
+    probe_cache["npu"] = False
+    assert training.reference_device(torch.float64, torch.device("npu:0")).type == "cpu"
+
+
+def test_a_float64_truth_stays_on_an_accelerator_that_has_float64_matmul(probe_cache):
+    probe_cache["cuda"] = True
+    assert training.reference_device(torch.float64, torch.device("cuda:0")) == torch.device("cuda:0")
+
+
+def test_the_tested_precision_stays_on_the_accelerator_that_has_no_float64_matmul(probe_cache):
+    # Load-bearing: only the truth may move. If the ref arm moved too, it would no longer run the recipe under
+    # test on the device under test, and independent_impl would be comparing against a different machine.
+    probe_cache["npu"] = False
+    for dtype in (torch.bfloat16, torch.float32, torch.float16, None):
+        assert training.reference_device(dtype, torch.device("npu:0")) == torch.device("npu:0")
+
+
+def test_the_float64_probe_answers_for_the_cpu(probe_cache):
+    probe_cache.pop("cpu", None)
+    assert training._supports_float64_matmul(torch.device("cpu")) is True
