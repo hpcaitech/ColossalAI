@@ -135,6 +135,7 @@ and the counter agreed to +0.00% on both sides, so neither report carries an unv
 
 The repeat spread above is 1.9%, under the 5% at which a report declares the machine unstable and its numbers
 incomparable. It is not reliably that low: the run before it, same command and same commit, came back at 15.2% and
-was flagged, and the two differ by 8% in throughput — other people's jobs come and go on the host between runs. A
+was flagged, and the two are 0.8% apart in throughput — the spread moved by an order of magnitude while the number
+it qualifies barely moved, because other people's jobs come and go on the host between runs. A
 flagged run is not a run to explain away; measure it again. Boards that were busy when you started the search are
 also the reason `--scaling` over 8 boards is the scenario to plan a quiet window around rather than to retry.
