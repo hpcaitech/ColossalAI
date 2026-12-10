@@ -44,16 +44,24 @@ python -m tests.kit.run_npu_ci --devices 1 --output ../results/npu-selected -- t
 Run this on a 910B2 host that has the project training dependencies and the
 CANN environment configured, from a checkout that contains the model tests.
 Set the three environment variables to the pytest files or node IDs that exist
-on that branch; repeat an argument when one model has several test groups.
-`--devices` takes the number of cards this round needs, and `--pool` restricts
-which physical cards may be used.
+on that branch. **Each value is one path**: the launcher checks every selector
+against the checkout, so a space-separated list in a single value is rejected
+before any card is taken. Repeat the argument when a model has several files,
+which is what a backbone with four suites looks like. `--devices` takes the
+number of cards this round needs, and `--pool` restricts which physical cards
+may be used.
 
 ```bash
 python -m tests.kit.run_npu_nightly --output-dir ../results/npu-nightly \
   --lock ../npu-ci.lock --devices 2 --profile core \
-  --qwen3-moe "$QWEN3_MOE_TEST" --qwen3-5 "$QWEN35_DENSE_TEST" \
+  --qwen3-moe tests/test_moe/test_npu_qwen3_moe.py \
+  --qwen3-moe tests/test_moe/test_npu_qwen3_moe_zero1.py \
+  --qwen3-5 "$QWEN35_DENSE_TEST" \
   --qwen3-5-moe "$QWEN35_MOE_TEST"
 ```
+
+Selectors of one backbone all go into a single pytest invocation, so what a
+round runs is that backbone's suites together rather than one file at a time.
 
 Some suites opt in by environment switch rather than by selector alone: they
 call `pytest.skip` unless their own name is set, and a skip looks very much
@@ -70,9 +78,11 @@ testing the model, so set the switch for every suite a selector names.
 TorchDDP MoE suite asserts that the visible device count equals the world size
 it is handed, and the boards are chosen inside the pool lock from whatever is
 idle, so the launcher derives the value from the boards the round actually
-selected. A round holding two boards therefore runs that suite's two-card
-configuration and not its one-card one; cover the other one with a separate
-round that asks for a single board.
+selected. A round holding two boards runs that suite's two-card
+configuration. Its one-card configuration runs in the same round rather than
+needing a second one, because the suites assert `1 <= world <= visible` and a
+single-rank worker uses logical device 0 of the pair; a round of four suites on
+two boards was measured at 23 passed and nothing skipped.
 
 A suite that decides for itself how many boards it was given has to read
 `get_accelerator().device_count()`. The launcher restricts a round to its own
@@ -140,8 +150,12 @@ configuration and carries the same CANN initialization, `PATH`, and three test
 nodes as an interactive run. The example uses the scheduling host's local time
 and starts one round at 00:10 every day.
 
+Each variable may name several files, so the line splits them and repeats the
+argument; a selector flag takes one path per occurrence, and a whole list in one
+value is rejected at argument parsing.
+
 ```cron
-10 0 * * * /bin/bash -c '. /path/to/npu-nightly.env && cd /path/to/colossalai-npu && exec /path/to/train-env/bin/python -B -m tests.kit.run_npu_nightly --output-dir /path/to/results/npu-nightly --lock /path/to/npu-ci.lock --devices 2 --profile core --qwen3-moe "$QWEN3_MOE_TEST" --qwen3-5 "$QWEN35_DENSE_TEST" --qwen3-5-moe "$QWEN35_MOE_TEST"'
+10 0 * * * /bin/bash -c '. /path/to/npu-nightly.env && cd /path/to/colossalai-npu && args=(); for s in $QWEN3_MOE_TEST; do args+=(--qwen3-moe "$s"); done; for s in $QWEN35_DENSE_TEST; do args+=(--qwen3-5 "$s"); done; for s in $QWEN35_MOE_TEST; do args+=(--qwen3-5-moe "$s"); done; exec /path/to/train-env/bin/python -B -m tests.kit.run_npu_nightly --output-dir /path/to/results/npu-nightly --lock /path/to/npu-ci.lock --devices 2 --profile core "${args[@]}"'
 ```
 
 When the official image is already loaded on the host, set
@@ -260,11 +274,12 @@ read-only driver directories. [Ascend container device mounting](https://www.hia
 
 The workflow runs on a private repository only. Under **CI / Ascend 910B** in
 Actions you can dispatch it by hand against your branch, choosing `core` or
-`gdn` and optionally one pytest node. A dispatched run takes **one board**:
-`BOARDS_REQUIRED` is fixed in the workflow's `env` and is not a dispatch input,
-so a selector that needs two or four boards skips or fails on the device count
-rather than running. Raise it on a scratch branch and dispatch that branch when
-a multi-board node has to be checked by hand. When first configuring the runner,
+`gdn` and optionally one pytest node. A dispatched run takes **one board by default** and the `boards`
+input raises it, so a selector that spawns two or four ranks can be dispatched
+directly instead of on a scratch branch with an edited workflow. Ask for as many
+boards as the selector spawns ranks: the suites assert that the visible device
+count equals the world size. A pull request always runs at one board, because
+what it runs is the single-card smoke test. When first configuring the runner,
 export `COLOSSAL_NPU_IMAGE`, `COLOSSAL_NPU_DEVICES`, and `COLOSSAL_NPU_LOCK`
 and use the same launcher to validate the core path.
 
@@ -326,8 +341,10 @@ this can refuse a board somebody is using but cannot know about one somebody is
 about to use. And the pool lock only coordinates the jobs that take it; a
 colleague starting work by hand does not. Choosing inside the lock shortens the
 exposure to about a second and the run releases its boards as soon as it is
-done, but neither removes it. Raising `BOARDS_REQUIRED` or narrowing
-`COLOSSAL_NPU_POOL` is the lever if the host's owner wants more headroom.
+done, but neither removes it. Narrowing `COLOSSAL_NPU_POOL` is the lever if the
+host's owner wants more headroom; the `boards` input moves the other way, so a
+dispatch that asks for more than it needs holds boards somebody else is waiting
+on for the length of the run.
 
 ## Three-layer CI rollout
 
