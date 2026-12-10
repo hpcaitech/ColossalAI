@@ -200,9 +200,7 @@ if __name__ == "__main__":
 @pytest.mark.skipif(not (HAS_TRITON and TRITON_CUDA_SUPPORT), reason="requires triton")
 @pytest.mark.parametrize("use_new_kcache_layout", [False, True])
 @pytest.mark.parametrize("use_alibi_slopes", [False, True])
-def test_flash_decoding_independent_v_cache_strides_and_nan_tail(
-    use_new_kcache_layout, use_alibi_slopes
-):
+def test_flash_decoding_independent_v_cache_strides_and_nan_tail(use_new_kcache_layout, use_alibi_slopes):
     if use_new_kcache_layout and use_alibi_slopes:
         pytest.skip("Alibi kernel does not support new K-cache layout")
 
@@ -222,9 +220,11 @@ def test_flash_decoding_independent_v_cache_strides_and_nan_tail(
     kv_lengths = torch.tensor([19, 23], dtype=torch.int32, device=device)
     max_kv_len = 23
 
-    q = torch.empty(
-        (bsz, q_len, num_attn_heads, HEAD_DIM), dtype=dtype, device=device
-    ).normal_(mean=0.0, std=0.5).transpose(1, 2)
+    q = (
+        torch.empty((bsz, q_len, num_attn_heads, HEAD_DIM), dtype=dtype, device=device)
+        .normal_(mean=0.0, std=0.5)
+        .transpose(1, 2)
+    )
 
     total_tokens = int(kv_lengths.sum().item())
     k_unpad = torch.randn(total_tokens, num_kv_heads, HEAD_DIM, device=device, dtype=dtype)
@@ -238,9 +238,7 @@ def test_flash_decoding_independent_v_cache_strides_and_nan_tail(
 
     if use_alibi_slopes:
         alibi_slopes = get_alibi_slopes(num_attn_heads, device)
-        alibi_mask = generate_alibi_mask(
-            alibi_slopes, num_attn_heads, max_kv_len, device
-        )
+        alibi_mask = generate_alibi_mask(alibi_slopes, num_attn_heads, max_kv_len, device)
         attention_mask = attention_mask + alibi_mask
         attention_mask = attention_mask[:, :, -1:, :]
 
@@ -259,13 +257,11 @@ def test_flash_decoding_independent_v_cache_strides_and_nan_tail(
 
     if use_new_kcache_layout:
         k_cache, v_cache_contiguous, block_tables = generate_caches_and_block_tables_v3(
-            k_unpad, v_unpad, kv_lengths, bsz,
-            max_num_blocks_per_seq, block_size, dtype, device
+            k_unpad, v_unpad, kv_lengths, bsz, max_num_blocks_per_seq, block_size, dtype, device
         )
     else:
         k_cache, v_cache_contiguous, block_tables = generate_caches_and_block_tables_v2(
-            k_unpad, v_unpad, kv_lengths, bsz,
-            max_num_blocks_per_seq, block_size, dtype, device
+            k_unpad, v_unpad, kv_lengths, bsz, max_num_blocks_per_seq, block_size, dtype, device
         )
 
     # Give V-cache independent block, head and token strides.
@@ -301,9 +297,7 @@ def test_flash_decoding_independent_v_cache_strides_and_nan_tail(
 
     kv_max_split_num = (max_kv_len + block_size - 1) // block_size
 
-    output = torch.empty(
-        (bsz, num_attn_heads, HEAD_DIM), dtype=dtype, device=device
-    )
+    output = torch.empty((bsz, num_attn_heads, HEAD_DIM), dtype=dtype, device=device)
     mid_output = torch.empty(
         (bsz, num_attn_heads, kv_max_split_num, HEAD_DIM),
         dtype=torch.float32,
@@ -327,7 +321,7 @@ def test_flash_decoding_independent_v_cache_strides_and_nan_tail(
         mid_output=mid_output,
         mid_output_lse=mid_output_lse,
         alibi_slopes=alibi_slopes,
-        sm_scale=1.0 / (HEAD_DIM ** 0.5),
+        sm_scale=1.0 / (HEAD_DIM**0.5),
         kv_group_num=kv_group_num,
         q_len=q_len,
         use_new_kcache_layout=use_new_kcache_layout,
