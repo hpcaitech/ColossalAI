@@ -29,6 +29,7 @@ from pathlib import Path
 GUARDED = [
     "colossalai/booster/plugin",
     "colossalai/checkpoint_io",
+    "colossalai/multimodal",
 ]
 
 # (pattern, what was found, what to use instead)
