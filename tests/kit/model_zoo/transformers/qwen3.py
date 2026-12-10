@@ -2,6 +2,7 @@ import torch
 import transformers
 
 from tests.kit.benchmark import BenchmarkSpec, HFModel, decoder_flops_per_token
+from tests.kit.numerics import NumericsSpec
 
 from ..registry import ModelAttribute, model_zoo
 
@@ -13,6 +14,31 @@ except ImportError:
     HAS_QWEN3 = False
 
 if HAS_QWEN3:
+    _TINY_VOCAB_SIZE = 128
+
+    def tiny_qwen3():
+        config = Qwen3Config(
+            vocab_size=_TINY_VOCAB_SIZE,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            max_position_embeddings=64,
+            attention_dropout=0.0,
+            attn_implementation="eager",
+            use_cache=False,
+            pad_token_id=0,
+            bos_token_id=1,
+            eos_token_id=2,
+        )
+        return transformers.Qwen3ForCausalLM(config)
+
+    def tiny_qwen3_data(generator=None):
+        input_ids = torch.randint(3, _TINY_VOCAB_SIZE, (1, 8), generator=generator, device="cpu")
+        return {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids), "labels": input_ids.clone()}
+
     # ===============================
     # Register Qwen3
     # ===============================
@@ -149,6 +175,14 @@ if HAS_QWEN3:
     # transformers.Qwen3Model,
     # transformers.Qwen3ForCausalLM,
     # transformers.Qwen3ForSequenceClassification,
+    model_zoo.register(
+        name="transformers_tiny_qwen3_for_causal_lm",
+        model_fn=tiny_qwen3,
+        data_gen_fn=tiny_qwen3_data,
+        output_transform_fn=output_transform_fn,
+        loss_fn=loss_fn_for_causal_lm,
+        model_attribute=ModelAttribute(numerics=NumericsSpec()),
+    )
     model_zoo.register(
         name="transformers_qwen3",
         model_fn=lambda: transformers.Qwen3Model(config),
