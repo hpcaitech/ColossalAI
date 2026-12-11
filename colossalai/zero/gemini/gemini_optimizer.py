@@ -583,7 +583,7 @@ class GeminiOptimizer(OptimizerWrapper):
         self,
         param_id: int,
         state_names: list,
-        device: torch.device = get_accelerator().get_current_device(),
+        device: Optional[torch.device] = None,
         dtype: torch.dtype = torch.float32,
     ) -> torch.Tensor:
         """
@@ -591,6 +591,9 @@ class GeminiOptimizer(OptimizerWrapper):
         """
         if param_id not in self.id_to_fake_params:
             return None
+
+        if device is None:
+            device = get_accelerator().get_current_device()
 
         fake_param = self.id_to_fake_params[param_id]
         param_range = self.param_to_range[fake_param]
