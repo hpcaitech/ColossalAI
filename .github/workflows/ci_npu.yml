@@ -30,6 +30,11 @@ on:
         description: Optional pytest file or node ID from the selected branch
         required: false
         type: string
+      boards:
+        description: How many boards the run needs; a multi-rank selector needs as many ranks as it spawns
+        type: choice
+        options: ["1", "2", "4", "8"]
+        default: "1"
 
 permissions:
   contents: read
@@ -42,9 +47,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # How many boards one run needs. The smoke test is single card; raise this
-  # together with the selector when a multi-rank case is wired up.
-  BOARDS_REQUIRED: "1"
+  # How many boards one run needs. A pull request runs the single-card smoke test,
+  # so it stays at one; a dispatched run says how many its selector spawns. Two
+  # people have had to edit this line on a scratch branch to check a multi-rank
+  # node by hand, which is what the input is for.
+  BOARDS_REQUIRED: ${{ inputs.boards || '1' }}
 
 jobs:
   capacity:
@@ -118,6 +125,19 @@ jobs:
       COLOSSAL_NPU_SECCOMP: ${{ vars.COLOSSAL_NPU_SECCOMP }}
       COLOSSAL_NPU_INIT: ${{ vars.COLOSSAL_NPU_INIT }}
       ASCEND_UB_CAPACITY_BITS: ${{ vars.ASCEND_UB_CAPACITY_BITS }}
+      # The MoE suites under tests/test_moe/ are opt-in: each reads one of these and calls
+      # pytest.skip when it is not exactly "1", so without them a selected MoE suite reports
+      # every case skipped and the launcher cannot tell that from a suite with nothing to run.
+      # The container entry forwards them; it does not invent them, which is why they belong here.
+      COLOSSAL_RUN_MOE_ZERO1_NPU: "1"
+      COLOSSAL_RUN_MOE_ZERO2_NPU: "1"
+      COLOSSAL_MOE_DDP_DEVICE: npu
+      # Deliberately absent, and they must stay absent. The two _CUDA variants make
+      # zero_accelerator() answer "cuda", so those suites would look for CUDA and fail here
+      # instead of skipping. COLOSSAL_MOE_DDP_WORLD_SIZE is derived by the entry from the
+      # boards it actually chose inside the pool lock, and a value from the caller is refused:
+      # the suites assert that the visible device count equals the world size, and boards are
+      # chosen by what is idle at the time.
     steps:
       - uses: actions/checkout@v7
         with:
