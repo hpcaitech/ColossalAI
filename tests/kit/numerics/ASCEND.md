@@ -21,28 +21,26 @@ Be aware of one thing while reading any float64 result on this hardware: `torch_
 silently computed in float32 would be worse than one that raises, because the baseline error it defines would be
 wrong rather than missing. That is why the fallback is a device decision and not a dtype cast.
 
-## Your entry needs a NumericsSpec
+## Your entry does not need a NumericsSpec, but it is sharper with one
+
+`acceptance._spec` is `(attribute.numerics if attribute is not None else None) or NumericsSpec()`, so **any
+model_zoo entry runs** and an entry that declares nothing is judged by the defaults. This is the opposite of the
+benchmark side, where `benchmark/config/model.py:spec_of` raises `<entry> declares no ModelAttribute.benchmark`
+and an entry without a spec cannot run at all. Do not add a `NumericsSpec` merely to get a report.
+
+What a spec buys is a sharper report:
 
 ```python
-ModelAttribute(numerics=NumericsSpec())
+ModelAttribute(numerics=NumericsSpec(routers=Routers(select=is_router, top_k=...)))
 ```
 
-Without it the tool stops with `<entry> has no NumericsSpec`. A spec with no arguments is enough for a dense
-causal LM. Declare `routers=Routers(select=..., top_k=...)` for a MoE entry, so routing is recorded and the
-report can say which experts the first forward used.
+`routers` records which experts the first forward used, `tied_params` keeps tied weights from being counted twice,
+`prepare_fn` freezes submodules that should not train, and `token_loss` is what the `data_parallel_tokens` check
+needs — without it that check is `not_run` for every configuration, which is the `not_run 14` every report on this
+host currently shows.
 
-Check which name actually carries it before running: a family often registers several entries and only one has
-the spec.
-
-```bash
-python - <<'PY'
-from tests.kit.model_zoo import model_zoo
-for name in sorted(model_zoo):
-    attribute = model_zoo[name][4]
-    if attribute is not None and getattr(attribute, "numerics", None) is not None:
-        print(name)
-PY
-```
+Search for `NumericsSpec(`, not for `numerics=`: both `ModelAttribute(numerics=...)` and
+`attributes.numerics = NumericsSpec(...)` are in use, and grepping the keyword form finds only half of them.
 
 ## Running one entry
 
@@ -59,14 +57,29 @@ cards=$(python -c "from tests.kit.npu_devices import choose_cards; print(','.joi
 flock -w 120 "$COLOSSAL_NPU_LOCK" env ASCEND_RT_VISIBLE_DEVICES=$cards python -m tests.kit.numerics.acceptance ...
 ```
 
-Two boards, not one: the `data_parallel` and `data_parallel_tokens` checks need two, and with one board they are
-reported `not_run`, which is partial L2 coverage rather than a pass. A full default run of a tiny dense entry
-over five configurations and all five checks takes about twenty minutes on two boards, and it holds the lock for
-all of it, so run it when the host is quiet or split it by `--configs`.
+`COLOSSAL_NPU_LOCK` is the one lock this host shares between the CI runner, the nightly run and anything run by
+hand — on `BMS-JSMX-20260720-02` it is `/var/tmp/colossalai-npu-ci.lock`. Two schedulers holding two different
+locks is the same as holding none, so take that one and no other. `flock -w 120` queues for two minutes and then
+fails rather than waiting forever: a timeout means the host was busy, not that anything is wrong with your code.
 
-If a configuration pulls in the NPU MoE backend, it needs the FLA image (`gdn`) rather than `core`:
-`colossalai/moe/_npu_combine.py` imports triton at runtime and deliberately offers no fallback. The MoE test
-suites under `tests/test_moe/` are red on `core` for exactly this reason.
+Two boards, not one: the `data_parallel` and `data_parallel_tokens` checks need two, and with one board they are
+reported `not_run`, which is partial L2 coverage rather than a pass.
+
+Budget most of an hour per entry, and remember that the lock is held for all of it. Measured on this host, two
+boards, all checks and all configurations:
+
+| entry | profile | wall clock |
+| --- | --- | --- |
+| `transformers_qwen3_moe_for_causal_lm` | `gdn` | 46 min |
+| `transformers_qwen3_5_for_causal_lm` | `gdn` | 54 min |
+| `transformers_qwen3_5_moe_for_causal_lm` | `gdn` | 52 min |
+
+Run them when the host is quiet, take the lock once per entry rather than once for all three, or split a run by
+`--configs` and `--checks`.
+
+Use the FLA image (`gdn`) rather than `core` for anything that reaches a gated-delta-rule layer or the NPU MoE
+backend. `colossalai/moe/_npu_combine.py` imports triton at runtime and deliberately offers no fallback, which is
+why the MoE suites under `tests/test_moe/` are red on `core`.
 
 ## Read the JSON even when the command exits 0
 
@@ -74,20 +87,54 @@ suites under `tests/test_moe/` are red on `core` for exactly this reason.
 like a clean run from the shell. The four statuses are `passed`, `failed` (including a run that raised),
 `unsupported` (the tool refuses the configuration) and `not_run` (this machine cannot run it).
 
-## Two results you will see on this host that are not yours
+## Results you will see on this host that are not your model's
 
-- **`resume` fails with one differing scalar.** 161 of 162 tensors are bit-identical and `loss/2` differs by about
-  `4.7e-10` under a rule that allows nothing. This reproduces on an unmodified checkout and is not caused by the
-  entry under test.
-- **`data_parallel_tokens` is `not_run` unless the entry declares `NumericsSpec.token_loss`.** It is the check for
-  a loss normalized by valid tokens, so an entry whose loss is not token-weighted has nothing for it to compare.
+### A gated-delta-rule entry loses fifteen cells to `fla`, not to ColossalAI
+
+`TritonAscendBackend.is_available()` returns the global `IS_NPU` rather than looking at the tensor it was handed,
+so `fla` dispatches its Ascend kernel even to the float64 truth arm running on the CPU:
+
+```text
+LLVM ERROR: unsupported datatype for arith::TruncFOp to hfusion
+  fla/ops/gated_delta_rule/chunk.py:283 l2norm_fwd -> fla/modules/norm/triton_ascend/l2norm.py:137
+```
+
+On each `qwen3_5` entry this takes `blank_control` and all fourteen `independent_impl` cells. The float64 fix
+described above **moves this wall, it does not remove it**: on an unpatched checkout the same cells fail on the
+float64 matmul instead. Verified by running the same cell both ways. Do not read such a cell as a numerics
+disagreement — it never produced a number. `FLA_DISABLE_BACKEND_DISPATCH=1` is not a way around it: the generic
+fallback is also Triton, and on this host the active Triton backend is the Ascend one.
+
+### `resume` has two different shapes, and they are not the same problem
+
+- **A couple of scalars, at ULP scale.** On a dense or MoE attention entry, 160 of 162 tensors are bit-identical
+  and only `loss/2` and `loss/3` differ, by about `5e-10` under a rule that allows nothing. This reproduces on an
+  unmodified checkout and is a zero-tolerance convention meeting ordinary reduction-order jitter.
+- **Two hundred tensors, far above ULP scale.** On a gated-delta-rule entry, 208 of 324 can fail, the largest being
+  `param/model.layers.0.linear_attn.A_log` at about `2e-04`. Before reporting a missing checkpoint field, run the
+  same command twice on the same tree: the set of failing tensor *names* repeats exactly while most of the
+  *magnitudes* change, which is nondeterminism rather than a field that was not saved. A missing field gives the
+  same delta every time. These runs are single-board and use no collective communication, so HCCL is not involved.
+
+### `data_parallel_tokens` is `not_run` unless the entry declares `NumericsSpec.token_loss`
+
+It is the check for a loss normalized by valid tokens, so an entry whose loss is not token-weighted has nothing for
+it to compare. That is the entry's gap, not the machine's.
+
+### An fp16 cell can fail here and pass on a GPU
+
+`independent_impl` under `ddp_fp16` and `gemini_fp16` has been seen to fail on a 910B2 while the same entry, same
+checks and same configurations pass on an H20 from the same tree. Before attributing such a cell to your model,
+run the GPU side — the NPU line runs cross-device references on request. State the caveat when you do: the truth
+arm is on the CPU here and on the device there, so the two baselines are not bit-identical.
 
 ## Submitting the report
 
-The team directory is on the shared filesystem, one file per entry per run, named by the day and the commit:
+The team directory is on the shared filesystem, one file per entry per run, named by the day and the commit.
+`NPU` is this hardware's line number, as `benchmark/README.md` lists it:
 
 ```text
-/mnt/beegfs/ColossalAI/shared-results/numerics/<line>/<entry>/<YYYYMMDD>-<commit8>.json
+/mnt/beegfs/ColossalAI/shared-results/numerics/NPU/<entry>/<YYYYMMDD>-<commit8>.json
 ```
 
 Run from a clean, pushed commit; the report records the commit and whether the tree was dirty. Create a new path
