@@ -16,12 +16,6 @@ on:
       - pytest.ini
       - setup.py
   workflow_dispatch:
-    inputs:
-      source_transport:
-        description: Explicit source download mode for this run
-        type: choice
-        options: [git, artifact]
-        default: git
 
 permissions:
   contents: read
@@ -44,7 +38,6 @@ jobs:
     with:
       layer: draft-smoke
       source_sha: ${{ github.sha }}
-      source_transport: ${{ inputs.source_transport || (contains(github.event.pull_request.labels.*.name, 'ci/source-relay') && 'artifact' || 'git') }}
       batches: "4a"
       gpu_pool_variable: COLOSSAL_CI_SMOKE_GPU_POOL
       fast_mode: false
@@ -66,7 +59,6 @@ jobs:
     with:
       layer: layer-2
       source_sha: ${{ github.sha }}
-      source_transport: ${{ inputs.source_transport || (contains(github.event.pull_request.labels.*.name, 'ci/source-relay') && 'artifact' || 'git') }}
       batches: "2 4a 5"
       fast_mode: true
       timeout_minutes: 240

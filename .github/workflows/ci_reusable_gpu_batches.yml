@@ -11,11 +11,6 @@ on:
         description: Exact repository commit to execute
         required: true
         type: string
-      source_transport:
-        description: Source acquisition mode; artifact is an explicit opt-in
-        required: false
-        default: git
-        type: string
       batches:
         description: Space-separated GPU batch identifiers
         required: true
@@ -31,7 +26,7 @@ on:
         default: true
         type: boolean
       timeout_minutes:
-        description: GPU-runner job limit; opted-in source preparation has its own 10-minute limit
+        description: Maximum duration of the complete batch set
         required: false
         default: 240
         type: number
@@ -45,57 +40,11 @@ permissions:
   contents: read
 
 jobs:
-  prepare-source:
-    if: inputs.source_transport == 'artifact'
-    # Keep Git's smart-HTTP transport off the private GPU network. Only Git
-    # objects are relayed; no scripts from the requested checkout run here.
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      artifact_id: ${{ steps.source-artifact.outputs.artifact-id }}
-    env:
-      CI_SOURCE_SHA: ${{ inputs.source_sha }}
-    steps:
-      - name: Validate the pinned source SHA
-        run: '[[ "$CI_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]'
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.source_sha }}
-          fetch-depth: 1
-          persist-credentials: false
-          submodules: false
-          lfs: false
-      - name: Pack the pinned source objects
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$(git rev-parse HEAD)" == "$CI_SOURCE_SHA" ]]
-          mkdir "$RUNNER_TEMP/source-objects"
-          # pack-objects follows the shallow boundary made by checkout. The
-          # original commit/tree/blob IDs remain unchanged, without full history.
-          printf '%s\n' "$CI_SOURCE_SHA" | git -c protocol.allow=never \
-            pack-objects --revs --stdout > "$RUNNER_TEMP/source-objects/source.pack"
-      - uses: actions/upload-artifact@v7
-        id: source-artifact
-        with:
-          name: gpu-source-${{ inputs.layer }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/source-objects/source.pack
-          if-no-files-found: error
-          retention-days: ${{ inputs.artifact_retention_days }}
-          compression-level: 0
-
   run-batches:
-    needs: prepare-source
-    # A failed producer must make this existing GPU check fail, not skip it.
-    # Skipped checks may satisfy branch protection. Cancellation still stops work.
-    if: ${{ always() && !cancelled() }}
     runs-on: colossalai-e1-h20
     timeout-minutes: ${{ inputs.timeout_minutes }}
     env:
       CI_SOURCE_SHA: ${{ inputs.source_sha }}
-      SOURCE_TRANSPORT: ${{ inputs.source_transport }}
-      SOURCE_PREPARE_RESULT: ${{ needs.prepare-source.result }}
-      SOURCE_ARTIFACT_ID: ${{ needs.prepare-source.outputs.artifact_id }}
       COLOSSAL_CI_IMAGE: ${{ vars.COLOSSAL_CI_IMAGE }}
       COLOSSAL_CI_CPUS: ${{ vars.COLOSSAL_CI_CPUS || '8' }}
       COLOSSAL_CI_MEMORY: ${{ vars.COLOSSAL_CI_MEMORY || '64g' }}
@@ -114,16 +63,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          case "${SOURCE_TRANSPORT-git}" in
-            git) ;;
-            artifact)
-              if [[ "${SOURCE_PREPARE_RESULT:-}" != success || ! "${SOURCE_ARTIFACT_ID:-}" =~ ^[1-9][0-9]*$ ]]; then
-                printf 'Source preparation failed or produced no valid artifact ID.\n' >&2
-                exit 1
-              fi
-              ;;
-            *) printf 'Unsupported source transport.\n' >&2; exit 1 ;;
-          esac
           : "${COLOSSAL_CI_IMAGE:?Set COLOSSAL_CI_IMAGE to the validated local sha256:image-ID}"
           [[ "$COLOSSAL_CI_IMAGE" =~ ^(sha256:[0-9a-f]{64}|[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64})$ ]]
           : "${CI_GPU_LOCK:?Set COLOSSAL_GPU_LOCK to the shared CI GPU lock path}"
@@ -159,50 +98,29 @@ jobs:
           docker image inspect --format '{{.Id}}' "$COLOSSAL_CI_IMAGE" \
             | tee "$CI_RESULTS_DIR/image-id.txt"
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: env.SOURCE_TRANSPORT == 'artifact'
-        timeout-minutes: 5
-        with:
-          # Use the producing job's immutable ID, including on a GPU-only rerun.
-          artifact-ids: ${{ needs.prepare-source.outputs.artifact_id }}
-          path: ${{ runner.temp }}/source-objects-${{ github.run_id }}-${{ github.run_attempt }}
-          merge-multiple: true
-          digest-mismatch: error
-
       - name: Fetch and verify the exact source commit
         timeout-minutes: 8
-        env:
-          SOURCE_OBJECT_PACK: ${{ runner.temp }}/source-objects-${{ github.run_id }}-${{ github.run_attempt }}/source.pack
         shell: bash
         run: |
           set -euo pipefail
           [[ "$CI_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
           source_root="$(mktemp -d "$RUNNER_TEMP/colossalai-source.XXXXXX")"
-          # Both modes rebuild an isolated repository and verify the same SHA.
+          # Runner-specific proxies belong in the runner environment. Download
+          # a self-contained checkout without stored credentials or alternates.
           git init --quiet "$source_root/repo"
           git -C "$source_root/repo" config core.autocrlf false
-          case "${SOURCE_TRANSPORT-git}" in
-            git)
-              git -C "$source_root/repo" remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
-              for attempt in 1 2; do
-                if timeout --signal=TERM --kill-after=10s 180s \
-                  git -C "$source_root/repo" -c credential.helper= -c http.extraHeader= \
-                  fetch --depth=1 --no-tags origin "$CI_SOURCE_SHA"; then
-                  break
-                fi
-                [[ "$attempt" == 1 ]] || exit 1
-                printf 'Git fetch failed; retrying the same pinned SHA once.\n' >&2
-              done
-              [[ "$(git -C "$source_root/repo" rev-parse FETCH_HEAD)" == "$CI_SOURCE_SHA" ]]
-              ;;
-            artifact)
-              git -C "$source_root/repo" -c protocol.allow=never index-pack --stdin < "$SOURCE_OBJECT_PACK"
-              [[ "$(git -C "$source_root/repo" cat-file -t "$CI_SOURCE_SHA")" == commit ]]
-              printf '%s\n' "$CI_SOURCE_SHA" > "$source_root/repo/.git/shallow"
-              ;;
-            *) printf 'Unsupported source transport.\n' >&2; exit 1 ;;
-          esac
+          git -C "$source_root/repo" remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          for attempt in 1 2; do
+            if timeout --signal=TERM --kill-after=10s 180s \
+              git -C "$source_root/repo" -c credential.helper= -c http.extraHeader= \
+              fetch --depth=1 --no-tags origin "$CI_SOURCE_SHA"; then
+              break
+            fi
+            [[ "$attempt" == 1 ]] || exit 1
+            printf 'Git fetch failed; retrying the same pinned SHA once.\n' >&2
+          done
+          [[ "$(git -C "$source_root/repo" rev-parse FETCH_HEAD)" == "$CI_SOURCE_SHA" ]]
           git -C "$source_root/repo" -c protocol.allow=never -c core.hooksPath=/dev/null \
             checkout --quiet --detach "$CI_SOURCE_SHA"
           [[ "$(git -C "$source_root/repo" rev-parse HEAD)" == "$CI_SOURCE_SHA" ]]
