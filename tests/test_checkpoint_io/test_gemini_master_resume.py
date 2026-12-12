@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -65,7 +67,20 @@ def _run_gemini_resume(rank, world_size, port, accumulation, shard, steps_before
         master_before = masters(optimizer)
         if steps_before:
             assert any(not torch.equal(p, p.bfloat16().float()) for p in master_before)
-        optimizer_snapshot = optimizer.state_dict(only_rank_0=False)
+        sent_devices = []
+        original_gather = dist.all_gather_object
+
+        def observe_state_transport(output, payload, *args, **kwargs):
+            if isinstance(payload, list) and len(payload) == 3 and torch.is_tensor(payload[0]):
+                sent_devices.append(payload[0].device.type)
+            return original_gather(output, payload, *args, **kwargs)
+
+        with patch.object(dist, "all_gather_object", side_effect=observe_state_transport):
+            optimizer_snapshot = optimizer.state_dict(only_rank_0=False)
+        if world_size > 1:
+            # CUDA tensors in object payloads reconstruct on their serialized
+            # GPU on every receiver, rather than staying on the receiver's rank.
+            assert sent_devices and set(sent_devices) == {"cpu"}, sent_devices
         assert optimizer_snapshot["state"]
         assert all("_colossalai_master_param" in state for state in optimizer_snapshot["state"].values())
         assert all("_colossalai_master_param" not in state for state in optimizer.optim.state.values())
