@@ -99,8 +99,8 @@ Execution path:
 ```text
 layer trigger
     -> reusable GPU workflow
-        -> hosted runner packs the exact shallow Git commit into an Actions artifact
-        -> GPU runner imports that artifact by the producing job's immutable ID
+        -> git mode (default): original pinned Git fetch on the GPU runner
+           OR artifact mode (opt-in): hosted pack -> Actions artifact -> GPU import
         -> verify the preloaded dependency image by immutable image ID
         -> run_gpu_batch.py (host GPU lock + idle-device checks)
             -> container_batch.py (one disposable container per batch)
@@ -108,7 +108,18 @@ layer trigger
                     -> run_colossalai_batch.sh (existing test membership)
 ```
 
-The source relay avoids Git smart-HTTP access from the private GPU network.
+The default `source_transport: git` retains the original two bounded Git fetch
+attempts and verification. Existing Layer 3 and monitor callers omit the input
+and keep that default. Only `source_transport: artifact` runs hosted preparation
+and artifact download; there is no automatic fallback between the two modes.
+
+For a trusted Layer 2 PR, add the `ci/source-relay` label **before** the next
+push/ready/reopen event to opt in. Label changes alone do not start a new run,
+and rerunning an old event does not refresh its label payload. Manual Layer 2
+dispatch has an explicit `git`/`artifact` choice, defaulting to `git`. The label
+does not bypass the existing head-repository/author-association/Draft guards.
+
+The opt-in source relay avoids Git smart-HTTP access from the private GPU network.
 It transfers Git objects, rather than executing a downloaded source script.
 The GPU runner rebuilds a private shallow repository, verifies the requested
 commit, checks object integrity and requires a clean working tree. It receives
@@ -117,6 +128,29 @@ the output of the hosted job in this workflow run, so rerunning only a failed
 GPU job reuses the same producer's source artifact. If the artifact has expired,
 rerun the producer as well. Missing, corrupted or mismatched source fails closed.
 No proxy configuration or host Git configuration is required.
+
+The existing `run-batches` check starts its validation gate even if preparation
+failed; producer failure or an empty/non-numeric artifact ID makes that check
+fail before source execution or GPU allocation. Whole-workflow cancellation
+still stops it. Artifact download has a five-minute limit and digest mismatch
+is an error. A failed artifact verification never silently falls back to Git.
+
+This is a compatible opt-in extension, not a zero-cost equivalence: artifact
+mode adds hosted-runner queue time (preparation has a separate ten-minute cap),
+artifact-service availability/storage/retention, and download time. A failed
+producer still needs a short GPU-runner job slot to report the existing check
+as failed, but acquires no GPUs. Its shallow checkout preserves original object
+IDs and file modes, but has no `origin` or `FETCH_HEAD`; consumers requiring those
+must use Git mode. Even with a conditional step skipped, the Actions runner can
+resolve/download the pinned action during job setup, so the default mode is not
+a claim of identical network dependencies. Public/private runner admission,
+permissions, images, GPU pools/locks and batch/test membership are unchanged.
+
+Rollback of an opted-in PR means removing its label before a fresh PR event,
+or selecting `git` on a new manual run. It does not change the event payload or
+source revision of an already-running/historical run. When reviewing this change,
+distinguish unchanged source/test semantics from the additional service and job
+dependencies; successful relay tests do not establish zero operational impact.
 
 `.github/scripts/ci/run_colossalai_batch.sh` is the source of truth for batch
 membership and per-batch GPU counts. Layer 2 selects the fast core subset;
