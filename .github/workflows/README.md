@@ -146,6 +146,12 @@ resolve/download the pinned action during job setup, so the default mode is not
 a claim of identical network dependencies. Public/private runner admission,
 permissions, images, GPU pools/locks and batch/test membership are unchanged.
 
+Rollback of an opted-in PR means removing its label before a fresh PR event,
+or selecting `git` on a new manual run. It does not change the event payload or
+source revision of an already-running/historical run. When reviewing this change,
+distinguish unchanged source/test semantics from the additional service and job
+dependencies; successful relay tests do not establish zero operational impact.
+
 `.github/scripts/ci/run_colossalai_batch.sh` is the source of truth for batch
 membership and per-batch GPU counts. Layer 2 selects the fast core subset;
 layer 3 selects the full set. Keeping batch definitions in one place prevents
