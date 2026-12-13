@@ -48,7 +48,9 @@ python -m tests.kit.benchmark.run --entry transformers_gemma4_e4b_for_causal_lm 
 Use a fresh output name for each run. For a sequence length search, add `--search seq_len --upper 131072`
 because the context limit is under `text_config`. Use `--search micro_batch` separately at a fixed sequence length.
 The [shared benchmark guide](../../../tests/kit/benchmark/README.md) describes scaling, comparisons and the
-meta-device FLOPs counter used for MFU. CPU offload uses HybridAdam and can require a writable extension cache.
+meta-device cross-check of the MFU formula. The formula counts text projections (including PLE projections),
+the tied output head, and causal attention with each layer's window. It excludes embedding lookups and checkpoint
+recomputation. CPU offload uses HybridAdam and can require a writable extension cache.
 
 ## Tests
 

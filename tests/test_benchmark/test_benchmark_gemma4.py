@@ -1,7 +1,11 @@
+from dataclasses import replace
+
+import pytest
 import torch
 from transformers import Gemma4Config, Gemma4ForConditionalGeneration
 
 from tests.kit.benchmark.config.model import spec_of
+from tests.kit.benchmark.metrics.compute import counted_flops_per_token
 from tests.kit.model_zoo.transformers.gemma4 import tiny_gemma4_config
 
 
@@ -27,3 +31,20 @@ def test_e4b_text_benchmark():
     loss.backward()
     assert model.model.language_model.embed_tokens_per_layer.weight.grad is not None
     assert model.extra_branch.weight.grad is None
+
+
+def tiny_conditional():
+    config = Gemma4Config(text_config=tiny_gemma4_config("e4b").to_dict(), attn_implementation="sdpa")
+    return Gemma4ForConditionalGeneration(config)
+
+
+@pytest.mark.parametrize("length, batch_size", [(4, 1), (16, 2)])
+def test_e4b_flops(length, batch_size):
+    spec = replace(spec_of("transformers_gemma4_e4b_for_causal_lm"), models={"tiny": tiny_conditional})
+    model = spec.build("tiny")
+    expected = spec.flops_fn(model, length)
+    # The automatic counter also sees the two no-grad RoPE outer products. Position IDs
+    # are shared across the batch, so this overhead is not part of the per-token formula.
+    rotary = model.model.language_model.rotary_emb
+    rope = 2 * (rotary.sliding_attention_inv_freq.numel() + rotary.full_attention_inv_freq.numel())
+    assert counted_flops_per_token(spec, "tiny", length, batch_size) == expected + rope / batch_size

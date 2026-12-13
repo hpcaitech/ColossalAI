@@ -156,6 +156,24 @@ def e4b_text_batch(model, micro_batch, seq_len, generator):
     return {"input_ids": ids, "labels": ids.clone()}
 
 
+def e4b_flops_per_token(model, seq_len):
+    """Training matmuls for the dense text path, excluding checkpoint recomputation."""
+    text = model.model.language_model
+    # Each linear is applied once per token. This includes PLE projections but not lookup tables;
+    # KV-sharing layers omit their K/V linears. The tied output projection is applied once.
+    weights = sum(m.weight.numel() for m in text.modules() if isinstance(m, torch.nn.Linear))
+    weights += model.lm_head.weight.numel()
+    # QK and AV, forward and backward. Average causal keys per query follow the benchmark's
+    # triangular approximation, capped by each local layer's sliding window.
+    attention = 0
+    for layer in text.layers:
+        attn = layer.self_attn
+        window = min(seq_len, attn.sliding_window or seq_len)
+        keys = window * (1 - window / (2 * seq_len))
+        attention += 12 * attn.q_proj.out_features * keys
+    return 6 * weights + attention
+
+
 E4B_BENCHMARK = BenchmarkSpec(
     models={
         "e4b": HFModel(
@@ -168,6 +186,7 @@ E4B_BENCHMARK = BenchmarkSpec(
     seq_len=512,
     prepare_fn=prepare_e4b,
     batch_fn=e4b_text_batch,
+    flops_fn=e4b_flops_per_token,
 )
 
 
