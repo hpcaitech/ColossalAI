@@ -38,7 +38,13 @@ class PipelineStageManager:
         self.next_rank: Optional[Tuple[int, ...]] = None
         self.p2p_groups: Dict[Tuple[int, ...], ProcessGroup] = {}
         if num_layers_per_stage is not None:
-            assert len(num_layers_per_stage) == self.num_stages
+            # one entry per (model chunk, stage), the layout get_stage_index() reads
+            expected_len = self.num_stages * num_model_chunks
+            if len(num_layers_per_stage) != expected_len:
+                raise ValueError(
+                    f"num_layers_per_stage must have num_stages * num_model_chunks = {expected_len} entries, "
+                    f"got {len(num_layers_per_stage)}"
+                )
         self.num_layers_per_stage = num_layers_per_stage
 
         # init prev and next coord
