@@ -86,11 +86,15 @@ class StaticPlacementPolicy(PlacementPolicy):
     def setup_grads_device(
         self, params: List[torch.Tensor], grads_device_map: Dict[torch.Tensor, torch.device]
     ) -> None:
-        total_chunk_mem = sum(self.chunk_manager.get_chunk(p).chunk_mem for p in params)
+        # Deduplicate chunks in parameter registration order: a chunk holding
+        # several parameters must contribute its memory only once, and the
+        # iteration order must be identical on every rank (set order depends
+        # on the process-local id() hash of Chunk).
+        chunks = list(dict.fromkeys(self.chunk_manager.get_chunk(p) for p in params))
+        total_chunk_mem = sum(chunk.chunk_mem for chunk in chunks)
 
         offload_optim_chunk_mem = total_chunk_mem * self.offload_optim_frac
         offloaded_optim_chunk_mem = 0
-        chunks = set(self.chunk_manager.get_chunk(p) for p in params)
         for chunk in chunks:
             params = chunk.get_tensors()
             # init offload optim settings
