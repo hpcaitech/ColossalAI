@@ -135,10 +135,13 @@ def verify_transformers_peft():
 def verify_diffusers_pipelines():
     """Resolve lazy pipeline imports used by ColossalAI, without downloading models."""
     import diffusers
+    import torch
 
     pipelines = ("DiffusionPipeline", "PixArtAlphaPipeline", "StableDiffusion3Pipeline")
     for name in pipelines:
         assert issubclass(getattr(diffusers, name), diffusers.DiffusionPipeline)
+    # H3 training loads the backbone directly, outside a DiffusionPipeline.
+    assert issubclass(diffusers.MiniMaxH3Transformer3DModel, torch.nn.Module)
     return list(pipelines)
 
 
