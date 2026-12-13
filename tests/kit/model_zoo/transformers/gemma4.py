@@ -1,10 +1,11 @@
-"""Structural Gemma 4 tiny models: dense PLE/shared KV and 26B-A4B replicated shared experts."""
+"""Gemma 4 tiny structural models and the full-size E4B text training benchmark."""
 
 from functools import partial
 
 import torch
 import torch.nn.functional as F
 
+from tests.kit.benchmark import BenchmarkSpec, HFModel
 from tests.kit.numerics import NumericsSpec, TokenLoss
 from tests.kit.numerics.spec import Routers
 
@@ -140,6 +141,36 @@ def gemma4_loss(output):
     return output["loss"]
 
 
+def prepare_e4b(model):
+    from examples.language.gemma4.train import freeze_non_text
+
+    freeze_non_text(model)
+    model.config.text_config.use_cache = False
+
+
+def e4b_text_batch(model, micro_batch, seq_len, generator):
+    # Stay below the first multimodal marker in the pinned checkpoint and exclude padding (0).
+    config = model.config
+    high = min(config.text_config.vocab_size, config.boi_token_id)
+    ids = torch.randint(1, high, (micro_batch, seq_len), generator=generator)
+    return {"input_ids": ids, "labels": ids.clone()}
+
+
+E4B_BENCHMARK = BenchmarkSpec(
+    models={
+        "e4b": HFModel(
+            repo="google/gemma-4-E4B",
+            revision="411aa17b749aa952df1359d2dcea73917a544d9a",
+            model_class="transformers.Gemma4ForConditionalGeneration",
+            config_overrides={"attn_implementation": "sdpa"},
+        )
+    },
+    seq_len=512,
+    prepare_fn=prepare_e4b,
+    batch_fn=e4b_text_batch,
+)
+
+
 if Gemma4ForCausalLM is not None:
     model_zoo.register(
         "transformers_gemma4_26b_a4b_for_causal_lm",
@@ -170,6 +201,7 @@ if Gemma4ForCausalLM is not None:
             gemma4_loss,
             ModelAttribute(
                 has_control_flow=True,
+                benchmark=E4B_BENCHMARK if variant == "e4b" else None,
                 numerics=NumericsSpec(
                     prepare_fn=gemma4_numerics_prepare,
                     token_loss=TokenLoss(loss=gemma4_summed_token_loss, count=gemma4_valid_tokens),
