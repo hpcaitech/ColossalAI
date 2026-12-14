@@ -129,6 +129,14 @@ def main():
             with (output / "metrics.jsonl").open("a") as stream:
                 print(json.dumps(record), file=stream)
     if args.export:
+        # Capture every vocabulary logit for a fixed held-out prefix before gathering weights.
+        model.eval()
+        with torch.no_grad():
+            ids = torch.tensor([samples[valid[0]][0][:64]], device=device)
+            logits = model(input_ids=ids, use_cache=False).logits
+            if rank == 0:
+                torch.save({"ids": ids.cpu(), "logits": logits.cpu()}, output / "probe.pt")
+            del logits
         export(model, booster, tokenizer, output / "model")
     dist.destroy_process_group()
 
