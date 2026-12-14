@@ -5,8 +5,9 @@ import pytest
 import torch
 import transformers
 
+import colossalai
 from colossalai.accelerator import get_accelerator
-from colossalai.testing import rerun_if_address_is_in_use
+from colossalai.testing import rerun_if_address_is_in_use, spawn
 from tests.kit.benchmark import BenchmarkSpec
 from tests.kit.benchmark.config.model import RANDOM, spec_of
 from tests.kit.benchmark.config.setup import Setup
@@ -153,6 +154,39 @@ def test_fsdp2_baseline_trains_and_compares():
     memory = baseline["memory_bytes"]
     assert 0 < memory["allocated_peak"] <= memory["reserved_peak"]
     assert compared["ratios"]["throughput_ratio"] > 0
+
+
+def _fsdp2_shards_block_by_block(rank, world_size, port):
+    import torch.distributed as dist
+
+    from tests.kit.benchmark.config.plugins import fsdp2_bf16
+
+    colossalai.launch(rank=rank, world_size=world_size, host="localhost", port=port)
+    try:
+        accelerator = get_accelerator()
+        config = transformers.LlamaConfig(
+            vocab_size=128,
+            hidden_size=256,
+            intermediate_size=1024,
+            num_hidden_layers=12,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+        )
+        model = transformers.LlamaForCausalLM(config)
+        whole = sum(p.numel() * p.element_size() for p in model.parameters())
+        accelerator.reset_peak_memory_stats()
+        fsdp2_bf16(model, accelerator.get_current_device())
+        # each device holds its half of the shards and, while sharding it, one whole block (1/12 of the model); moving
+        # the whole model first, as the baseline used to, needs all of it on every device
+        assert accelerator.max_memory_allocated() < 0.75 * whole
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(_devices() < 2, reason="needs two devices")
+@rerun_if_address_is_in_use()
+def test_fsdp2_baseline_never_holds_the_whole_model_on_a_device():
+    spawn(_fsdp2_shards_block_by_block, 2)
 
 
 def test_benchmark_only_entries_and_the_moe_formula():
