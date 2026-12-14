@@ -22,6 +22,48 @@ import torch
 from torch.utils.flop_counter import FlopCounterMode, flop_registry
 
 
+class _GlobalOnlyTracker:
+    """The tracker protocol used by Torch 2.5 and 2.13, without module or autograd hooks."""
+
+    def __init__(self):
+        self.parents = {"Global"}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+    def __getattr__(self, name):
+        # Fail if another runtime needs more tracker state; never return a partial count.
+        raise RuntimeError(f"torch {torch.__version__} FlopCounterMode requires unsupported tracker attribute {name!r}")
+
+
+def _global_flop_counter(custom_mapping: Mapping[Any, Callable[..., int]]) -> FlopCounterMode:
+    """Keep Torch's dispatch/formulas and Global/operator counts, without module attribution.
+
+    ``mod_tracker`` is an internal Torch protocol. Validate it explicitly instead of falling back to hooks or
+    reduced FLOP coverage when an installed runtime does not support this adapter.
+    """
+    counter = _FlopCounter(display=False, custom_mapping=custom_mapping)
+    try:
+        tracker = counter.mod_tracker
+        if (
+            "Global" not in tracker.parents
+            or not callable(tracker.__enter__)
+            or not callable(tracker.__exit__)
+            or not callable(counter._count_flops)
+            or not callable(counter.get_total_flops)
+        ):
+            raise TypeError("missing Global tracker protocol")
+        counter.mod_tracker = _GlobalOnlyTracker()
+    except (AttributeError, TypeError) as error:
+        raise RuntimeError(
+            f"torch {torch.__version__} FlopCounterMode does not support benchmark Global FLOP counting"
+        ) from error
+    return counter
+
+
 def attended_pairs(q_len: int, kv_len: int, causal: bool, window: Optional[int] = None) -> float:
     """Query-key pairs an attention computes: all of them; half for a causal mask; for a causal sliding window of
     ``window`` keys, ``q_len · window − window² / 2`` (the first ``window`` queries see fewer keys), which is half of
@@ -323,9 +365,7 @@ def builtin_flop_formulas() -> Dict[Any, Callable[..., int]]:
 
 def count_on_device(run_step: Callable[[], Any], flop_formulas: Mapping[Any, Callable[..., int]]) -> Tuple[int, int]:
     """The FLOPs ``run_step()`` runs on this rank, and the attention calls whose masks were not looked at."""
-    counter = _FlopCounter(
-        display=False, custom_mapping={**_KERNEL_ATTENTION, **builtin_flop_formulas(), **flop_formulas}
-    )
+    counter = _global_flop_counter({**_KERNEL_ATTENTION, **builtin_flop_formulas(), **flop_formulas})
     attention = AttentionCounter(compute=True, counter=counter)
     with counter, attention.patched():
         run_step()

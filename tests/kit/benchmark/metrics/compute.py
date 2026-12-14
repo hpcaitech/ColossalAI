@@ -51,10 +51,9 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import torch
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.utils.flop_counter import FlopCounterMode
 
 # the counter itself is the runner's, which also counts on the devices
-from ..runner.counting import AttentionCounter, builtin_flop_formulas
+from ..runner.counting import AttentionCounter, _global_flop_counter, builtin_flop_formulas
 from .time import data_parallel_replicas
 
 # a formula and the counted FLOPs that differ by more than this disagree about the model: one of them is wrong
@@ -160,7 +159,7 @@ def count_flops(spec, size: str, seq_len: int, micro_batch: int, recompute: bool
             batch = spec.batch_fn(model, micro_batch, seq_len, torch.Generator().manual_seed(0))
         tokens = spec.tokens_fn(batch)
         batch = {k: v.to("meta") if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
-        counter = FlopCounterMode(display=False, custom_mapping={**builtin_flop_formulas(), **spec.flop_formulas})
+        counter = _global_flop_counter({**builtin_flop_formulas(), **spec.flop_formulas})
         attention = AttentionCounter()
         with counter, attention.patched():
             spec.loss_fn(model, batch).backward()

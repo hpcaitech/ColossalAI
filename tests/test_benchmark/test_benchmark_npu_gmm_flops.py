@@ -103,6 +103,7 @@ def test_absent_npu_operator_keeps_cpu_counting_usable(monkeypatch):
     x, weight = torch.randn(7, 5), torch.randn(5, 11)
     assert counting.count_on_device(lambda: x @ weight, {}) == (770, 0)
 
+
 def test_lazy_discovery_keeps_transformers_fallback_alongside_native_formulas(monkeypatch):
     fallback = torch.ops.benchmark_npu_gmm_test.grouped_mm
     monkeypatch.setattr(torch.ops, "transformers", SimpleNamespace(grouped_mm_fallback=fallback))
