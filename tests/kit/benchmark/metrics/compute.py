@@ -46,7 +46,7 @@ report says, rather than a guessed one.
 """
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
 from torch import nn
@@ -55,6 +55,7 @@ from torch.utils.flop_counter import FlopCounterMode
 
 # the counter itself is the runner's, which also counts on the devices
 from ..runner.counting import AttentionCounter, builtin_flop_formulas
+from .time import data_parallel_replicas
 
 # a formula and the counted FLOPs that differ by more than this disagree about the model: one of them is wrong
 FLOPS_MISMATCH_LIMIT = 0.05
@@ -62,6 +63,26 @@ FLOPS_MISMATCH_LIMIT = 0.05
 FORMULA, COUNTED = "formula", "counted"
 # where the count ran: on the meta device before measuring, or on the devices in one extra step of the measurement
 META, DEVICE = "meta", "device"
+
+
+def aggregate_device_count(ranks: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Executed FLOPs across physical ranks, per logical token trained by the DP replicas.
+
+    A TP rank counts only its local work, so sum its FLOPs with its partners before dividing by their shared batch.
+    Replicated work (for example the router) remains in this hardware count, rather than being hidden as ideal model
+    FLOPs. Legacy DP records still contribute one independent batch per rank.
+    """
+    replicas = data_parallel_replicas(ranks)
+    counts = [rank.get("device_count") for rank in ranks]
+    if any(not isinstance(count, dict) or not {"per_token", "unseen_masks"}.issubset(count) for count in counts):
+        raise ValueError("every rank needs a device FLOPs count before aggregation")
+    tokens = sum(replica[0]["tokens"] for replica in replicas)
+    if tokens <= 0:
+        raise ValueError("device FLOPs counts require positive logical token counts")
+    return {
+        "per_token": sum(rank["device_count"]["per_token"] * rank["tokens"] for rank in ranks) / tokens,
+        "unseen_masks": max(count["unseen_masks"] for count in counts),
+    }
 
 
 def decoder_flops_per_token(model: nn.Module, seq_len: int) -> float:

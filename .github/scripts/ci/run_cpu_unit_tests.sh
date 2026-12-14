@@ -20,6 +20,11 @@ TESTS=(
     tests/test_diffusion/test_objective.py
     tests/test_diffusion/test_categorical.py
     tests/test_infer/test_async_engine/test_request_tracer.py
+    tests/test_benchmark/test_benchmark_compare.py
+    tests/test_benchmark/test_benchmark_core.py
+    tests/test_benchmark/test_benchmark_search.py
+    tests/test_benchmark/test_benchmark_scaling.py
+    tests/test_benchmark/test_benchmark_tp_metrics.py
     tests/test_lazy/test_chatglm_cpu.py
     tests/test_moe/test_ep_moe_layer_cpu.py
     tests/test_numerics/test_numerics_acceptance.py
