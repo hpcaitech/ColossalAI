@@ -13,6 +13,9 @@ COLOSSAL_SHARD="${COLOSSAL_SHARD:-1/1}"
 TESTS=(
     .github/workflows/scripts/example_checks/test_run_test_ci.py
     docker/torch213/test_verify_image.py
+    tests/test_benchmark/test_benchmark_failure_phase.py
+    tests/test_benchmark/test_benchmark_npu_runtime_metadata.py
+    tests/test_benchmark/test_benchmark_trace_evidence.py
     tests/test_booster/test_plugin/test_qwen3_l1.py
     tests/test_booster/test_plugin/test_gemini_plugin_pin_memory_cpu.py
     tests/test_checkpoint_io/test_optimizer_safetensors_v2.py

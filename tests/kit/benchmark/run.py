@@ -66,6 +66,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--gradient-checkpointing", action="store_true")
     parser.add_argument("--warmup-steps", type=int, default=defaults["warmup_steps"])
     parser.add_argument("--timed-steps", type=int, default=defaults["timed_steps"])
+    parser.add_argument(
+        "--profile-steps", type=int, default=defaults["profile_steps"], help="additional profiled steps after timing"
+    )
     parser.add_argument("--repeats", type=int, default=DEFAULT_REPEATS)
     parser.add_argument("--out", help="JSON report; defaults to <entry>-<size>-<config>-<date>-<commit>.json")
     scenario = parser.add_mutually_exclusive_group()
@@ -117,6 +120,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         gradient_checkpointing=args.gradient_checkpointing,
         warmup_steps=args.warmup_steps,
         timed_steps=args.timed_steps,
+        profile_steps=args.profile_steps,
     )
     if setup.weights == PRETRAINED and not spec.has_pretrained(setup.size):
         parser.error(f"{args.entry} {setup.size} declares no published weights; add --weights {RANDOM}")

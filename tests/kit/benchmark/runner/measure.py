@@ -27,6 +27,7 @@ import resource
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from functools import partial
 from typing import Any, Dict, List, Optional
@@ -55,6 +56,28 @@ HOST_OUT_OF_MEMORY = "host_out_of_memory"
 # what CUDA (torch.OutOfMemoryError) and Ascend ("NPU out of memory") raise when an allocation fails
 _OUT_OF_MEMORY = re.compile(r"OutOfMemoryError|out of memory", re.IGNORECASE)
 
+_FAILURE_PHASE = re.compile(r"Benchmark failure phase: (setup|training|profiling|flops_counting)\b")
+
+
+@contextmanager
+def _failure_phase(phase):
+    """Label failures without changing a successful step or hiding the original traceback."""
+    try:
+        yield
+    except Exception as exc:
+        # The outer setup context must keep a more specific training/profiling/counting phase.
+        if getattr(exc, "_benchmark_failure_phase", None) is None:
+            note = f"Benchmark failure phase: {phase}"
+            if callable(getattr(exc, "add_note", None)):
+                exc.add_note(note)
+                exc._benchmark_failure_phase = phase
+            else:
+                # Python 3.10 has no exception notes; an explicit cause keeps its complete traceback.
+                error = RuntimeError(note)
+                error._benchmark_failure_phase = phase
+                raise error from exc
+        raise
+
 
 def measure(setup: Setup, spec: Optional[BenchmarkSpec] = None) -> Dict[str, Any]:
     """Run ``setup`` once on ``setup.devices`` fresh processes and return its record. Call from a process that has
@@ -73,7 +96,10 @@ def measure(setup: Setup, spec: Optional[BenchmarkSpec] = None) -> Dict[str, Any
     - ``timeline``: ``timeline.spans_from_trace`` of the profiled steps, or None;
     - ``device_count``: with ``BenchmarkSpec.count_on_device``, the FLOPs per token counted in one extra step on the
       device and the attention calls whose masks were not looked at (``counting.count_on_device``), else None;
-    - ``device_used_at_start``: bytes of the device in use before the model was built, by any process."""
+    - ``device_used_at_start``: bytes of the device in use before the model was built, by any process.
+
+    Device OOM records retain the spawned traceback in ``error`` and a ``failure_phase`` when available;
+    ``reason`` remains the short summary used by existing callers."""
     with tempfile.TemporaryDirectory() as directory:
         path = os.path.join(directory, "record.json")
         try:
@@ -81,7 +107,15 @@ def measure(setup: Setup, spec: Optional[BenchmarkSpec] = None) -> Dict[str, Any
         except ProcessRaisedException as exc:
             if not _OUT_OF_MEMORY.search(str(exc)):
                 raise
-            return {"status": DEVICE_OUT_OF_MEMORY, "reason": "out of device memory", "setup": asdict(setup)}
+            error = str(exc)
+            phase = _FAILURE_PHASE.search(error)
+            return {
+                "status": DEVICE_OUT_OF_MEMORY,
+                "reason": "out of device memory",
+                "failure_phase": phase.group(1) if phase else None,
+                "error": error,
+                "setup": asdict(setup),
+            }
         except ProcessExitedException as exc:
             # killed by a signal: the host ran out of memory (an offloading plugin) and the kernel stopped it
             return {"status": HOST_OUT_OF_MEMORY, "reason": f"process exited ({exc})", "setup": asdict(setup)}
@@ -117,6 +151,7 @@ def _worker(rank, world_size, port, setup, spec, path):
                 )
 
 
+@_failure_phase("setup")
 def _train(spec: BenchmarkSpec, setup: Setup) -> Dict[str, Any]:
     """This rank's raw record of ``setup``. Collective: all ranks must call it."""
     accelerator = get_accelerator()
@@ -184,19 +219,24 @@ def _train(spec: BenchmarkSpec, setup: Setup) -> Dict[str, Any]:
         forward_backward_s.append(backward_end - start)
         losses.append(loss.detach().float().item())
 
-    for step in range(setup.warmup_steps + setup.timed_steps):
-        train_step(step)
+    with _failure_phase("training"):
+        for step in range(setup.warmup_steps + setup.timed_steps):
+            train_step(step)
     memory = _memory(accelerator, setup_allocated) if not on_cpu else {}
     memory["host_rss_peak"] = _host_rss_peak()
     spans = None
     if setup.profile_steps:
         first = setup.warmup_steps + setup.timed_steps
-        spans = timeline.profile(accelerator.name, lambda: [train_step(first + i) for i in range(setup.profile_steps)])
+        with _failure_phase("profiling"):
+            spans = timeline.profile(
+                accelerator.name, lambda: [train_step(first + i) for i in range(setup.profile_steps)]
+            )
     device_count = None
     if spec.count_on_device:
         # one more step, untimed and after everything else: counting slows it down
         last = setup.warmup_steps + setup.timed_steps + setup.profile_steps
-        flops, unseen = count_on_device(lambda: train_step(last), spec.flop_formulas)
+        with _failure_phase("flops_counting"):
+            flops, unseen = count_on_device(lambda: train_step(last), spec.flop_formulas)
         device_count = {"per_token": flops / tokens, "unseen_masks": unseen}
     timed = slice(setup.warmup_steps, setup.warmup_steps + setup.timed_steps)
     return {
@@ -241,7 +281,12 @@ class NotCompleted(RuntimeError):
     """A run that ran out of device or host memory, which has no metrics."""
 
     def __init__(self, record: Dict[str, Any]):
-        super().__init__(f"{record['setup']} did not complete: {record['reason']}")
+        detail = record["reason"]
+        if record.get("failure_phase"):
+            detail += f" (phase: {record['failure_phase']})"
+        if record.get("error"):
+            detail += f"\n{record['error']}"
+        super().__init__(f"{record['setup']} did not complete: {detail}")
         self.record = record
 
 
