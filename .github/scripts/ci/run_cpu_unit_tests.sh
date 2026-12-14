@@ -43,6 +43,7 @@ TESTS=(
     tests/test_zero/test_gemini/test_composite_param_op.py::test_run_module_as_param_op_restores_parameters_on_error
     tests/test_zero/test_gemini/test_composite_param_op.py::test_enable_restore_hf_experts_skips_plain_module
     tests/test_zero/test_gemini/test_composite_param_op.py::test_hf_experts_implementation_round_trip_and_config_save
+    tests/test_zero/test_gemini/test_placement_policy_cpu.py
 )
 
 if [[ ! -d "${REPO}/tests" ]]; then

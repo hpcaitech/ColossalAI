@@ -109,6 +109,7 @@ case "${BATCH}" in
             tests/test_zero/test_gemini/test_composite_param_op.py::test_run_module_as_param_op_restores_parameters_on_error
             tests/test_zero/test_gemini/test_composite_param_op.py::test_enable_restore_hf_experts_skips_plain_module
             tests/test_zero/test_gemini/test_composite_param_op.py::test_hf_experts_implementation_round_trip_and_config_save
+            tests/test_zero/test_gemini/test_placement_policy_cpu.py
         )
         ;;
     2|02)
@@ -226,6 +227,7 @@ case "${BATCH}" in
             tests/test_checkpoint_io/test_low_level_zero_master_resume.py
             tests/test_checkpoint_io/test_gemini_master_resume.py
             tests/test_zero/test_gemini/test_grad_accum_reduction.py
+            tests/test_zero/test_gemini/test_static_placement_policy.py
             tests/test_zero/test_gemini/test_tied_accumulation_resume.py
             tests/test_lora/test_lora.py
             tests/test_numerics
@@ -298,6 +300,8 @@ case "${BATCH}" in
             --ignore=tests/test_checkpoint_io/test_low_level_zero_master_resume.py
             --ignore=tests/test_checkpoint_io/test_gemini_master_resume.py
             --ignore=tests/test_zero/test_gemini/test_grad_accum_reduction.py
+            --ignore=tests/test_zero/test_gemini/test_placement_policy_cpu.py
+            --ignore=tests/test_zero/test_gemini/test_static_placement_policy.py
             --ignore=tests/test_zero/test_gemini/test_tied_accumulation_resume.py
             --ignore=tests/test_optimizer/test_lr_scheduler.py
             --ignore=tests/test_optimizer/test_adam_kernel.py
