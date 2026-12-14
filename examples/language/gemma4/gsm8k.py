@@ -42,3 +42,15 @@ def final_answer(text):
 def loss_weight(valid_tokens, global_tokens, world_size):
     # Each local loss is a mean. Both backends average gradients across ranks.
     return valid_tokens * world_size / global_tokens
+
+
+def prompt_batches(tokenizer, data, batch_size, rank, world):
+    """Shard without duplicating the last examples, then left-pad each decoder batch."""
+    prompts = [(i, prompt_ids(tokenizer, data[i]["question"])) for i in range(rank, len(data), world)]
+    prompts.sort(key=lambda pair: len(pair[1]))
+    for start in range(0, len(prompts), batch_size):
+        group = prompts[start : start + batch_size]
+        width = len(group[-1][1])
+        ids = [[tokenizer.pad_token_id] * (width - len(p)) + p for _, p in group]
+        masks = [[0] * (width - len(p)) + [1] * len(p) for _, p in group]
+        yield [i for i, _ in group], ids, masks

@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from examples.language.gemma4.gsm8k import encode, final_answer, loss_weight, split_indices
+from examples.language.gemma4.gsm8k import encode, final_answer, loss_weight, prompt_batches, prompt_ids, split_indices
 
 
 def test_split_and_answer_mask():
@@ -40,3 +40,23 @@ def test_scoring():
     assert final_answer("#### 1,2") is None
     assert final_answer("answer 42") is None
     assert final_answer("#### 42 extra") is None
+
+
+def test_prompt_shards():
+    class Tokenizer:
+        bos_token_id, pad_token_id = 2, 0
+
+        def encode(self, text, add_special_tokens):
+            return list(text.encode())
+
+    tok = Tokenizer()
+    data = [dict(question="q" * (17 - i)) for i in range(17)]
+    seen = []
+    for rank in range(4):
+        for indices, ids, masks in prompt_batches(tok, data, 3, rank, 4):
+            assert len(set(map(len, ids))) == 1
+            for i, tokens, mask in zip(indices, ids, masks, strict=True):
+                assert mask == sorted(mask)
+                assert [x for x, m in zip(tokens, mask) if m] == prompt_ids(tok, data[i]["question"])
+                seen.append(i)
+    assert sorted(seen) == list(range(len(data)))
