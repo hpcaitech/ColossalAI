@@ -125,6 +125,27 @@ def render_markdown(report: Dict[str, Any]) -> str:
         f"peak reserved memory {_gib(memory.get('reserved_peak'))}. Commit {commit}.",
         "",
     ]
+    path = measurement["runs"][0]["ranks"][0].get("moe_path")
+    if path:
+        components = sorted(
+            {
+                f"{layer['backend']}: {layer['dispatcher']} / {layer['experts']} / {layer['combine']}"
+                for layer in path["layers"]
+            }
+        )
+        lines += [
+            "## Measured MoE path",
+            "",
+            "| Item | Value |",
+            "| --- | --- |",
+            f"| Plugin / optimizer | {path['plugin']} / {path['optimizer']} |",
+            f"| Topology | TP={path['tp_size']} / DP={path['dp_size']} / EP={path['ep_size']} |",
+            f"| ZeRO / CPU offload | {path['stage']} / {path['cpu_offload']} |",
+            f"| Shared expert components | {'; '.join(components)} |",
+            "",
+            "NPU phase counters in the raw ranks are host dispatch witnesses; device kernel evidence requires the device timeline.",
+            "",
+        ]
     search = report.get("search")
     if search is not None:
         lines[-1:-1] = [f"Maximum {SEARCH_NAMES[search['field']]} {_on(summary['devices'])}: **{search['max']}**."]
@@ -141,7 +162,7 @@ def render_markdown(report: Dict[str, Any]) -> str:
         f"| Plugin and precision | {setup['config']} |",
         f"| Optimizer | {summary['optimizer']} |",
         f"| Devices | {devices} |",
-        f"| Sequence length × micro-batch per device | {setup['seq_len']} × {setup['micro_batch']} |",
+        f"| Sequence length × micro-batch per DP replica | {setup['seq_len']} × {setup['micro_batch']} |",
         f"| Gradient checkpointing | {'on (non-reentrant)' if setup['gradient_checkpointing'] else 'off'} |",
         f"| Steps | {setup['warmup_steps']} warmup + {setup['timed_steps']} timed, "
         f"{len(measurement['runs'])} repeats in fresh processes |",
@@ -265,7 +286,8 @@ def _scaling_section(scaling: Optional[Dict[str, Any]], profiled: int) -> List[s
         return lines + ["Not measured by this report.", ""]
     points = scaling["curve"]
     lines += [
-        f"Weak scaling: every device keeps the micro-batch and sequence length. Efficiency is the throughput per device "
+        f"Weak scaling at fixed TP: every DP replica keeps the micro-batch and sequence length. "
+        f"Efficiency is the throughput per device "
         f"against {points[0]['devices']} device(s). Communication is the share of the step in which communication "
         f"kernels run; exposed, the share in which nothing else runs (the device waits), from {profiled} profiled "
         "steps after the timed ones, the largest over ranks. The other sections describe the largest device count.",

@@ -88,6 +88,10 @@ case "${BATCH}" in
             tests/test_benchmark/test_benchmark_failure_phase.py
             tests/test_benchmark/test_benchmark_npu_runtime_metadata.py
             tests/test_benchmark/test_benchmark_trace_evidence.py
+            tests/test_benchmark/test_benchmark_moe.py
+            tests/test_benchmark/test_benchmark_moe_path.py
+            tests/test_benchmark/test_benchmark_moe_report.py
+            tests/test_benchmark/test_benchmark_tp_batch.py
             tests/test_booster/test_plugin/test_gemini_plugin_pin_memory_cpu.py
             tests/test_benchmark/test_benchmark_tp_metrics.py
             tests/test_benchmark/test_benchmark_npu_gmm_flops.py

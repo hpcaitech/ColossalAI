@@ -74,6 +74,7 @@ def train_cpu(monkeypatch):
     monkeypatch.setattr(runner, "get_accelerator", lambda: accelerator)
     monkeypatch.setattr(runner.dist, "get_rank", lambda: 0)
     monkeypatch.setitem(runner.CONFIGS, "ddp_fp32", config)
+    monkeypatch.setattr(runner, "parallel_coordinates", lambda *args: (1, 0, 0))
     monkeypatch.setattr(runner, "build_optimizer", lambda name, parameters, lr: torch.optim.SGD(parameters, lr=lr))
     monkeypatch.setattr(runner, "_host_rss_peak", lambda: 1234)
 

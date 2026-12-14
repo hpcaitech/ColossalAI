@@ -29,7 +29,16 @@ def test_offload_configs_run_adamw_as_hybrid_adam():
     from tests.kit.benchmark.config.optimizers import HYBRID_ADAM, for_cpu
 
     offload = {name for name, config in CONFIGS.items() if config.cpu_optimizer}
-    assert offload == {"zero1_bf16_offload", "zero2_bf16_offload"}
+    assert offload == {
+        "zero1_bf16_offload",
+        "zero2_bf16_offload",
+        "moe_zero1_bf16_offload",
+        "moe_zero2_bf16_offload",
+        "moe_tp2_zero1_bf16_offload",
+        "moe_tp2_zero2_bf16_offload",
+        "moe_tp2_zero1_bf16_offload_temporary_writeback",
+        "moe_tp2_zero2_bf16_offload_temporary_writeback",
+    }
     assert for_cpu("adamw") == HYBRID_ADAM and for_cpu("muon") == "muon"
 
 

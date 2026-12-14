@@ -84,3 +84,54 @@ def test_cli_passes_profile_steps_outside_the_timed_protocol(monkeypatch):
             ]
         )
     assert captured[0].profile_steps == 2 and captured[0].timed_steps == 3
+
+
+def test_cli_initializes_tp_scaling_with_a_valid_physical_device_count(monkeypatch):
+    monkeypatch.setattr(run, "spec_of", lambda entry: TINY)
+    captured = []
+
+    def capture(setup, counts, **kwargs):
+        captured.append((setup, counts))
+        raise RuntimeError("captured")
+
+    monkeypatch.setattr(run, "run_scaling", capture)
+    with pytest.raises(RuntimeError, match="captured"):
+        run.main(
+            [
+                "--entry",
+                "tiny",
+                "--size",
+                "tiny",
+                "--weights",
+                "random",
+                "--config",
+                "moe_tp2_zero2_bf16_offload",
+                "--scaling",
+                "8,2,4,2",
+            ]
+        )
+    setup, counts = captured[0]
+    assert setup.devices == 2 and counts == [2, 4, 8]
+
+
+@pytest.mark.parametrize("counts", ["2,3", "0,2", "2,invalid"])
+def test_cli_rejects_invalid_scaling_topology_before_any_measurement(monkeypatch, counts):
+    monkeypatch.setattr(run, "spec_of", lambda entry: TINY)
+    started = []
+    monkeypatch.setattr(run, "run_scaling", lambda *args, **kwargs: started.append(True))
+    with pytest.raises(SystemExit) as error:
+        run.main(
+            [
+                "--entry",
+                "tiny",
+                "--size",
+                "tiny",
+                "--weights",
+                "random",
+                "--config",
+                "moe_tp2_zero2_bf16_offload",
+                "--scaling",
+                counts,
+            ]
+        )
+    assert error.value.code == 2 and not started
