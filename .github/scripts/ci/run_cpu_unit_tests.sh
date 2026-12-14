@@ -97,6 +97,8 @@ TESTS=(
     examples/worldmodel/cosmos3_harness/tests/test_run_control.py
     examples/worldmodel/cosmos3_harness/tests/test_training_hooks.py
     examples/worldmodel/cosmos3_harness/tests/test_training_metrics.py
+    tests/test_zero/test_low_level/test_offload_writeback_lifetime.py
+    tests/test_zero/test_low_level/test_offload_writeback_plugin_forwarding.py
 )
 
 if [[ ! "${COLOSSAL_SHARD}" =~ ^[0-9]+/[0-9]+$ ]]; then
