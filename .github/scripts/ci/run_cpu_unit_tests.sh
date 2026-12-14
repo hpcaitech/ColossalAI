@@ -10,6 +10,7 @@ PYTHON="${COLOSSAL_PYTHON:-python}"
 TESTS=(
     .github/workflows/scripts/example_checks/test_run_test_ci.py
     docker/torch213/test_verify_image.py
+    tests/test_booster/test_plugin/test_gemini_plugin_pin_memory_cpu.py
     tests/test_checkpoint_io/test_optimizer_safetensors_v2.py
     tests/test_config/test_load_config.py
     tests/test_diffusion/test_objective.py
