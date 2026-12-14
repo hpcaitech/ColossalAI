@@ -87,6 +87,8 @@ case "${BATCH}" in
             tests/test_benchmark/test_benchmark_scaling.py
             tests/test_booster/test_plugin/test_gemini_plugin_pin_memory_cpu.py
             tests/test_benchmark/test_benchmark_tp_metrics.py
+            tests/test_benchmark/test_benchmark_npu_gmm_flops.py
+            tests/test_benchmark/test_benchmark_matmul_backward_flops.py
             tests/test_lazy/test_chatglm_cpu.py
             tests/test_moe/test_ep_moe_layer_cpu.py
             tests/test_numerics/test_numerics_acceptance.py
