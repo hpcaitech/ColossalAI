@@ -270,7 +270,21 @@ read-only driver directories. [Ascend container device mounting](https://www.hia
 | `COLOSSAL_NPU_IMAGE` | Full `sha256:…` ID of the core image from the step above, or a `repository@sha256:…` already loaded on the host. |
 | `COLOSSAL_NPU_GDN_IMAGE` | Full image ID or digest that passed GDN validation, used by jobs that select `gdn` manually. |
 | `COLOSSAL_NPU_DEVICES` | Physical card indices assigned to CI, comma separated. One card is enough for the default smoke test. |
-| `COLOSSAL_NPU_LOCK` | Absolute path of the lock file shared by this set of cards; the parent directory must be writable by the runner. Manual container jobs use the same lock. |
+| `COLOSSAL_NPU_LOCK` | Absolute path of the lock file shared by this set of cards; the parent directory must be writable by the runner. Manual container jobs use the same lock, and so must anything else on the host that takes boards -- see the note below. |
+
+**The lock path is configured in two places, and they have to name the same
+file.** This variable is what the workflow takes; anything else on the host that
+allocates boards -- a nightly batch run, a hand-driven container -- takes a lock
+of its own from its own configuration. When the two paths differ, each side
+serialises only against itself, the "select the cards inside the lock" step buys
+nothing, and two runs can pick the same board. The failure does not look like
+contention: a container sitting between two test cases has no compute process,
+zero AICore utilisation and only baseline HBM, so the idle check reports that
+board as free, and the run that loses sees no device at all rather than a slow
+one -- `Need N visible Ascend device(s), found 0` outside the container and
+`dcmi model initialized failed, because the device is used` inside it. So when
+you move this to another machine or another checkout, change both; changing only
+this variable fails silently.
 
 The workflow runs on a private repository only. Under **CI / Ascend 910B** in
 Actions you can dispatch it by hand against your branch, choosing `core` or
