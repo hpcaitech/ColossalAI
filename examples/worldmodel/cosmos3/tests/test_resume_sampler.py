@@ -101,6 +101,35 @@ class SeedingDataset(CountingDataset):
         self.epochs.append(epoch)
 
 
+def test_a_cursor_from_the_sequential_order_cannot_be_replayed_against_the_shuffled_one():
+    """Why the data order is part of the resume fingerprint.
+
+    ``sampler_cursor`` counts batches consumed from this epoch's index stream. Replaying it against a
+    different stream is not an approximation, it is wrong: the windows the old stream had already shown
+    are not the ones the new stream skips.
+    """
+    sequential = batches(build(CountingDataset(8), start_batch=0, batch_size=1))
+    consumed = [index for batch in sequential[:2] for index in batch]
+    assert consumed == [0, 1]
+
+    shuffled = ResumeDistributedSampler(
+        SeedingDataset(8),
+        num_replicas=1,
+        rank=0,
+        shuffle=True,
+        drop_last=True,
+        batch_size=1,
+        start_batch=2,
+        start_epoch=0,
+    )
+    resumed = [index for index, _ in shuffled]
+
+    seen = consumed + resumed
+    assert sorted(seen) != list(range(8))
+    assert [x for x in set(seen) if seen.count(x) > 1], "a replayed cursor repeats at least one window"
+    assert set(range(8)) - set(seen), "and skips at least one"
+
+
 def test_the_sampler_emits_the_epoch_to_a_dataset_that_seeds_per_visit():
     """The epoch is read where the index is emitted, so it cannot be stale by the time it is used."""
     sampler = build(SeedingDataset(10), start_batch=0, batch_size=2).sampler

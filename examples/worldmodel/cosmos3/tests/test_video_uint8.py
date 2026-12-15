@@ -32,6 +32,36 @@ def test_the_bf16_cast_before_padding_is_exact():
     torch.testing.assert_close(actual.float(), expected.to(torch.bfloat16).float(), rtol=0, atol=0)
 
 
+def test_a_pad_as_wide_as_the_side_replicates_the_edge_like_the_host_path():
+    """Reflection cannot produce ``side`` padded entries, only ``side - 1``.
+
+    Treating an unset --vae-content-pad as the recipe's full canvas is what first makes ``pad_w == W``
+    reachable: a 360x320 composite on a 640x640 canvas asks for 320 columns from a 320-wide image. The
+    device path used to return 640x639 -- an odd width the Wan VAE's patch_size=2 rejects -- because the
+    mirror slice tops out at 319 columns. The host path already falls back to edge replication here, and
+    it chooses one mode for both dimensions, so the device path has to make the same joint choice.
+    """
+    video = torch.randint(0, 256, (3, 2, 360, 320), dtype=torch.uint8)
+    pad_h, pad_w = 280, 320  # 640x640 canvas: pad_w == W, pad_h < H
+
+    expected, _ = host_reference(video, 640, 640)
+    actual = pad_normalize_torch(video, pad_h, pad_w, torch.float32)
+
+    assert tuple(actual.shape[-2:]) == (640, 640)
+    assert actual.shape[-1] % 2 == 0  # the VAE's patch_size=2 needs an even width
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_the_mode_choice_is_joint_across_both_dimensions():
+    """One dimension needing replication puts both on it, which is what the host path does."""
+    video = torch.randint(0, 256, (3, 1, 100, 100), dtype=torch.uint8)
+    for pad_h, pad_w in ((0, 100), (100, 0), (99, 100), (100, 99), (99, 99)):
+        expected, _ = host_reference(video, 100 + pad_h, 100 + pad_w)
+        actual = pad_normalize_torch(video, pad_h, pad_w, torch.float32)
+        assert tuple(actual.shape[-2:]) == (100 + pad_h, 100 + pad_w), (pad_h, pad_w)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=f"pad_h={pad_h} pad_w={pad_w}")
+
+
 def test_a_content_pad_keeps_the_full_canvas_geometry():
     video = torch.randint(0, 256, (3, 2, 5, 7), dtype=torch.uint8)
 

@@ -33,6 +33,23 @@ def test_aligned_defaults_and_legacy_aliases():
     assert legacy.vae_compile == "aot" and legacy.vae_chunk_frames == 4
 
 
+def test_the_resume_fingerprint_records_the_data_order(monkeypatch):
+    """A generation written before shuffling was turned on must be refused, not resumed inexactly.
+
+    ``validate_checkpoint`` compares the whole configuration dictionary for equality, so recording the
+    order here is what makes the pre-shuffle cursor a rejection rather than a silent mis-replay.
+    """
+    monkeypatch.setattr(entry.dist, "get_world_size", lambda group=None: 1)
+    config = entry.checkpoint_config(
+        args("--out", "/tmp/x"), SimpleNamespace(sp_size=1), unique_dp=1, dataset_size=1000
+    )
+    assert config["data"]["order"] == "shuffled"
+
+    pre_shuffle = json.loads(json.dumps(config))
+    del pre_shuffle["data"]["order"]
+    assert pre_shuffle != config, "the fingerprint has to differ, or the old cursor is accepted"
+
+
 @pytest.mark.parametrize(
     "extra",
     [

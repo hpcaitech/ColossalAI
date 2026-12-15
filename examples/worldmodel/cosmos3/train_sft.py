@@ -914,6 +914,14 @@ def checkpoint_config(args, plugin, unique_dp, dataset_size):
         },
         "data": {
             "root": str(args.data),
+            # The sampler's order is part of what a cursor means: ``sampler_cursor`` counts batches consumed
+            # from this epoch's index stream, so replaying it against a different stream repeats some windows
+            # and skips others -- measured on an 8-window toy epoch, a cursor of 2 batches saved by the
+            # pre-shuffle entry replays as [7, 3, 2, 5, 1, 6], which sees window 1 twice and window 4 never.
+            # Recording the order here puts it in the fingerprint, so a generation written before shuffling
+            # was turned on is refused rather than resumed inexactly. That refusal is the point; see
+            # README.md for what to do with a run that is already in flight.
+            "order": "shuffled",
             "success_only": args.success_only,
             "keep_ranges": str(args.keep_ranges) if args.keep_ranges else None,
             "latent_cache": str(args.latent_cache) if args.latent_cache else None,
