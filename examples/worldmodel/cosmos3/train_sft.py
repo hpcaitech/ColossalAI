@@ -1108,7 +1108,12 @@ def main():
     dataloader = plugin.prepare_dataloader(
         dataset,
         batch_size=args.samples_per_rank,
-        shuffle=False,
+        # The sampler, not the DataLoader, does the shuffling: ``prepare_dataloader`` forwards this to
+        # ``DistributedSampler``, whose own seed stays at its default on every rank (the ``seed`` argument
+        # below reaches only ``worker_init_fn``), so all ranks draw the same permutation of ``epoch`` and
+        # the per-rank partition stays disjoint.  Without it an optimizer step sees one slice of the
+        # episode order, which is a handful of episodes out of thousands.
+        shuffle=True,
         drop_last=True,
         collate_fn=collate,
         num_workers=args.num_workers,

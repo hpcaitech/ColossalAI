@@ -26,14 +26,30 @@ def visit_seed(base_seed: int, epoch: int, index: int) -> int:
     return value % (1 << 63)
 
 
+def split_visit_index(idx: int | tuple[int, int]) -> tuple[int, int | None]:
+    """Split a sampler index that may carry its own epoch into ``(index, epoch)``.
+
+    A sampler that reads the epoch as it emits the index pins the visit to the epoch that index
+    belongs to.  One that emits a bare index leaves the epoch to the shared value, which is the
+    previous behaviour and what any sampler outside this example still gets.
+    """
+    if isinstance(idx, tuple):
+        if len(idx) != 2 or any(type(value) is not int or value < 0 for value in idx):
+            raise ValueError("a visit must be a (nonnegative index, nonnegative epoch) pair")
+        return idx
+    return int(idx), None
+
+
 class VisitRandomness:
     """Per-visit seeding that survives ``DataLoader`` workers.
 
     A worker's RNG cannot be read or restored, so a dataset that lets the transforms draw from it
     replays different augmentations after a resume.  This object instead derives a seed from
-    ``(seed, epoch, index)`` and pins the CPU streams to it for the duration of one visit.  The epoch
-    lives in a shared value rather than in the sample index: workers outlive an epoch under
-    ``persistent_workers`` and only a shared value is visible to all of them.
+    ``(seed, epoch, index)`` and pins the CPU streams to it for the duration of one visit.  The shared
+    value below is the fallback epoch, for a sampler that emits a bare index.  It cannot be the only
+    source: workers outlive an epoch under ``persistent_workers`` and prefetch across the boundary, so a
+    worker reading it in ``__getitem__`` reads whatever epoch happens to be current when it runs rather
+    than the one its index belongs to.  A sampler that emits ``(index, epoch)`` pins the visit instead.
     """
 
     def __init__(self, seed: int) -> None:

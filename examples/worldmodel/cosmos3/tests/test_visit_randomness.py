@@ -9,7 +9,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from examples.worldmodel.cosmos3.resume_sampler import ResumeDistributedSampler
-from examples.worldmodel.cosmos3.runtime import VisitRandomness, visit_seed
+from examples.worldmodel.cosmos3.runtime import VisitRandomness, split_visit_index, visit_seed
 
 
 def test_visit_seed_is_stable_and_spread():
@@ -54,8 +54,10 @@ class _Toy(Dataset):
     def __len__(self) -> int:
         return 8
 
-    def __getitem__(self, index: int):
-        with VisitRandomness.seeded(self.visit.seed_for(index)):
+    def __getitem__(self, index: int | tuple[int, int]):
+        index, epoch = split_visit_index(index)
+        seed = self.visit.seed_for(index) if epoch is None else visit_seed(self.visit.seed, epoch, index)
+        with VisitRandomness.seeded(seed):
             return torch.rand(4), random.random()
 
     def set_visit_epoch(self, epoch: int) -> None:
@@ -93,6 +95,35 @@ def test_the_epoch_reaches_the_workers_through_the_sampler():
         torch.testing.assert_close(second[index], _expected_rows(17, 3)[index][0], rtol=0, atol=0)
 
 
+def test_split_visit_index_accepts_an_index_or_a_pair():
+    assert split_visit_index(5) == (5, None)
+    assert split_visit_index((5, 2)) == (5, 2)
+    assert split_visit_index((0, 0)) == (0, 0)
+    for bad in [(5,), (5, 2, 1), (5, -1), (-1, 2), (5, 2.0), ("5", 2), (True, 2)]:
+        with pytest.raises(ValueError):
+            split_visit_index(bad)
+
+
+def test_the_index_carries_its_own_epoch_past_a_shared_value_change():
+    """The failure this fixes: a prefetched index decoded after the shared epoch has moved on.
+
+    Under ``persistent_workers`` a worker outlives the epoch and prefetches across the boundary, so a
+    dataset that reads the shared value inside ``__getitem__`` seeds the first batches of a new epoch
+    with the previous epoch's number and the tail of the old one with the new epoch's.  Taking the
+    indices first and advancing the shared value before decoding reproduces that deterministically.
+    """
+    dataset = _Toy(seed=17)
+    sampler = ResumeDistributedSampler(dataset, num_replicas=1, rank=0, shuffle=False, batch_size=1, start_epoch=2)
+    indices = list(sampler)
+    dataset.set_visit_epoch(3)
+    for index, (tensor, _) in enumerate(dataset[item] for item in indices):
+        torch.testing.assert_close(tensor, _expected_rows(17, 2)[index][0], rtol=0, atol=0)
+    # A bare index still follows the shared value, which is now 3.
+    for index in range(8):
+        tensor, _ = dataset[index]
+        torch.testing.assert_close(tensor, _expected_rows(17, 3)[index][0], rtol=0, atol=0)
+
+
 class _EpochSink(Dataset):
     def __init__(self) -> None:
         self.epochs: list[int] = []
@@ -100,8 +131,8 @@ class _EpochSink(Dataset):
     def __len__(self) -> int:
         return 4
 
-    def __getitem__(self, index: int) -> int:
-        return index
+    def __getitem__(self, index: int | tuple[int, int]) -> int:
+        return split_visit_index(index)[0]
 
     def set_visit_epoch(self, epoch: int) -> None:
         self.epochs.append(epoch)

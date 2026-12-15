@@ -70,6 +70,26 @@ def test_idle_frame_is_absent_without_the_filter_table(prompt):
     assert "idle_frame" not in prompt["actions"][0]
 
 
+def test_an_empty_instruction_yields_an_empty_prompt():
+    """The drift that replacing the reimplementation with upstream's formatter fixed.
+
+    DROID's placeholder annotation ``' |  | '`` splits to ``""`` for every candidate, so the chosen
+    instruction is empty for 21.3 % of the frames in the success split. Upstream returns that caption
+    untouched; the reimplementation emitted a full JSON shell whose ``description`` was ``"."``, and
+    nothing errored.
+    """
+    for empty in ("", *" |  | ".split(" | ")):
+        assert build_action_json_prompt(empty, num_frames=33, fps=15.0, canvas_hw=(544, 736)) == ""
+
+
+def test_the_aspect_ratio_comes_from_the_canvas_and_not_the_argument(prompt):
+    # Upstream derives aspect_ratio from image_size, so ``aspect`` is accepted and ignored rather than
+    # being a second source of truth for the same field. The canvas here is 4:3, which is what it reports.
+    assert prompt["aspect_ratio"] == "4,3"
+    ignored = build_action_json_prompt(TASK, num_frames=33, fps=15.0, canvas_hw=(544, 736), aspect="nonsense")
+    assert ignored == prompt
+
+
 def test_the_chat_template_is_applied(prompt, tokenizer):
     """A plain tokenizer(task) would skip the role markers and the generation prompt entirely."""
     ids = tokenize_prompt(prompt, tokenizer, cfg_dropout_rate=0.0)
