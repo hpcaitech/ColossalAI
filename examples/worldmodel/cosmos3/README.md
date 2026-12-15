@@ -114,30 +114,34 @@ Historical speed figures measured before the alignment fixes or with the old loo
 
 `--no-aggregate-metrics` turns off the rank-0 aggregation for a benchmark that must be free of it. `--run-name` and `--log-path` are recorded in the manifest and change nothing else.
 
-`--graceful-stop` (default on) stops the run after its current step so it can be resumed later. A watcher thread reads `<out>/control/request.json`; when the loop agrees it writes one more generation for exactly that step and exits as `stopped` (not `failed`), so `--resume` continues from there.
+`--graceful-stop` (default on) stops the run after its current step so it can be resumed later. A watcher thread reads `request.json` in the control directory; when the loop agrees it writes one more generation for exactly that step and exits as `stopped` (not `failed`), so `--resume` continues from there.
 
-The request has to name the run it belongs to, and it has to appear whole. `run_started_at` is how a watcher tells this run's request from the previous attempt's: the file is left behind in `<out>/control/` when the run stops, and a resume that reuses the same `--out` would otherwise accept it again and stop immediately. Take the value from this run's `<out>/metrics/run.json`, and move the file into place rather than writing it where the watcher can read a half-written copy:
+The request has to name the run it belongs to, and it has to appear whole. `run_started_at` is how a watcher tells this run's request from the previous attempt's: the file is left behind when the run stops, and a resume that reuses the same output directory would otherwise accept it again. A request that names no run is still honoured -- writing one and then launching is how a run is stopped at its first boundary -- but it is announced on stdout at startup, and the run **removes the request it acted on** when it exits, so it cannot also stop the next one. A run that did not exit cleanly leaves it behind: clear the control directory before resuming in place, or stamp requests so the watcher can tell them apart.
+
+Both paths come from the **metrics directory**, not from `--out`: the control directory is its sibling. With the default that is `<out>/metrics/run.json` and `<out>/control/request.json`, but `--metrics-dir D` moves them to `D/run.json` and `D/../control/request.json`. Take the start time from this run's `run.json`, and move the file into place rather than writing it where the watcher can read a half-written copy:
 
 ```bash
-OUT=/path/to/run
-python - "$OUT" <<'PY'
+METRICS=/path/to/run/metrics        # whatever --metrics-dir resolved to
+python - "$METRICS" <<'PY'
 import json, os, sys, time, uuid
-out = sys.argv[1]
-started_at = json.load(open(f"{out}/metrics/run.json"))["started_at"]
+from pathlib import Path
+metrics = Path(sys.argv[1])
+control = metrics.parent / "control"   # RunControl(metrics_dir.parent): the control dir is a sibling
+started_at = json.loads((metrics / "run.json").read_text())["started_at"]
 payload = {
     "action": "stop",
     "request_id": uuid.uuid4().hex,
     "requested_at": time.time(),
     "run_started_at": started_at,
 }
-tmp = f"{out}/control/.request.json.new"
-os.makedirs(f"{out}/control", exist_ok=True)
-open(tmp, "w").write(json.dumps(payload))
-os.replace(tmp, f"{out}/control/request.json")  # same directory, so the rename is atomic
+control.mkdir(parents=True, exist_ok=True)
+tmp = control / ".request.json.new"
+tmp.write_text(json.dumps(payload))
+os.replace(tmp, control / "request.json")   # same directory, so the rename is atomic
 PY
 ```
 
-A request with no `run_started_at` is accepted by any run that reads it, which is what makes a stale one dangerous; `request_id` only deduplicates within one process. The agreement is one four-byte all-reduce per step — the only per-step collective this entry adds — because every rank must leave on the same iteration. `--no-graceful-stop` removes it; `--stop-poll-every N` trades a later stop for fewer collectives and `--control-poll-seconds` tunes the watcher.
+A request with no `run_started_at` is accepted by any run that reads it after startup, which is what makes a stale one dangerous; `request_id` only deduplicates within one process. The agreement is one four-byte all-reduce per step — the only per-step collective this entry adds — because every rank must leave on the same iteration. `--no-graceful-stop` removes it; `--stop-poll-every N` trades a later stop for fewer collectives and `--control-poll-seconds` tunes the watcher.
 
 ## Validation
 
