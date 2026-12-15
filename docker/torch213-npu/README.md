@@ -35,7 +35,7 @@ identifies the cached Ascend base inspected for this profile.
 
 ```bash
 docker build --platform linux/arm64 \
-  --build-arg NPU_IMAGE=image-cloud.luchentech.com/ascendai/torch-npu@sha256:b0ebb6df588886dfd9cebd175d45681408fe03bd260bc0ee8c334f0fb578a004 \
+  --build-arg NPU_IMAGE=ascendai/torch-npu@sha256:b0ebb6df588886dfd9cebd175d45681408fe03bd260bc0ee8c334f0fb578a004 \
   --build-arg SOURCE_COMMIT="$(git rev-parse HEAD)" \
   -f docker/torch213-npu/Dockerfile -t colossalai-ci:torch2.13-npu-candidate .
 ```

@@ -58,7 +58,7 @@ flock -w 120 "$COLOSSAL_NPU_LOCK" env ASCEND_RT_VISIBLE_DEVICES=$cards python -m
 ```
 
 `COLOSSAL_NPU_LOCK` is the one lock this host shares between the CI runner, the nightly run and anything run by
-hand — on `BMS-JSMX-20260720-02` it is `/var/tmp/colossalai-npu-ci.lock`. Two schedulers holding two different
+hand — on our NPU runner it is `/var/tmp/colossalai-npu-ci.lock`. Two schedulers holding two different
 locks is the same as holding none, so take that one and no other. `flock -w 120` queues for two minutes and then
 fails rather than waiting forever: a timeout means the host was busy, not that anything is wrong with your code.
 

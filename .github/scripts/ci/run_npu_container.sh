@@ -26,7 +26,7 @@ if ! [[ "$device_count" =~ ^[1-9][0-9]*$ ]]; then
 fi
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 # Keep the daemon's seccomp profile unless an operator opts out, so only a host that needs it
-# loosens the sandbox. BMS-JSMX-20260720-02 needs it: its runc cannot load a filter into the 5.10
+# loosens the sandbox. A host whose runc cannot load a filter into its 5.10
 # kernel ("unable to init seccomp: errno 524"), so every docker create there fails at exit 125
 # until the profile is relaxed. The container keeps its other limits either way: a non-root user,
 # no-new-privileges, no network, and a read-only source bind. Validated here, with the other
@@ -40,7 +40,7 @@ if [[ -n "${COLOSSAL_NPU_SECCOMP:-}" ]]; then
     seccomp=(--security-opt "seccomp=$COLOSSAL_NPU_SECCOMP")
 fi
 # --init needs a docker-init binary beside the daemon. The openEuler 18.09 package on
-# BMS-JSMX-20260720-02 ships none and none is available from its repositories, so docker create
+# Some hosts ship none and none is available from their repositories, so docker create
 # fails there with 'exec: "docker-init": executable file not found in $PATH'. Keep the default on,
 # since reaping orphans is the right behaviour wherever the binary exists; a host without it sets
 # COLOSSAL_NPU_INIT=0. The container's PID 1 is the bash entry script, which reaps the pytest

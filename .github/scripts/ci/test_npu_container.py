@@ -249,7 +249,7 @@ class NPUContainerTests(unittest.TestCase):
     def test_seccomp_stays_on_the_daemon_profile_unless_a_host_opts_out(self):
         """Only a host whose runc cannot load a filter should relax seccomp, and only explicitly.
 
-        BMS-JSMX-20260720-02 is such a host: its kernel returns errno 524 and docker create exits
+        An openEuler 22.03 5.10 host can be such a host: its kernel returns errno 524 and docker create exits
         125 for every container. Relaxing the profile there is the difference between CI running
         and CI not running at all, but the default must stay confined for every other runner.
         """
