@@ -5,6 +5,7 @@ from .bloom import *
 from .chatglm2 import *
 from .command import *
 from .deepseek import *
+from .diffusion_gemma import *
 from .falcon import *
 from .gemma4 import *
 from .gpt import *
@@ -13,6 +14,7 @@ from .llama import *
 from .mistral import *
 from .mixtral import *
 from .opt import *
+from .ouro import *
 from .qwen2 import *
 from .qwen3 import *
 from .qwen3_5 import *

@@ -72,8 +72,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     scenario.add_argument(
         "--search",
         choices=SEARCHED,
-        help="find the largest sequence length (at micro-batch 1 unless given) or micro-batch that trains on one "
-        "device, then measure there",
+        help="find the largest sequence length (at micro-batch 1 unless given) or micro-batch that trains on "
+        "--devices devices (default one), then measure there",
     )
     scenario.add_argument(
         "--scaling",
@@ -91,8 +91,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     spec = spec_of(args.entry)
-    if args.search and args.devices != 1:
-        parser.error("--search runs on one device; drop --devices")
     if args.scaling and args.devices != 1:
         parser.error("--scaling sets the device counts; drop --devices")
     compare = None

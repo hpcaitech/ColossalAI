@@ -3,7 +3,7 @@
 A shared framework for measuring how fast and how memory-hungry training a model is under a ColossalAI plugin, the
 same way for every model, so that reports from different models, plugins and machines can be compared.
 
-Covered: throughput, MFU, peak memory, the maximum sequence length and micro-batch on one device, data-parallel
+Covered: throughput, MFU, peak memory, the maximum sequence length and micro-batch on a number of devices, data-parallel
 scaling efficiency, and comparison with another setup (a plain-PyTorch FSDP2 baseline, another implementation of the
 same model). A report lists whatever it does not cover, so that a missing number is never read as zero.
 
@@ -56,17 +56,18 @@ benchmark reports refer to the same setups. The optimizer is `torch.optim.AdamW`
 (which accepts nothing else) as in the alignment tool; the report names the one used.
 
 Find the longest sequence (at micro-batch 1) or the largest micro-batch (at the entry's sequence length, or
-`--seq-len`) that trains on one device, then measure there:
+`--seq-len`) that trains on `--devices` devices (one unless given), then measure there:
 
 ```bash
 python -m tests.kit.benchmark.run --entry transformers_llama_for_causal_lm --size 1b --config zero2_bf16 \
     --search seq_len
 python -m tests.kit.benchmark.run --entry transformers_qwen3_for_causal_lm --size 1.7b --config zero2_bf16 \
     --search micro_batch --gradient-checkpointing
+python -m tests.kit.benchmark.run --entry qwen3_moe --config gemini_bf16 --devices 8 --search seq_len
 ```
 
 The search runs on multiples of `--granularity` (256 tokens, 1 sample) up to `--upper` (for a sequence length, the
-model's `max_position_embeddings`). See "Maximum on one device" below.
+model's `max_position_embeddings`). See "Maximum sequence length and micro-batch" below.
 
 Data-parallel scaling over 1, 2, 4 and 8 devices (weak scaling: each device keeps its micro-batch and sequence
 length):
@@ -218,7 +219,17 @@ Every model goes through the same protocol (`runner/measure.py`):
 
 Peak memory is tracked from the first step on and is the maximum over ranks.
 
-### Maximum on one device
+Every process builds the model in float32 on the host before the plugin moves it to its device (float32, so that the
+master weights and the baseline's parameters are those of the published weights), so a measurement needs at least 4
+bytes per parameter per process of host memory, and the CPU offload configurations keep the optimizer state there as
+well: Qwen3-30B-A3B on 8 devices peaked at about 260 GiB per process under `zero2_bf16_offload`. Give a container a
+memory limit for it; a process killed for host memory is reported as `host_out_of_memory`.
+
+### Maximum sequence length and micro-batch
+
+The maximum is that of the setup's device count: a plugin that shards (ZeRO, Gemini, FSDP) holds less on each device
+the more devices there are, so the report names the count. A model that does not fit on one device is searched on the
+fewest devices it fits on.
 
 `scenarios/search.py` probes one value at a time. A probe trains as many full steps (forward, backward, optimizer step) as the
 measurement, in a fresh process. Near the limit the allocator's high-water mark keeps rising as its cache fragments:
@@ -236,7 +247,10 @@ the next smaller fitting value is measured and the report says so. The report li
 ### Data-parallel scaling
 
 `scenarios/scaling.py` measures the same setup on each device count with the full protocol. The efficiency at N devices is the
-throughput per device against the smallest count measured (one device, unless the model only fits sharded). Each point
+throughput per device against the smallest count measured (one device, unless the model only fits sharded). A model
+that fits only on all the devices of one machine (Qwen3-30B-A3B under `gemini_bf16` needs 8 H20) has a single point
+on that machine and no efficiency: report that point (its throughput and communication shares) and say that the
+efficiency needs more machines or a configuration that fits on fewer devices, such as one with CPU offloading. Each point
 then runs 3 more steps under the profiler, outside the timing, and reads from the device timeline the share of a step
 in which communication kernels (NCCL) run, and the share in which they run while no other kernel does: the time the
 device waits for communication, which is what an efficiency below 1 usually comes from. The shares are the largest over
@@ -249,7 +263,7 @@ two side by side with their throughput and memory ratios. The usual comparisons 
 
 The plugin `pytorch_fsdp2_bf16` (`config/plugins.py`) trains the same model without ColossalAI, with PyTorch FSDP2 the way torchtitan sets it up:
 `fully_shard` on every transformer block (the classes a HuggingFace model lists in `_no_split_modules`), then on the
-root, computing in bf16 and reducing gradients in float32, with `torch.optim.AdamW`. It is timed by the same protocol,
+root, each moved from the host to its device as it is sharded, so that a model larger than one device fits; computing in bf16 and reducing gradients in float32, with `torch.optim.AdamW`. It is timed by the same protocol,
 so the comparison is like with like: same model, sequence length, micro-batch, precision, gradient
 checkpointing and device count. Results of other frameworks (Megatron-LM, DeepSpeed, a model's own training code) are
 measured by other code and are not part of these reports.
@@ -319,7 +333,7 @@ tests/kit/benchmark/
 │   └── summary.py      all metrics of a measurement; scaling curve; comparison ratios
 └── scenarios/          layer 4
     ├── single.py       one setup, repeated in fresh processes
-    ├── search.py       largest sequence length / micro-batch on one device
+    ├── search.py       largest sequence length / micro-batch on the setup's devices
     ├── scaling.py      data-parallel scaling over device counts
     ├── compare.py      the same setup with one field changed
     └── report.py       JSON report and the Markdown template
@@ -338,5 +352,5 @@ timed step of every rank, the FLOPs per token and the peak used, the summary of 
 or comparison when there is one, the environment (device, driver, clock and power
 limits, library versions), the repository commit and whether the tree was dirty, and the command that reproduces it.
 The Markdown is rendered from the JSON alone, with the same sections for every model: summary, configuration, metrics,
-FLOPs and peak, the maximum on one device (when searched), data-parallel scaling (when measured), comparison,
+FLOPs and peak, the maximum on the devices measured (when searched), data-parallel scaling (when measured), comparison,
 environment and reproduction, and what the report does not cover.
