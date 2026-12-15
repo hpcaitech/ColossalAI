@@ -82,6 +82,7 @@ case "${BATCH}" in
             tests/test_benchmark/test_benchmark_core.py
             tests/test_benchmark/test_benchmark_search.py
             tests/test_benchmark/test_benchmark_scaling.py
+            tests/test_booster/test_plugin/test_gemini_plugin_pin_memory_cpu.py
             tests/test_lazy/test_chatglm_cpu.py
             tests/test_moe/test_ep_moe_layer_cpu.py
             tests/test_numerics/test_numerics_acceptance.py
@@ -94,7 +95,9 @@ case "${BATCH}" in
             tests/test_numerics/test_numerics_data_parallel.py
             tests/test_numerics/test_numerics_independent_impl.py
             tests/test_numerics/test_numerics_resume.py
+            tests/test_optimizer/test_dist_optim_lr_scheduler.py
             tests/test_optimizer/test_lr_scheduler.py
+            tests/test_optimizer/test_torch_adam_update.py
             tests/test_pipeline/test_pipeline_utils/test_t5_pipeline_utils.py
             tests/test_pipeline/test_pipeline_utils/test_whisper_pipeline_utils.py
             tests/test_pipeline/test_schedule/test_pipeline_schedule_utils.py
@@ -109,6 +112,7 @@ case "${BATCH}" in
             tests/test_zero/test_gemini/test_composite_param_op.py::test_run_module_as_param_op_restores_parameters_on_error
             tests/test_zero/test_gemini/test_composite_param_op.py::test_enable_restore_hf_experts_skips_plain_module
             tests/test_zero/test_gemini/test_composite_param_op.py::test_hf_experts_implementation_round_trip_and_config_save
+            tests/test_zero/test_gemini/test_placement_policy_cpu.py
         )
         ;;
     2|02)
@@ -225,7 +229,9 @@ case "${BATCH}" in
             tests/test_booster/test_mixed_precision/test_bf16.py
             tests/test_checkpoint_io/test_low_level_zero_master_resume.py
             tests/test_checkpoint_io/test_gemini_master_resume.py
+            tests/test_zero/test_gemini/test_gemini_pin_memory.py
             tests/test_zero/test_gemini/test_grad_accum_reduction.py
+            tests/test_zero/test_gemini/test_static_placement_policy.py
             tests/test_zero/test_gemini/test_tied_accumulation_resume.py
             tests/test_lora/test_lora.py
             tests/test_numerics
@@ -288,6 +294,7 @@ case "${BATCH}" in
             --ignore=tests/test_booster/test_accelerator.py
             --ignore=tests/test_booster/test_mixed_precision/test_fp16_torch.py
             --ignore=tests/test_booster/test_plugin/test_dp_plugin_base.py
+            --ignore=tests/test_booster/test_plugin/test_gemini_plugin_pin_memory_cpu.py
             --ignore=tests/test_booster/test_plugin/test_torch_ddp_plugin.py
             --ignore=tests/test_booster/test_plugin/test_torch_fsdp_plugin.py
             --ignore=tests/test_booster/test_plugin/test_low_level_zero_plugin.py
@@ -297,9 +304,13 @@ case "${BATCH}" in
             --ignore=tests/test_booster/test_mixed_precision/test_bf16.py
             --ignore=tests/test_checkpoint_io/test_low_level_zero_master_resume.py
             --ignore=tests/test_checkpoint_io/test_gemini_master_resume.py
+            --ignore=tests/test_zero/test_gemini/test_gemini_pin_memory.py
             --ignore=tests/test_zero/test_gemini/test_grad_accum_reduction.py
+            --ignore=tests/test_zero/test_gemini/test_placement_policy_cpu.py
+            --ignore=tests/test_zero/test_gemini/test_static_placement_policy.py
             --ignore=tests/test_zero/test_gemini/test_tied_accumulation_resume.py
             --ignore=tests/test_optimizer/test_lr_scheduler.py
+            --ignore=tests/test_optimizer/test_torch_adam_update.py
             --ignore=tests/test_optimizer/test_adam_kernel.py
             --ignore=tests/test_optimizer/test_adam_optim.py
             --ignore=tests/test_pipeline/test_pipeline_utils/test_t5_pipeline_utils.py

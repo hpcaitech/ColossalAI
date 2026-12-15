@@ -10,6 +10,7 @@ PYTHON="${COLOSSAL_PYTHON:-python}"
 TESTS=(
     .github/workflows/scripts/example_checks/test_run_test_ci.py
     docker/torch213/test_verify_image.py
+    tests/test_booster/test_plugin/test_gemini_plugin_pin_memory_cpu.py
     tests/test_checkpoint_io/test_optimizer_safetensors_v2.py
     tests/test_config/test_load_config.py
     tests/test_diffusion/test_objective.py
@@ -28,7 +29,12 @@ TESTS=(
     tests/test_numerics/test_numerics_data_parallel.py
     tests/test_numerics/test_numerics_independent_impl.py
     tests/test_numerics/test_numerics_resume.py
+    tests/test_optimizer/test_dist_muon.py
+    tests/test_optimizer/test_dist_optim_lr_scheduler.py
     tests/test_optimizer/test_lr_scheduler.py
+    tests/test_optimizer/test_muon.py
+    tests/test_optimizer/test_orscale.py
+    tests/test_optimizer/test_torch_adam_update.py
     tests/test_pipeline/test_pipeline_utils/test_t5_pipeline_utils.py
     tests/test_pipeline/test_pipeline_utils/test_whisper_pipeline_utils.py
     tests/test_pipeline/test_schedule/test_pipeline_schedule_utils.py
@@ -43,6 +49,7 @@ TESTS=(
     tests/test_zero/test_gemini/test_composite_param_op.py::test_run_module_as_param_op_restores_parameters_on_error
     tests/test_zero/test_gemini/test_composite_param_op.py::test_enable_restore_hf_experts_skips_plain_module
     tests/test_zero/test_gemini/test_composite_param_op.py::test_hf_experts_implementation_round_trip_and_config_save
+    tests/test_zero/test_gemini/test_placement_policy_cpu.py
 )
 
 if [[ ! -d "${REPO}/tests" ]]; then

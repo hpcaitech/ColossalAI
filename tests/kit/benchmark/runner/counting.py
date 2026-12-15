@@ -14,7 +14,7 @@ formula would: a fused causal kernel skips half the score matrix, which ``FlopCo
 """
 
 import contextlib
-from typing import Any, Callable, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 from unittest import mock
 
 import torch
@@ -48,6 +48,64 @@ class _Attention(torch.autograd.Function):
         return (None, None, None, *(grad.new_zeros(shape) for shape in ctx.shapes))
 
 
+class _FlopCounter(FlopCounterMode):
+    """``FlopCounterMode`` that can pause counting around operations accounted for separately (such as math SDPA)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._paused = 0
+
+    @contextlib.contextmanager
+    def paused(self):
+        self._paused += 1
+        try:
+            yield
+        finally:
+            self._paused -= 1
+
+    def _count_flops(self, func_packet, out, args, kwargs):
+        if self._paused:
+            return out
+        return super()._count_flops(func_packet, out, args, kwargs)
+
+
+def _detach_leaf(tensor: Any) -> Any:
+    if not isinstance(tensor, torch.Tensor):
+        return tensor
+    detached = tensor.detach()
+    if tensor.requires_grad:
+        detached.requires_grad_(True)
+    return detached
+
+
+class _UncountedSDPA(torch.autograd.Function):
+    """Run ``scaled_dot_product_attention`` with ``FlopCounterMode`` paused in both forward and backward so a
+    math-SDPA fallback (which decomposes into ``bmm``) is not counted on top of :class:`AttentionCounter`."""
+
+    @staticmethod
+    def forward(ctx, counter, sdpa_fn, kwargs, query, key, value, attn_mask):
+        detached = tuple(_detach_leaf(t) for t in (query, key, value, attn_mask))
+        with torch.enable_grad(), counter.paused():
+            out = sdpa_fn(detached[0], detached[1], detached[2], attn_mask=detached[3], **kwargs)
+        ctx.counter = counter
+        ctx.req_indices = [i for i, t in enumerate(detached) if isinstance(t, torch.Tensor) and t.requires_grad]
+        ctx.req_tensors = tuple(detached[i] for i in ctx.req_indices)
+        ctx.out = out
+        return out.detach()
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        grads = [None, None, None, None]
+        if ctx.req_tensors and ctx.out.requires_grad:
+            with torch.enable_grad(), ctx.counter.paused():
+                computed = torch.autograd.grad(ctx.out, ctx.req_tensors, grad_out)
+            for idx, grad in zip(ctx.req_indices, computed):
+                grads[idx] = grad
+        ctx.out = None
+        ctx.req_tensors = None
+        return (None, None, None, *grads)
+
+
 class AttentionCounter:
     """Adds up the FLOPs of attention's score and value products from each call's shapes:
     ``2 · batch · heads · pairs · (head_dim + v_dim)`` forward, twice that backward, where ``pairs`` is
@@ -66,12 +124,23 @@ class AttentionCounter:
     they run, and their backward is counted when the gradient reaches their output. Under gradient checkpointing the
     recomputed forward then counts once more and its backward does not: the hardware FLOPs."""
 
-    def __init__(self, compute: bool = False):
+    def __init__(self, compute: bool = False, counter: Optional[_FlopCounter] = None):
         self.compute, self.flops, self.unseen_masks = compute, 0, 0
+        self._counter = counter
         self._hf_sdpa: Optional[Callable] = None
         # inside transformers' own sdpa, which calls scaled_dot_product_attention: counted once, by hf_attention
         self._inside_hf = False
         self._sdpa = torch.nn.functional.scaled_dot_product_attention
+
+    def _run_sdpa(self, query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, **kwargs):
+        sdpa_kwargs = {"dropout_p": dropout_p, "is_causal": is_causal, **kwargs}
+        if self._counter is None:
+            return self._sdpa(query, key, value, attn_mask=attn_mask, **sdpa_kwargs)
+        tensors = (query, key, value, attn_mask)
+        if torch.is_grad_enabled() and any(isinstance(t, torch.Tensor) and t.requires_grad for t in tensors):
+            return _UncountedSDPA.apply(self._counter, self._sdpa, sdpa_kwargs, query, key, value, attn_mask)
+        with self._counter.paused():
+            return self._sdpa(query, key, value, attn_mask=attn_mask, **sdpa_kwargs)
 
     def hf_attention(self, module, query, key, value, attention_mask, dropout=0.0, scaling=None, is_causal=None, **kw):
         causal = is_causal if is_causal is not None else getattr(module, "is_causal", True)
@@ -92,14 +161,16 @@ class AttentionCounter:
 
     def sdpa(self, query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, **kwargs):
         if self._inside_hf:
-            return self._sdpa(
+            return self._run_sdpa(
                 query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, **kwargs
             )
         if attn_mask is not None and not is_causal:
             self.unseen_masks += 1
         if not self.compute:
             return _Attention.apply(self, is_causal, None, query, key, value)
-        output = self._sdpa(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, **kwargs)
+        output = self._run_sdpa(
+            query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, **kwargs
+        )
         self._count_running(query.shape, key.shape, value.shape, is_causal, None, output)
         return output
 
@@ -153,10 +224,22 @@ def grouped_mm_flops(a_shape, b_shape, *args, out_shape=None, **kwargs) -> int:
 BUILTIN_FORMULAS = {torch.ops.aten._grouped_mm: grouped_mm_flops} if hasattr(torch.ops.aten, "_grouped_mm") else {}
 
 
+def builtin_flop_formulas() -> Dict[Any, Callable[..., int]]:
+    """Built-in FLOP formulas, including custom ops registered lazily when transformers MoE modules are imported."""
+    formulas = dict(BUILTIN_FORMULAS)
+    transformers_ops = getattr(torch.ops, "transformers", None)
+    fallback = getattr(transformers_ops, "grouped_mm_fallback", None) if transformers_ops is not None else None
+    if fallback is not None:
+        formulas[fallback] = grouped_mm_flops
+    return formulas
+
+
 def count_on_device(run_step: Callable[[], Any], flop_formulas: Mapping[Any, Callable[..., int]]) -> Tuple[int, int]:
     """The FLOPs ``run_step()`` runs on this rank, and the attention calls whose masks were not looked at."""
-    attention = AttentionCounter(compute=True)
-    counter = FlopCounterMode(display=False, custom_mapping={**_KERNEL_ATTENTION, **BUILTIN_FORMULAS, **flop_formulas})
+    counter = _FlopCounter(
+        display=False, custom_mapping={**_KERNEL_ATTENTION, **builtin_flop_formulas(), **flop_formulas}
+    )
+    attention = AttentionCounter(compute=True, counter=counter)
     with counter, attention.patched():
         run_step()
     return counter.get_total_flops() + attention.flops, attention.unseen_masks
