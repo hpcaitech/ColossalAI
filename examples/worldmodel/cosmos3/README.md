@@ -24,9 +24,7 @@ run below, and the tests under `tests/` run on CPU.
    among them. Resolving `lerobot`'s own closure would pull diffusers and PyAV back down over the pins above,
    so that file lists each one with the version it is pinned to and why.
 
-Note the one conflict: the repository pins diffusers 0.35.2 and this example's model classes need 0.40.0, so
-`pip` reports the mismatch after installing this directory. The example does not change the repository-wide
-pin.
+The repository pins the same diffusers 0.40.0, so installing this directory reports no conflict.
 
 ### What has to be on disk
 
@@ -113,7 +111,7 @@ The upstream augmentation, collate, packed layout, position and target regressio
 
 Install ColossalAI in the accelerator's supported PyTorch environment, then install this directory's [requirements.txt](requirements.txt). The value-transforming dependencies are pinned, including diffusers 0.40.0 and PyAV 18.1.0. Install torchvision matched to that environment's torch/torch_npu build. Run manifests record the resolved versions.
 
-The repository-wide diffusers 0.35.2 pin conflicts with this example, whose model classes require 0.40.0. This example does not change the repository-wide dependency contract. Transformers follows the repository's 5.17.0 pin. CUDA attention uses the `ColoAttention` FA3/FA2/SDPA adapters; the legacy `cuda` label is an alias for that CUDA `auto` path, so PyTorch's native `torch.nn.attention.varlen` adapter is no longer required by this entry.
+The repository-wide diffusers pin is 0.40.0, the version whose model classes this example requires. Transformers follows the repository's 5.17.0 pin. CUDA attention uses the `ColoAttention` FA3/FA2/SDPA adapters; the legacy `cuda` label is an alias for that CUDA `auto` path, so PyTorch's native `torch.nn.attention.varlen` adapter is no longer required by this entry.
 
 A checkpoint directory must contain `transformer/`, `vae/` and `text_tokenizer/`. The dataset is DROID in LeRobot v3 layout. A parent containing both `success/` and `failure/` includes both roots; `--success-only` limits it to success. The episode split excludes validation episodes. Supply the recipe's `keep_ranges_1_0_1.json` through `--keep-ranges` to use the curated windows; omitting it trains all eligible windows and is recorded in the manifest.
 

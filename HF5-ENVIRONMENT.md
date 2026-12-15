@@ -112,7 +112,7 @@ PY
 
 ## 6. Cosmos 3 基线（GPU 与 Ascend 共用）
 
-Cosmos 3 的版本基线固定为 `torch 2.13.0 / transformers 5.17.0 / diffusers 0.35.2`。仅比较 `__version__` 不足以证明两端运行同一份 Cosmos 实现：补丁源码可以保留原版本号。两端都必须记录以下内容：
+Cosmos 3 的版本基线固定为 `torch 2.13.0 / transformers 5.17.0 / diffusers 0.40.0`。仅比较 `__version__` 不足以证明两端运行同一份 Cosmos 实现：补丁源码可以保留原版本号。两端都必须记录以下内容：
 
 ```bash
 python examples/worldmodel/cosmos3_harness/environment_report.py \
@@ -122,7 +122,7 @@ python examples/worldmodel/cosmos3_harness/environment_report.py \
 
 报告包含三个包的版本、导入路径与文件 SHA-256、`Cosmos3OmniTransformer` 是否存在及其源码文件摘要、Torch 是否提供 `torch.nn.attention.varlen.varlen_attn`，以及 checkpoint 名称与 revision。GPU 端与 Ascend 端应各保存一份，并在报告中注明 `torch.cuda`/`torch_npu`、CANN、HCCL 和 NCCL 的版本；平台运行库不要求相同。
 
-`diffusers==0.35.2` 的官方发行包未在本次核对中确认包含 `Cosmos3OmniTransformer`（上游 `v0.35.2` 路径查询为 404，`main` 存在）。若两端使用补丁或源码安装，必须在报告中体现为具体的安装来源与文件摘要，不能用普通 `pip install` 覆盖后仍声称版本一致。环境报告为 `transformer_class: false` 时，训练入口会明确报错，不应继续跑 benchmark。
+基线之所以是 0.40.0 而非更早：`Cosmos3OmniTransformer` 与 `AutoencoderKLWan` 自 0.40.0 起随官方发行包提供，而 `0.35.2` 的发行包在先前核对中未能确认包含前者（上游 `v0.35.2` 路径查询为 404，`main` 存在）。若两端使用补丁或源码安装，仍必须在报告中体现为具体的安装来源与文件摘要，不能用普通 `pip install` 覆盖后仍声称版本一致。环境报告为 `transformer_class: false` 时，训练入口会明确报错，不应继续跑 benchmark。
 
 复现检查：
 

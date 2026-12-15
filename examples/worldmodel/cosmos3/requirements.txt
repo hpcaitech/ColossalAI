@@ -29,11 +29,10 @@ torchvision
 # and measures nothing this example has measured. Every figure quoted in this example's docstrings was taken at
 # 0.40.0. Moving the pin means retaking them.
 #
-# This conflicts with requirements/requirements.txt, which pins diffusers==0.35.2 repo-wide: installing this
-# example leaves pip reporting "colossalai 0.5.0 requires diffusers==0.35.2, but you have diffusers 0.40.0".
-# The conflict predates this change and the example has never been installable under the repo pin, since the
-# classes it imports do not exist in 0.35.2. It is recorded here rather than worked around, because raising the
-# repo pin affects everything else that imports diffusers and is not this example's call to make.
+# requirements/requirements.txt pins the same 0.40.0 repo-wide, so installing this example no longer leaves pip
+# reporting a conflict. This line is kept rather than deferred to the repo pin because the reason for the exact
+# version differs: repo-wide it is a floor that happens to be exact, here it is the version the measurements
+# were taken at.
 diffusers==0.40.0
 
 # Ranged, by the rule at the top: safetensors reads a stored tensor back as it was written, so its version does
