@@ -101,7 +101,7 @@ pybind11 extension on the fly during initialization and accepts only
 headers. When no toolchain is present the launcher takes no card and no lock;
 it steps aside with exit code 2 and records the reason in `run.log`.
 
-The owner of `BMS-JSMX-20260720-02` installed `gcc-c++` and `libstdc++-devel`
+The owner of the NPU runner installed `gcc-c++` and `libstdc++-devel`
 on 2026-11-26, **so `gdn` now runs on bare metal on that host and no longer
 requires `--container`** (before then the host had only `gcc`, and GDN could
 run only inside the image). Running `gdn` on bare metal requires `PYTHONPATH`
@@ -142,7 +142,7 @@ missing.
 
 For scheduled runs, add the line below to the crontab of the account that owns
 scheduling. A shared account may not have that permission: `devuser` on
-`BMS-JSMX-20260720-02` is refused by both `crontab` and `at` and has no usable
+The NPU runner is refused by both `crontab` and `at` and has no usable
 `systemd --user`, so such a host needs a privileged account, a system-level
 `cron.d` entry, or a resident process to trigger it. Replace the example
 absolute paths with real ones. `npu-nightly.env` is the host's shell
@@ -173,12 +173,12 @@ internal registry. Take the local image ID once the build succeeds.
 
 ```bash
 docker build -f docker/torch213-npu/Dockerfile \
-  --build-arg NPU_IMAGE=image-cloud.luchentech.com/ascendai/torch-npu:2.13.0rc1-cann9.1.0-910b-openeuler24.03-py3.12 \
+  --build-arg NPU_IMAGE=ascendai/torch-npu:2.13.0rc1-cann9.1.0-910b-openeuler24.03-py3.12 \
   -t colossalai-npu-ci:torch213 .
 docker image inspect --format '{{.Id}}' colossalai-npu-ci:torch213
 ```
 
-Docker on `BMS-JSMX-20260720-02` is **18.09.0 (API 1.39)**, which settles
+Docker on the NPU runner is **18.09.0 (API 1.39)**, which settles
 three things. First, the container launcher cannot use flags that exist only
 in later versions: `--pull` did not reach `docker create` until 20.10, and
 18.09 exits on an unknown flag before it creates the container, which would
@@ -229,7 +229,7 @@ the image's `/etc/passwd` and `/etc/group`, appends an entry for the host user,
 and binds both in read-only. Ascend's trace layer resolves the caller through
 `getpwuid` while the device initialises and treats a miss as fatal, after which
 HCCL cannot start: `hcclGetRootInfo` returns 19 and every collective fails with
-`ra init failed, return[19]`. On `BMS-JSMX-20260720-02` a one-rank HCCL
+`ra init failed, return[19]`. On the NPU runner a one-rank HCCL
 `all_reduce` fails as uid 1001 and passes as uid 0, and still passes as uid 0
 with `--cap-drop=ALL`, so this is neither capabilities nor file permissions; it
 is also unaffected by `/etc/hccn.conf`, the log directory and `--network none`.
