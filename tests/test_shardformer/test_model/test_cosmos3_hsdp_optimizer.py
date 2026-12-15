@@ -49,6 +49,15 @@ def _zero(model, shard_group, replica_group, partition_grad, offload, overlap_al
     )
 
 
+def _strip_private(state):
+    """Drop framework bookkeeping (the fp32 master travels as _colossalai_master_param for exact resume);
+    the dense AdamW baseline has no such keys. The ZeRO-to-ZeRO roundtrip below compares them exactly."""
+    if isinstance(state, dict):
+        return {k: _strip_private(v) for k, v in state.items()
+                if not (isinstance(k, str) and k.startswith("_colossalai_"))}
+    return state
+
+
 def _compare_state(actual, expected):
     if isinstance(expected, torch.Tensor):
         torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=2e-5, atol=2e-6)
@@ -99,7 +108,7 @@ def _run_config(shard_group, replica_group, partition_grad, offload, overlap_all
         optimizer.zero_grad()
         # Every replica's gathered optimizer moments/step must agree with the dense AdamW baseline.
         state = optimizer.state_dict()
-        _compare_state(state, reference_optimizer.state_dict())
+        _compare_state(_strip_private(state), reference_optimizer.state_dict())
         assert all(
             parameter.device.type == "cpu" for group in optimizer.optim.param_groups for parameter in group["params"]
         )
