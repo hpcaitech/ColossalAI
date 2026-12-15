@@ -141,6 +141,7 @@ class RunControl:
         self._step = 0
         self._last_published: Any = None
         self._flag = None
+        self._warn_about_an_unstamped_request()
         self.error: Optional[str] = None
 
     # -- lifecycle ----------------------------------------------------------------------------------------
@@ -165,6 +166,28 @@ class RunControl:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=self.poll_seconds + 5)
         self._publish(force=True)
+        self._remove_handled_request()
+
+    def _remove_handled_request(self) -> None:
+        """Take away the request this run acted on, so it cannot also stop the next one.
+
+        The file surviving a stop is what makes an in-place resume stop again, and the request that caused
+        the stop has served its purpose: ``status.json`` records what happened, including the id. Only rank
+        zero removes it, only when the file on disk is still the same request, and a failure to remove it is
+        not worth failing a run that has otherwise stopped cleanly.
+        """
+        with self._lock:
+            handled = self._request
+        if handled is None or self.rank != 0:
+            return
+        current = read_request(self.request_path)
+        if current is None or current.request_id != handled.request_id:
+            return
+        try:
+            self.request_path.unlink()
+            print(f"[control] removed the {handled.action!r} request this run acted on", flush=True)
+        except OSError:
+            pass
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
@@ -176,6 +199,30 @@ class RunControl:
             self._stop_event.wait(self.poll_seconds)
 
     # -- request handling ---------------------------------------------------------------------------------
+
+    def _warn_about_an_unstamped_request(self) -> None:
+        """Say so when a request that names no run is already on disk at startup.
+
+        ``request.json`` is left behind when a run stops, and ``_matches_this_run`` accepts a request with no
+        ``run_started_at`` because it cannot tell whose it is: ``_seen`` is per-watcher, so a resume reusing
+        this directory reads the previous attempt's file and stops again on its first boundary.
+
+        Refusing such a request at startup was tried and is wrong. Writing the request and *then* launching is
+        a supported way to stop a run at its first boundary -- the entry's own tests do it -- and nothing in
+        the file distinguishes that from a leftover: both are unstamped and both predate the process. So this
+        only warns, the stop still happens, and the run removes the request it acted on (see ``close``) so that
+        the file cannot reach the next run. An upgrade across a run that did not exit cleanly still needs the
+        directory cleaned by hand; README.md says so.
+        """
+        request = read_request(self.request_path)
+        if request is None or request.run_started_at is not None:
+            return
+        print(
+            f"[control] a {request.action!r} request with no run_started_at is already in {self.directory}. "
+            "It will be honoured by this run. If it belongs to a previous attempt, remove it now; a request "
+            "carrying run_started_at is checked against the run it names.",
+            flush=True,
+        )
 
     def _matches_this_run(self, request: ControlRequest) -> bool:
         if request.run_started_at is None or self.run_started_at is None:

@@ -15,6 +15,7 @@ import argparse
 import contextlib
 import hashlib
 import importlib
+import json
 import math
 import os
 import random
@@ -85,11 +86,10 @@ from examples.worldmodel.cosmos3_harness.checkpoint import (
     save_checkpoint,
     validate_checkpoint,
 )
-from examples.worldmodel.cosmos3_harness.checkpoint_ledger import CheckpointLedger
 from examples.worldmodel.cosmos3_harness.optim import build_adamw
 from examples.worldmodel.cosmos3_harness.run_context import collect_rank_identity, collect_run_identity, enrich_manifest
 from examples.worldmodel.cosmos3_harness.run_control import RunControl
-from examples.worldmodel.cosmos3_harness.training_heartbeat import TrainingHeartbeat, write_terminal
+from examples.worldmodel.cosmos3_harness.training_heartbeat import write_terminal
 from examples.worldmodel.cosmos3_harness.training_metrics import (
     ASCEND_910B2_CUBE_PEAK_TFLOPS,
     AnomalyDetector,
@@ -471,13 +471,8 @@ def parse_args(argv=None):
     parser.add_argument("--metrics-every", type=int, default=10)
     parser.add_argument("--metrics-dir", type=Path)
     parser.add_argument("--run-id", help="Override the generated run identifier (used by external launchers).")
-    parser.add_argument("--run-name", help="Human-readable name shown by the monitor.")
-    parser.add_argument("--log-path", help="Path of this run's stdout log, so the dashboard can tail it.")
-    parser.add_argument("--heartbeat-seconds", type=float, default=2.0, help="Liveness heartbeat interval.")
-    parser.add_argument(
-        "--no-heartbeat", action="store_true", help="Disable the liveness heartbeat (benchmark purity)."
-    )
-    parser.add_argument("--no-checkpoint-ledger", action="store_true", help="Disable the checkpoint ledger.")
+    parser.add_argument("--run-name", help="Human-readable name for this run; recorded in the manifest.")
+    parser.add_argument("--log-path", help="Path of this run's stdout log; recorded in the manifest.")
     parser.add_argument(
         "--graceful-stop",
         action=argparse.BooleanOptionalAction,
@@ -721,8 +716,6 @@ def parse_args(argv=None):
         parser.error("--fuse-vae-norm and --vae-norm-kernel are alternative WanRMS_norm patchers; choose one")
     if args.dit_norm_kernel and args.dit_sum_mean_norm:
         parser.error("--dit-norm-kernel and --dit-sum-mean-norm are alternative Cosmos3NemotronRMSNorm patchers")
-    if args.heartbeat_seconds <= 0:
-        parser.error("--heartbeat-seconds must be positive")
     if args.vae_encode_batch < 0 or args.vae_chunk_frames < 0 or args.vae_chunk_frames % 4:
         parser.error("VAE batch must be nonnegative; chunk frames must be a nonnegative multiple of four")
     modes = {args.vae_compile} - {"none"}
@@ -1005,11 +998,28 @@ def maybe_empty_cache(threshold_bytes: float, device) -> bool:
     return low
 
 
-def flush_pending(pending, ledger, stats):
+def generation_bytes(generation) -> int:
+    """Bytes a published generation occupies, read from its own manifest.
+
+    ``complete.json`` carries ``total_bytes`` gathered across the ranks, and that gather is the only record of
+    the rank files written on other nodes: under a node-local ``--out`` a walk from here sees this node's
+    copies and nothing else, so it under-reports the generation by every other node's RNG, master weights and
+    EMA shadow. The checkpoint ledger used to report this number.
+    """
+    try:
+        payload = json.loads((Path(generation) / "complete.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    total = payload.get("total_bytes")
+    return int(total) if isinstance(total, int) and total >= 0 else 0
+
+
+def flush_pending(pending, stats):
     """Publish every finished asynchronous generation. Collective: every rank calls this."""
     while pending:
-        checkpoint, checkpoint_id = pending.pop(0)
-        flush_checkpoint(checkpoint, ledger=ledger, checkpoint_id=checkpoint_id, stats=stats)
+        generation = flush_checkpoint(pending.pop(0))
+        stats["count"] += 1
+        stats["bytes"] += generation_bytes(generation)
 
 
 def fix_checkpoint_modes(save_dir: Path, coord: DistCoordinator):
@@ -1361,34 +1371,16 @@ def main():
                 "format": "immutable_generation",
             },
             "save_kind": "resumable_generation",
-            # Read by the monitor's checkpoint header; keep the flat keys it already understands.
+            # Flat duplicates of the nested values above, for readers that only look at the top level.
             "save_every": args.save_every,
             "save_every_epoch": bool(args.save_every_epoch),
             "async_save": bool(args.async_save),
         },
         log_path=args.log_path,
-        heartbeat_seconds=args.heartbeat_seconds,
         metrics_every=args.metrics_every,
         log_every=args.log_every,
     )
     metrics.start(manifest)
-    heartbeat = None
-    if not args.no_heartbeat:
-        heartbeat = TrainingHeartbeat(
-            metrics_dir,
-            coord.rank,
-            device,
-            args.heartbeat_seconds,
-            run_id=manifest.get("run_id"),
-            world_size=coord.world_size,
-            local_rank=rank_identity.get("local_rank"),
-            device_name=rank_identity.get("device_name"),
-        ).start()
-    ledger = (
-        None
-        if args.no_checkpoint_ledger or coord.rank != 0
-        else CheckpointLedger(metrics_dir, rank=coord.rank, run_id=manifest.get("run_id"), world_size=coord.world_size)
-    )
 
     def save_ema(step: int) -> None:
         """Export the recipe's averaged weights beside the resumable generation.
@@ -1433,52 +1425,40 @@ def main():
     last_values = None
     best_loss = None
     checkpoint_stats = {"count": 0, "bytes": 0}
+    # The heartbeat thread used to sample device_used_gib every couple of seconds and keep the maximum.
+    # Without it the only remaining sample points are the metrics steps, so the peak is taken there; an
+    # instantaneous read on the way out would miss every earlier high-water mark, which is the number this
+    # field is for. It is therefore as dense as --metrics-every makes it, and no denser.
+    peak_device_used_gib = 0.0
 
     def save_generation(current_step, reason=None):
         """Publish the previous generation, then write the one for ``current_step``; returns its exposed cost."""
-        flush_pending(pending_checkpoints, ledger, checkpoint_stats)
-        checkpoint_id = None
-        if ledger is not None:
-            checkpoint_id = ledger.begin(
-                step=current_step,
-                kind="resumable_generation",
-                path=checkpoint_root,
-                async_=args.async_save,
-                format_="immutable_generation",
-                schedule_every=args.save_every,
-                extra={"reason": reason} if reason else None,
-            )
+        flush_pending(pending_checkpoints, checkpoint_stats)
+        if reason:
+            # The only record of why an off-schedule generation exists, now that the ledger is gone.
+            coord.print_on_master(f"[ckpt] saving step {current_step} ({reason})")
         save_started = time.perf_counter()
-        try:
-            pending_checkpoint = save_checkpoint(
-                checkpoint_root,
-                model,
-                optimizer,
-                {"step": current_step, "epoch": epoch, "sampler_cursor": batches_in_epoch, "config": ckpt_config},
-                booster=booster,
-                async_=args.async_save,
-                on_rank_state=capture_rank_state,
-                rank_tensors={"ema": ema.state_payload()} if ema is not None else None,
-                chmod=True,
-            )
-            if ema is not None:
-                save_ema(current_step)
-        except Exception as exc:
-            if ledger is not None and checkpoint_id is not None:
-                ledger.fail(checkpoint_id, f"{type(exc).__name__}: {exc}")
-            raise
+        # No try/except here: the one that used to wrap this existed only to tell the checkpoint ledger the
+        # save had failed before re-raising. A failure now propagates the same way it did then.
+        pending_checkpoint = save_checkpoint(
+            checkpoint_root,
+            model,
+            optimizer,
+            {"step": current_step, "epoch": epoch, "sampler_cursor": batches_in_epoch, "config": ckpt_config},
+            booster=booster,
+            async_=args.async_save,
+            on_rank_state=capture_rank_state,
+            rank_tensors={"ema": ema.state_payload()} if ema is not None else None,
+            chmod=True,
+        )
+        if ema is not None:
+            save_ema(current_step)
         cost_ms = (time.perf_counter() - save_started) * 1e3
         if args.async_save:
-            pending_checkpoints.append((pending_checkpoint, checkpoint_id))
-        elif ledger is not None and checkpoint_id is not None:
-            finished = ledger.end(
-                checkpoint_id,
-                status="complete",
-                path=pending_checkpoint.generation,
-                generation=pending_checkpoint.generation.name,
-            )
+            pending_checkpoints.append(pending_checkpoint)
+        else:
             checkpoint_stats["count"] += 1
-            checkpoint_stats["bytes"] += int(finished.get("bytes") or 0)
+            checkpoint_stats["bytes"] += generation_bytes(pending_checkpoint.generation)
         return cost_ms
 
     empty_cache_bytes = empty_cache_threshold_gib(args.vae_norm_kernel) * 2**30
@@ -1501,8 +1481,6 @@ def main():
                 )
                 active_profiler.start()
                 print(f"[profile] step {step_index} -> {profile_dir}", flush=True)
-            if heartbeat:
-                heartbeat.update("data", step=step_index)
             record_now = step_index == 0 or (step_index + 1) % args.metrics_every == 0
             print_now = step_index == 0 or (step_index + 1) % args.log_every == 0
             if record_now:
@@ -1567,20 +1545,14 @@ def main():
                             f"[pack-hash] inputs {_tensor_digest(inputs)} targets {_tensor_digest(targets)}",
                             flush=True,
                         )
-                if heartbeat:
-                    heartbeat.update("forward", step=step_index, microstep=microstep + 1, microsteps=args.grad_accum)
                 with watch.section("forward"):
                     out = model(**inputs)
                     raw_loss, components = compute_loss(out, targets, return_components=True)
-                if heartbeat:
-                    heartbeat.update("backward", step=step_index, microstep=microstep + 1, microsteps=args.grad_accum)
                 with watch.section("backward"):
                     booster.backward(raw_loss / args.grad_accum, optimizer)
                 window.add(meta.num_samples, meta, raw_loss, components, wait_ms)
             if args.async_save:
                 booster.checkpoint_io.synchronize()
-            if heartbeat:
-                heartbeat.update("optimizer", step=step_index)
             with watch.section("optim"):
                 # The reference's order for one applied update: the schedule's rate for this zero-based
                 # index, the step, then the EMA with that same index, then the gradients are cleared
@@ -1599,8 +1571,6 @@ def main():
                 active_profiler.stop()
                 print("[profile] stopped", flush=True)
             step = step_index + 1
-            if heartbeat:
-                heartbeat.update("step_complete", step=step)
             control.mark("step_complete", step=step)
             dispatch_ms = (time.perf_counter() - window_start) * 1e3
             if record_now or print_now:
@@ -1675,6 +1645,8 @@ def main():
                     "mfu_vae": step_mfu(vae_ms, step_flops["flops_vae"], 1, peak_tflops),
                     "vae_ms": vae_ms,
                 }
+                step_memory = device_memory_gib()
+                peak_device_used_gib = max(peak_device_used_gib, step_memory.get("device_used_gib") or 0.0)
                 metrics.step(
                     step,
                     **sections,
@@ -1701,7 +1673,7 @@ def main():
                         "grad_norm": get_grad_norm() if get_grad_norm else None,
                         **optimizer_learning_rates(optimizer),
                     },
-                    mem=device_memory_gib(),
+                    mem=step_memory,
                 )
             periodic_save = step % args.save_every == 0
             epoch_save = args.save_every_epoch and epoch_wrapped
@@ -1731,31 +1703,26 @@ def main():
                 raise
         # Confirm the last generation before the run is reported complete.
         try:
-            flush_pending(pending_checkpoints, ledger, checkpoint_stats)
+            flush_pending(pending_checkpoints, checkpoint_stats)
         except BaseException:
             stopped = False
             raise
         completed = not stopped
     finally:
         # Cleanup runs even if shutdown_dataloader raises, and the shutdown exception still propagates after the
-        # terminal/metrics files are written.  A monitor must see "failed", not a run that silently disappears.
+        # terminal/metrics files are written.  The terminal file is how a reader tells "failed" from a run that
+        # silently disappeared, so it has to be written on the way out of a failure too.
         final_phase = "completed" if completed else ("stopped" if stopped else "failed")
         try:
             shutdown_dataloader(iterator)
         finally:
             if pending_checkpoints:
                 try:
-                    flush_pending(pending_checkpoints, ledger, checkpoint_stats)
+                    flush_pending(pending_checkpoints, checkpoint_stats)
                 except Exception:
                     # Never let a failed flush hide the exception that brought us into this finally.
                     if completed or stopped:
                         raise
-            if ledger is not None:
-                ledger.complete_pending(status="complete" if completed else ("stopped" if stopped else "aborted"))
-                ledger.close()
-            if heartbeat:
-                heartbeat.update(final_phase, step=step)
-                heartbeat.close()
             control.mark(final_phase, step=step)
             control.close()
             memory = device_memory_gib()
@@ -1783,9 +1750,8 @@ def main():
                     "run_id": manifest.get("run_id"),
                     "last_loss": (last_values or {}).get("total"),
                     "best_loss": best_loss,
-                    "peak_device_used_gib": (
-                        heartbeat.peak if heartbeat is not None else memory.get("device_used_gib")
-                    ),
+                    "peak_device_used_gib": max(peak_device_used_gib, memory.get("device_used_gib") or 0.0) or None,
+                    "device_used_gib_at_exit": memory.get("device_used_gib"),
                     "checkpoint_count": checkpoint_stats["count"],
                     "checkpoint_bytes": checkpoint_stats["bytes"],
                     "selective_checkpointing": get_cosmos3_selective_checkpoint_stats(target),

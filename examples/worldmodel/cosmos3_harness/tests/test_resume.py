@@ -228,7 +228,7 @@ def test_objective_validation_and_cli():
 def test_policy_rejects_incompatible_device_before_loading(tmp_path):
     from examples.worldmodel.cosmos3_harness.robolab_policy import DroidWamPolicy
 
-    with pytest.raises(ValueError, match="requires that device"):
+    with pytest.raises(ValueError, match="requires a CUDA device"):
         DroidWamPolicy.from_pretrained(tmp_path, transformer_path=None, config={}, device="cpu", backend="cuda")
 
 

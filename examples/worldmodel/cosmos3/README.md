@@ -2,6 +2,98 @@
 
 This example follows `action_policy_droid_nano` with the diffusers Cosmos 3 model and ColossalAI two-way attention. It trains the generation tower and action heads while freezing the AR tower. It supports Ascend and CUDA; the accelerator chooses the device and communication backend, independently of the attention and optimizer choices.
 
+## Getting started
+
+The rest of this file is the contract: what each flag means and what was measured. This section is the path
+through it -- what to install, what has to be on disk, one command that proves the install, the recipe that was
+actually trained, and what a resume refuses to do.
+
+### What it runs on
+
+The accelerator chooses the device and communication backend. The recipe in this file was trained on **six
+nodes of eight Ascend 910B2 (64 GB)**; CUDA is supported by the same entry. One card is enough for the smoke
+run below, and the tests under `tests/` run on CPU.
+
+### Install
+
+1. ColossalAI in the accelerator's supported PyTorch environment (`torch_npu` on Ascend).
+2. This directory's [requirements.txt](requirements.txt) -- the value-transforming dependencies are pinned
+   exactly, diffusers 0.40.0 and PyAV 18.1.0 among them, because a version skew on this path does not announce
+   itself. See the comments in that file for which pins are load-bearing and why.
+3. The packages [vendor/README.md](vendor/README.md) installs by hand rather than by resolution, `lerobot`
+   among them. Resolving `lerobot`'s own closure would pull diffusers and PyAV back down over the pins above,
+   so that file lists each one with the version it is pinned to and why.
+
+Note the one conflict: the repository pins diffusers 0.35.2 and this example's model classes need 0.40.0, so
+`pip` reports the mismatch after installing this directory. The example does not change the repository-wide
+pin.
+
+### What has to be on disk
+
+| | |
+| --- | --- |
+| checkpoint | A directory with `transformer/`, `vae/` and `text_tokenizer/`. `Cosmos3-Edge` to train the released recipe from the base model; `Cosmos3-Edge-Policy-DROID` with `--no-reinit-action-head` to continue from a trained policy. |
+| dataset | DROID in LeRobot v3 layout. A parent holding `success/` and `failure/` uses both; `--success-only` limits it to success. |
+| curated windows | The recipe's `keep_ranges_1_0_1.json`, through `--keep-ranges`. Its keys are composite `gs://` URIs, so the reader also needs the prefix in front of the episode ids -- `export DROID_FILTER_SOURCE_PREFIX=gs://xembodiment_data/r2d2/r2d2-data-full` for the released file. Without the file every eligible window is trained, and the manifest records which. |
+| action cache (optional) | `--action-cache` keeps decoded action/state tensors off the hot path. |
+
+### Prove the install on one card
+
+```bash
+python -m torch.distributed.run --nproc_per_node=1 train_sft.py \
+    --data /path/to/Cosmos3-DROID/success \
+    --checkpoint /path/to/Cosmos3-Edge-Policy-DROID \
+    --no-reinit-action-head --zero-stage 0 \
+    --samples-per-rank 1 --grad-accum 1 --max-iter 10 --max-episodes 8
+```
+
+Ten optimizer steps on eight episodes. What to read in the first lines: `[data] N window(s) from reader ...`
+has to be non-zero, and `[data] pipeline from ...` has to name the copy under `vendor/` unless you meant to run
+against an installed cosmos-framework -- the whole point of the vendored tree is that a run which quietly used
+the other one is comparing something else.
+
+### The recipe that was trained
+
+Six nodes, `--nnodes=6 --nproc_per_node=8`, one `torch.distributed.run` per node:
+
+```bash
+python -m torch.distributed.run --nnodes=6 --node_rank=$RANK --master_addr=$MASTER --nproc_per_node=8 \
+    train_sft.py \
+    --checkpoint /path/to/Cosmos3-Edge --reinit-action-head \
+    --data /path/to/Cosmos3-DROID --dataset example --success-only \
+    --keep-ranges /path/to/keep_ranges_1_0_1.json \
+    --action-cache /path/to/action_cache \
+    --out /local/disk/run --metrics-dir /shared/runs/<name>/metrics --run-name <name> \
+    --samples-per-rank 24 --grad-accum 7 --hsdp-shard-size 8 \
+    --max-iter 15523 --save-every 500 \
+    --num-workers 4 --worker-threads 8 --prefetch-factor 4 --vae-encode-batch 8 \
+    --image-augmentation torchvision --ema \
+    --fast-vae-encoder --vae-norm-kernel --dit-sum-mean-norm --video-uint8
+```
+
+The groups, in the order they appear: what to train and from where; which windows; where the run is written;
+the batch shape; how long and how often to checkpoint; the host-side data pipeline; and the Ascend
+optimizations, each of which is an opt-in documented under [Experimental VAE options](#experimental-vae-options).
+
+Effective global batch is `samples_per_rank × grad_accum × independent_DP_replicas` = `24 × 7 × 48` = **8064**.
+Changing the node count changes that product, so `--samples-per-rank` and `--grad-accum` are not portable
+defaults -- they encode this topology.
+
+`--out` on each node's **local** disk is deliberate and resume handles it; `--metrics-dir` can be shared so one
+place holds every node's JSONL. Note that the control directory follows the metrics directory, not `--out`.
+
+### Resuming, and what it refuses
+
+`--resume <run dir or checkpoint-*>` continues the same trajectory, skipping the batches the saved step already
+consumed instead of re-decoding them. It is refused unless the topology, batching, data and seed fingerprint
+match, which is the point: a resume that quietly trains something else is worse than one that stops.
+
+Before resuming a multi-node run, `scripts/check_checkpoint_complete.py <run-dir> --world 48` says whether a
+node can take part -- each node holds the only copy of its own ranks' RNG, master weights and EMA shadow.
+
+If a stop request is still sitting in the control directory from a previous attempt, clear it first; see
+[What a run writes](#what-a-run-writes).
+
 ## Alignment reference
 
 The integration uses the numerical/data contracts merged into official `npu/dev` at `7c8bd8af36ef5f095c855193ae77c2366c5865f5` (2026-11-12): [6516](https://github.com/hpcaitech/ColossalAI/pull/6516), [6518](https://github.com/hpcaitech/ColossalAI/pull/6518), [6519](https://github.com/hpcaitech/ColossalAI/pull/6519), [6522](https://github.com/hpcaitech/ColossalAI/pull/6522), [6525](https://github.com/hpcaitech/ColossalAI/pull/6525) and the follow-up [6526](https://github.com/hpcaitech/ColossalAI/pull/6526). This branch syncs that state and keeps the local CP, HSDP, selective checkpointing, VAE and replay extensions on top; where the two implement the same contract, the official data/precision semantics are unchanged. The synced reference recipe is under [upstream](upstream/README.md).
@@ -115,45 +207,40 @@ AOT uses private runner/rank/process package paths, negative-caches compile/gate
 
 Historical speed figures measured before the alignment fixes or with the old loose AOT gate do not establish the speed or correctness of this version. No new GPU/NPU performance claim is made here.
 
-## Monitoring
+## What a run writes
 
-`train_sft.py` writes per-rank JSONL metrics, a run manifest, and (on rank 0) one aggregated record per log step. The optional [`cosmos3_monitor`](../cosmos3_monitor/README.md) package turns a directory of those run folders into a dashboard with live charts, the full launch/config record, node × card topology, a checkpoint ledger, dashboard-only alerts, and stop/resume buttons.
+`train_sft.py` writes per-rank JSONL metrics, a run manifest, and (on rank 0) one aggregated record per log step, all under `<out>/metrics/`. On the way out each rank writes a terminal record there as well, with the final phase and whether the run completed, stopped or failed; that file is how a reader tells a failure from a run that silently disappeared, so it is written even when the shutdown itself raises.
 
-Enable the lightweight hooks explicitly when you want the extra files:
+`--no-aggregate-metrics` turns off the rank-0 aggregation for a benchmark that must be free of it. `--run-name` and `--log-path` are recorded in the manifest and change nothing else.
 
-```bash
-bash examples/worldmodel/cosmos3/scripts/train_with_monitor.sh \
-    --run-dir /path/to/run --interval 5 -- \
-    python -m torch.distributed.run --nproc_per_node=8 train_sft.py \
-        --data /path/to/Cosmos3-DROID --checkpoint /path/to/Cosmos3-Edge \
-        --out /path/to/run --log-path /path/to/train.log
-```
+`--graceful-stop` (default on) stops the run after its current step so it can be resumed later. A watcher thread reads `request.json` in the control directory; when the loop agrees it writes one more generation for exactly that step and exits as `stopped` (not `failed`), so `--resume` continues from there.
 
-Then serve the dashboard from the node or a workstation:
+The request has to name the run it belongs to, and it has to appear whole. `run_started_at` is how a watcher tells this run's request from the previous attempt's: the file is left behind when the run stops, and a resume that reuses the same output directory would otherwise accept it again. A request that names no run is still honoured -- writing one and then launching is how a run is stopped at its first boundary -- but it is announced on stdout at startup, and the run **removes the request it acted on** when it exits, so it cannot also stop the next one. A run that did not exit cleanly leaves it behind: clear the control directory before resuming in place, or stamp requests so the watcher can tell them apart.
+
+Both paths come from the **metrics directory**, not from `--out`: the control directory is its sibling. With the default that is `<out>/metrics/run.json` and `<out>/control/request.json`, but `--metrics-dir D` moves them to `D/run.json` and `D/../control/request.json`. Take the start time from this run's `run.json`, and move the file into place rather than writing it where the watcher can read a half-written copy:
 
 ```bash
-python -m examples.worldmodel.cosmos3_monitor serve --roots /path/to/runs --port 18790
+METRICS=/path/to/run/metrics        # whatever --metrics-dir resolved to
+python - "$METRICS" <<'PY'
+import json, os, sys, time, uuid
+from pathlib import Path
+metrics = Path(sys.argv[1])
+control = metrics.parent / "control"   # RunControl(metrics_dir.parent): the control dir is a sibling
+started_at = json.loads((metrics / "run.json").read_text())["started_at"]
+payload = {
+    "action": "stop",
+    "request_id": uuid.uuid4().hex,
+    "requested_at": time.time(),
+    "run_started_at": started_at,
+}
+control.mkdir(parents=True, exist_ok=True)
+tmp = control / ".request.json.new"
+tmp.write_text(json.dumps(payload))
+os.replace(tmp, control / "request.json")   # same directory, so the rename is atomic
+PY
 ```
 
-When every node keeps `--out` on its own local disk, rank 0 can read only its own rank files. Start the
-dashboard on a host that can SSH to all nodes and mirror them instead:
-
-```bash
-python -m examples.worldmodel.cosmos3_monitor mirror \
-    --cache-root ~/.cache/cosmos3_monitor/mirror \
-    --nodes node1,node5,node6,node7,node8,node9 \
-    --run-id <run> --out <out> --metrics-dir <out>/metrics \
-    --agent-path <shared-path>/remote_agent.py \
-    --remote-prefix 'docker exec <container-name>' --interval 5
-python -m examples.worldmodel.cosmos3_monitor serve --roots ~/.cache/cosmos3_monitor/mirror --port 18790
-```
-
-The mirror merges every node's rank, heartbeat, terminal and system files; the dashboard then reports all 48
-ranks, per-node coverage and a node with no heartbeat. See the monitor README for the full option list.
-
-The hooks do not add work on non-log steps, except the stop agreement described next. Use `--no-heartbeat`, `--no-checkpoint-ledger` and `--no-aggregate-metrics` for a benchmark that must be free of them, and `COSMOS3_MONITOR_COLLECT=0` to skip the per-node system collector.
-
-`--graceful-stop` (default on) lets the dashboard stop the run after its current step and resume it later. A watcher thread reads `<out>/control/request.json`; when the loop agrees, it writes one more generation for exactly that step and exits as `stopped` (not `failed`), so `--resume` continues from there. The agreement is one four-byte all-reduce per step — the only per-step collective this entry adds — because every rank must leave on the same iteration. `--no-graceful-stop` removes it and the dashboard then reports the run as not stoppable; `--stop-poll-every N` trades a later stop for fewer collectives and `--control-poll-seconds` tunes the watcher. To resume from the dashboard, start the server with `--launch-template` (see the monitor README); otherwise it shows the exact `--resume` argument to add by hand.
+A request with no `run_started_at` is accepted by any run that reads it after startup, which is what makes a stale one dangerous; `request_id` only deduplicates within one process. The agreement is one four-byte all-reduce per step — the only per-step collective this entry adds — because every rank must leave on the same iteration. `--no-graceful-stop` removes it; `--stop-poll-every N` trades a later stop for fewer collectives and `--control-poll-seconds` tunes the watcher.
 
 ## Validation
 
