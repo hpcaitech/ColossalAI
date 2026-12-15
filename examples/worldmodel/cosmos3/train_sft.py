@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import importlib
+import json
 import math
 import os
 import random
@@ -967,11 +968,19 @@ def maybe_empty_cache(threshold_bytes: float, device) -> bool:
 
 
 def generation_bytes(generation) -> int:
-    """Bytes a published generation occupies. The checkpoint ledger used to report this number."""
+    """Bytes a published generation occupies, read from its own manifest.
+
+    ``complete.json`` carries ``total_bytes`` gathered across the ranks, and that gather is the only record of
+    the rank files written on other nodes: under a node-local ``--out`` a walk from here sees this node's
+    copies and nothing else, so it under-reports the generation by every other node's RNG, master weights and
+    EMA shadow. The checkpoint ledger used to report this number.
+    """
     try:
-        return sum(path.stat().st_size for path in Path(generation).rglob("*") if path.is_file())
-    except OSError:
+        payload = json.loads((Path(generation) / "complete.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return 0
+    total = payload.get("total_bytes")
+    return int(total) if isinstance(total, int) and total >= 0 else 0
 
 
 def flush_pending(pending, stats):
@@ -1333,6 +1342,11 @@ def main():
     last_values = None
     best_loss = None
     checkpoint_stats = {"count": 0, "bytes": 0}
+    # The heartbeat thread used to sample device_used_gib every couple of seconds and keep the maximum.
+    # Without it the only remaining sample points are the metrics steps, so the peak is taken there; an
+    # instantaneous read on the way out would miss every earlier high-water mark, which is the number this
+    # field is for. It is therefore as dense as --metrics-every makes it, and no denser.
+    peak_device_used_gib = 0.0
 
     def save_generation(current_step, reason=None):
         """Publish the previous generation, then write the one for ``current_step``; returns its exposed cost."""
@@ -1531,6 +1545,8 @@ def main():
                     "mfu_vae": step_mfu(vae_ms, step_flops["flops_vae"], coord.world_size, peak_tflops),
                     "vae_ms": vae_ms,
                 }
+                step_memory = device_memory_gib()
+                peak_device_used_gib = max(peak_device_used_gib, step_memory.get("device_used_gib") or 0.0)
                 metrics.step(
                     step,
                     **sections,
@@ -1557,7 +1573,7 @@ def main():
                         "grad_norm": get_grad_norm() if get_grad_norm else None,
                         **optimizer_learning_rates(optimizer),
                     },
-                    mem=device_memory_gib(),
+                    mem=step_memory,
                 )
             if step % args.save_every == 0:
                 # Publish the previous generation before staging into the pinned buffers it reads.
@@ -1630,7 +1646,8 @@ def main():
                     "run_id": manifest.get("run_id"),
                     "last_loss": (last_values or {}).get("total"),
                     "best_loss": best_loss,
-                    "peak_device_used_gib": memory.get("device_used_gib"),
+                    "peak_device_used_gib": max(peak_device_used_gib, memory.get("device_used_gib") or 0.0) or None,
+                    "device_used_gib_at_exit": memory.get("device_used_gib"),
                     "checkpoint_count": checkpoint_stats["count"],
                     "checkpoint_bytes": checkpoint_stats["bytes"],
                     "selective_checkpointing": get_cosmos3_selective_checkpoint_stats(target),

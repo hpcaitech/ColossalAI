@@ -32,9 +32,11 @@ if [ -z "$NODES" ] || [ -z "$MASTER" ]; then
 fi
 read -r -a NODE_LIST <<<"$NODES"
 
-# Refuse to start on a node that is already training, and say which.
+# Refuse to start on a node that is already training, and say which.  The exclusion stays even though this
+# tree no longer ships a collector: a node upgraded while the previous launcher's collector is still running
+# has "--entry train_sft.py" in that process's command line, and counting it makes an idle node look busy.
 busy=$(for node in "${NODE_LIST[@]}"; do
-  ssh -o ConnectTimeout=15 "$node" "docker exec <container-name> bash -lc 'ps -eo args | grep -c \"[t]rain_sft.py\"'" 2>/dev/null
+  ssh -o ConnectTimeout=15 "$node" "docker exec <container-name> bash -lc 'ps -eo args | grep \"[t]rain_sft.py\" | grep -vc cosmos3_monitor'" 2>/dev/null
 done | paste -sd, -)
 if echo "$busy" | grep -qvE '^(0,)*0$'; then
   echo "refusing to start: per-node train_sft.py counts are [$busy] over ${NODE_LIST[*]}" >&2
