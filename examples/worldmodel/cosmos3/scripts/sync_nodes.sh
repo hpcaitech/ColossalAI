@@ -5,7 +5,7 @@
 #
 # The nodes run the code from /mnt/disk0/<user>/nzf/ColossalAI (node-local disk, not NFS: see
 # docs/../draft_cosmos3_online_opt_zh.md F27).  Everything the trainer imports must go together --
-# examples/worldmodel/cosmos3, .../cosmos3_harness and .../cosmos3_monitor -- plus colossalai/ for the
+# examples/worldmodel/cosmos3 and .../cosmos3_harness -- plus colossalai/ for the
 # plugin changes; syncing one directory alone produces an ImportError on the node (or, worse, a mixed
 # pair of files that runs).
 #
@@ -18,11 +18,11 @@ DEST=${DEST:-/mnt/disk0/<user>/nzf/ColossalAI}
 REPO=$(cd "$(dirname "$0")/../../../.." && pwd)
 TRIES=${TRIES:-6}
 
-SYNC=(examples/worldmodel/cosmos3 examples/worldmodel/cosmos3_harness examples/worldmodel/cosmos3_monitor
+SYNC=(examples/worldmodel/cosmos3 examples/worldmodel/cosmos3_harness
       examples/__init__.py colossalai .pre-commit-config.yaml)
 
 KEY_FILES="examples/worldmodel/cosmos3/train_sft.py examples/worldmodel/cosmos3_harness/checkpoint.py
-           examples/worldmodel/cosmos3_monitor/server.py examples/worldmodel/cosmos3_monitor/static/app.js"
+           examples/worldmodel/cosmos3/packing.py examples/worldmodel/cosmos3/droid_dataset.py"
 
 local_sums() {
   # shellcheck disable=SC2086

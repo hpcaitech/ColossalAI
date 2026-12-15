@@ -26,6 +26,8 @@ import contextlib
 import json
 import math
 import os
+import sys
+from pathlib import Path
 
 import torch
 
@@ -239,117 +241,113 @@ def build_mrope_position_ids(
     return torch.cat([text, vision, action], dim=1)
 
 
-# Verbatim from data/generator/action/utils/viewpoint_utils.py::DEFAULT_VIEWPOINT_TEMPLATES.
-VIEWPOINT_TEMPLATES = {
-    "ego_view": "This video is captured from a first-person perspective looking at the scene.",
-    "third_person_view": (
-        "This video is captured from a third-person perspective looking towards the agent from the front."
-    ),
-    "wrist_view": "This video is captured from a wrist-mounted camera.",
-    "concat_view": "This video contains concatenated views from multiple camera perspectives.",
-    "top_down_2d_view": "This video is captured from a top-down view of a flat 2D scene.",
-    "video_game_view": "This video is captured from an in-game camera perspective in a virtual environment.",
-}
+_ACTION_PROMPT_FORMATTER = None
 
 
-def _ensure_sentence(text: str) -> str:
-    """Add terminal punctuation, matching ``ActionPromptJsonFormatter._ensure_sentence``."""
-    text = text.strip()
-    return text if text.endswith((".", "!", "?")) else f"{text}."
+def _action_prompt_formatter():
+    """Upstream's ``ActionPromptJsonFormatter``, imported on first use.
 
+    Lazy for the reason ``upstream_dataset`` imports its reader lazily: importing this module must not
+    require the vendored tree -- nor ``loguru``, which ``json_formatter`` pulls in through
+    ``cosmos_framework.utils.log``. ``tests/test_prompt.py`` imports this module directly and would
+    otherwise fail at import rather than at the first prompt.
 
-def _drop_empty(value):
-    """Recursively drop empty strings, lists, dicts and None, matching ``_drop_empty_fields``."""
-    if isinstance(value, dict):
-        out = {}
-        for key, item in value.items():
-            cleaned = _drop_empty(item)
-            if cleaned not in (None, "", [], {}):
-                out[key] = cleaned
-        return out
-    if isinstance(value, list):
-        return [c for item in value if (c := _drop_empty(item)) not in (None, "", [], {})]
-    return value
+    The vendor directory goes on the path here as well as in ``train_sft``. That copy cannot be shared:
+    ``train_sft`` has to do it before it makes ``examples.worldmodel.cosmos3`` importable at all, so at
+    that point there is no module to import a helper from. Appended rather than inserted, for the reason
+    given there -- on a host that also has the real cosmos-framework installed, the installed package
+    must keep winning, and ``report_pipeline_source()`` prints which one a run actually got.
+    """
+    global _ACTION_PROMPT_FORMATTER
+    if _ACTION_PROMPT_FORMATTER is None:
+        vendor = Path(__file__).resolve().parent / "vendor"
+        if vendor.is_dir() and str(vendor) not in sys.path:
+            sys.path.append(str(vendor))
+        from cosmos_framework.data.generator.action.utils.json_formatter import ActionPromptJsonFormatter
+
+        # Holds only configuration, so one instance is enough. ``viewpoint_templates`` is left at its
+        # default, which is upstream's DEFAULT_VIEWPOINT_TEMPLATES -- that is why this example no longer
+        # carries its own transcription of that table.
+        _ACTION_PROMPT_FORMATTER = ActionPromptJsonFormatter(
+            append_duration_fps_timestamps=True,
+            float_seconds=False,
+        )
+    return _ACTION_PROMPT_FORMATTER
 
 
 def build_action_json_prompt(
     task: str,
-    *,
     num_frames: int,
     fps: float,
     canvas_hw,
-    aspect: str,
+    aspect: str | None = None,
     viewpoint: str = "concat_view",
     additional_view_description: str | None = None,
     idle_frames: int | None = None,
     total_action_frames: int | None = None,
-) -> dict:
-    """Build the prompt dictionary with the fields and the order ``ActionPromptJsonFormatter`` emits.
+):
+    """Build the prompt by calling upstream's ``ActionPromptJsonFormatter``.
 
-    The field order is fixed upstream and ``json.dumps`` preserves insertion order, so the order reaches the
-    tokenizer and must not drift: cinematography, actions, duration, fps, resolution, aspect_ratio.
+    This used to be a reimplementation of that formatter, with the hand-copied viewpoint table and
+    sentence/pruning helpers that went with it. It is now a field-name adapter around the vendored copy,
+    for the reason ``vendor/README.md`` gives for vendoring the reader: a reimplementation can drift from
+    what it reimplements without anything failing. One such drift was measured here -- for DROID's
+    placeholder annotation ``' |  | '`` every candidate splits to ``""``, and upstream's formatter returns
+    the empty caption untouched (``json_formatter.py:90-91``) while this function used to emit a full JSON
+    shell whose ``description`` was ``"."``. That is 21.3 % of the frames in the success split, and nothing
+    errored.
 
-    Two formatting details that differ from each other on purpose: ``duration`` truncates to whole seconds while
-    the end of the ``time`` range rounds, so 33 frames at 15 fps give ``"2s"`` and ``"0:00-0:02"``.
+    Only the field names are ours. Upstream reads a ``data_dict``; this example carries the same values
+    under different names, so the mapping is:
 
-    ``framing`` is two layers. :data:`VIEWPOINT_TEMPLATES` is the generic table every dataset shares, and each
-    dataset appends its own sentences through ``extras["additional_view_description"]``, which
-    ``ActionPromptJsonFormatter._get_viewpoint_caption`` joins on. The separator rule is upstream's: a single space
-    when the template already ends in a period, ``". "`` otherwise.
+    ===============================  ==================================
+    this example                     upstream ``data_dict`` key
+    ===============================  ==================================
+    ``task``                         ``ai_caption``
+    ``canvas_hw`` (H, W)             ``image_size``
+    ``fps``                          ``conditioning_fps``
+    ``num_frames``                   ``video.shape[1]``
+    ``idle_frames``                  ``idle_frames``
+    ``total_action_frames``          ``idle_frames_total``
+    ``additional_view_description``  same name (upstream pops it)
+    ``viewpoint``                    ``viewpoint``
+    ===============================  ==================================
 
-    ``idle_frame`` is emitted whenever a count is supplied. An earlier revision of this docstring claimed the count
-    came from the ``keep_ranges`` filter table and was therefore unavailable with ``use_filter_dict=False``; both
-    halves were wrong. The count is computed from the raw action chunk by
-    ``pose_utils.compute_idle_frames`` (:func:`droid_dataset.count_idle_frames` here), the field is gated only on
-    ``mode != "inverse_dynamics"``, and upstream emits it for this recipe. ``keep_ranges`` drops whole windows from
-    the index; ``idle_frames`` counts still frames inside one window. The two share the word "idle" and nothing else.
+    ``aspect`` is accepted and ignored: upstream derives the aspect ratio from ``image_size`` itself, so
+    passing ours would be a second source of truth for the same field. The argument stays in the signature
+    so the call sites do not have to change.
 
     Args:
-        task (str): The task annotation of this window.
-        num_frames (int): Observation frames in the window, used for the duration.
-        fps (float): Frame rate.
-        canvas_hw: ``(H, W)`` of the canvas **after** padding, not of the content region.
-        aspect (str): Aspect key such as ``"4,3"``.
-        viewpoint (str, optional): Key into :data:`VIEWPOINT_TEMPLATES`. Defaults to "concat_view".
-        additional_view_description (str, optional): The dataset's own view sentences, appended to the generic
-            template. Defaults to None.
-        idle_frames (int, optional): Idle frames in this window's action chunk. Omits the field when None.
-            Defaults to None.
-        total_action_frames (int, optional): Action rows the count is out of, for the ``"N out of M."`` form.
-            Upstream falls back to ``"N."`` without it. Defaults to None.
+        task (str): The chosen instruction. An empty string yields an empty prompt, as upstream does.
+        num_frames (int): Observation frames in the window.
+        fps (float): Frames per second of the window.
+        canvas_hw: Post-padding canvas size as ``(height, width)``.
+        aspect (str, optional): Ignored; see above. Defaults to None.
+        viewpoint (str, optional): Viewpoint key. Defaults to "concat_view".
+        additional_view_description (str, optional): Dataset-specific framing sentences. Defaults to None.
+        idle_frames (int, optional): Idle frames in this window's action chunk. Defaults to None.
+        total_action_frames (int, optional): Action rows the idle count is out of. Defaults to None.
 
     Returns:
-        dict: The prompt, with empty fields pruned.
+        dict | str: Upstream's prompt dictionary, or the empty string when the caption is empty.
     """
-    duration = num_frames / float(fps)
-    minutes, seconds = divmod(int(round(duration)), 60)
-    framing = VIEWPOINT_TEMPLATES.get(viewpoint)
-    if additional_view_description:
-        if framing is None:
-            framing = str(additional_view_description).rstrip()
-        else:
-            framing = framing + (" " if framing.endswith(".") else ". ") + str(additional_view_description).rstrip()
-    action_entry = {
-        "time": f"0:00-{minutes}:{seconds:02d}",
-        "description": _ensure_sentence(task),
+    data_dict = {
+        "ai_caption": task,
+        "viewpoint": viewpoint,
+        # The formatter reads only ``shape[1]`` off this tensor, so an empty one with the right frame
+        # count costs nothing and keeps us from having to hand it the real pixels.
+        "video": torch.empty((1, int(num_frames), 0, 0)),
+        "conditioning_fps": float(fps),
+        "image_size": canvas_hw,
+        "action": None,
     }
+    if additional_view_description is not None:
+        data_dict["additional_view_description"] = additional_view_description
     if idle_frames is not None:
-        # Key order matters: upstream appends idle_frame after description, and json.dumps preserves insertion
-        # order all the way to the tokenizer.
-        action_entry["idle_frame"] = (
-            f"{int(idle_frames)} out of {int(total_action_frames)}."
-            if total_action_frames is not None
-            else f"{int(idle_frames)}."
-        )
-    prompt = {
-        "cinematography": {"framing": framing},
-        "actions": [action_entry],
-        "duration": f"{int(duration)}s",
-        "fps": float(fps),
-        "resolution": {"H": int(canvas_hw[0]), "W": int(canvas_hw[1])},
-        "aspect_ratio": aspect,
-    }
-    return _drop_empty(prompt)
+        data_dict["idle_frames"] = int(idle_frames)
+    if total_action_frames is not None:
+        data_dict["idle_frames_total"] = int(total_action_frames)
+    return _action_prompt_formatter()(data_dict)["ai_caption"]
 
 
 def tokenize_prompt(prompt, tokenizer, *, cfg_dropout_rate=CFG_DROPOUT_RATE, generator=None) -> torch.Tensor:

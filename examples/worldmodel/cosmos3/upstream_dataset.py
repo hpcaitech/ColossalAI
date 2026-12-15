@@ -45,7 +45,7 @@ from examples.worldmodel.cosmos3.droid_dataset import (
     closest_canvas,
     resize_and_reflect_pad,
 )
-from examples.worldmodel.cosmos3.runtime import VisitRandomness
+from examples.worldmodel.cosmos3.runtime import VisitRandomness, split_visit_index, visit_seed
 
 # The reader derives the dataset version from the directory's basename and rejects anything it does not
 # know, so the root it is given has to carry one of upstream's names. A checkout under another name needs a
@@ -223,17 +223,23 @@ class UpstreamDroidDataset(Dataset):
         if self._visit is not None:
             self._visit.set_epoch(epoch)
 
-    def visit_seed_for(self, index: int) -> int | None:
-        """This visit's augmentation seed, or ``None`` when per-visit seeding is off."""
-        return None if self._visit is None else self._visit.seed_for(index)
+    def visit_seed_for(self, index: int, epoch: int | None = None) -> int | None:
+        """This visit's augmentation seed, or ``None`` when per-visit seeding is off.
 
-    def __getitem__(self, index: int) -> dict[str, Any]:
+        ``epoch`` is the one the sampler emitted with the index; without it the shared value is used.
+        """
+        if self._visit is None:
+            return None
+        return self._visit.seed_for(index) if epoch is None else visit_seed(self._visit.seed, epoch, int(index))
+
+    def __getitem__(self, index: int | tuple[int, int]) -> dict[str, Any]:
+        index, visit_epoch = split_visit_index(index)
         if self._visit is None:
             sample = self._inner[index]
         else:
             # Upstream's transforms and caption draw use the process streams.  Pinning them per visit is what
             # makes a resumed run replay a sample instead of depending on which worker happened to draw it.
-            with VisitRandomness.seeded(self.visit_seed_for(index)):
+            with VisitRandomness.seeded(self.visit_seed_for(index, visit_epoch)):
                 sample = self._inner[index]
 
         # The reader prepends the initial state as row 0 of the action when use_state is on. pack_one does
@@ -259,7 +265,7 @@ class UpstreamDroidDataset(Dataset):
             "episode_index": episode,
             "sample_id": self.sample_id(index),
             "draw_id": 0,
-            "start": ordinal,
+            "start": _start,
             "canvas_hw": torch.tensor([target_h, target_w]),
             "content_hw": torch.tensor(content_hw),
             "aspect_key": aspect,

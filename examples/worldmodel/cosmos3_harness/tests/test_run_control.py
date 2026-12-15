@@ -79,6 +79,54 @@ def test_a_legacy_request_without_a_stamp_is_honoured(tmp_path):
         control.close()
 
 
+def test_the_request_a_run_acted_on_does_not_reach_the_next_run(tmp_path):
+    """The upgrade hazard, closed where it starts: the file is taken away by the run that used it.
+
+    Refusing an unstamped request at startup is not an option -- writing one and then launching is a
+    supported way to stop a run at its first boundary, and this entry's own tests do it -- and nothing in the
+    file tells that apart from a leftover. So the run that honours a request removes it on the way out, and a
+    resume reusing this directory finds nothing to act on.
+    """
+    write_request(tmp_path, run_started_at=None, request_id="legacy")
+    first = RunControl(tmp_path, rank=0, world_size=1, poll_seconds=0.02, run_started_at=300.0).start()
+    try:
+        assert wait_for(lambda: first.stop_pending)
+        assert first.boundary(1) is True
+    finally:
+        first.close()
+    assert not (tmp_path / "control" / "request.json").exists()
+
+    second = RunControl(tmp_path, rank=0, world_size=1, poll_seconds=0.02, run_started_at=301.0).start()
+    try:
+        time.sleep(0.15)
+        assert second.stop_pending is False, "the second start acted on the first start's request"
+        assert second.boundary(1) is False
+    finally:
+        second.close()
+
+
+def test_only_rank_zero_takes_the_request_away(tmp_path):
+    """Every rank reads the request; one of them removing it mid-poll would hide it from the others."""
+    follower = RunControl(tmp_path, rank=1, world_size=2, poll_seconds=0.02, run_started_at=400.0).start()
+    try:
+        write_request(tmp_path, run_started_at=400.0, request_id="shared")
+        assert wait_for(lambda: follower.stop_pending)
+    finally:
+        follower.close()
+    assert (tmp_path / "control" / "request.json").is_file()
+
+
+def test_a_stamped_request_already_on_disk_is_still_honoured(tmp_path):
+    """Nothing is refused at startup; a stamped request is matched against the run it names, as before."""
+    write_request(tmp_path, run_started_at=400.0, request_id="stamped")
+    control = RunControl(tmp_path, rank=0, world_size=1, poll_seconds=0.02, run_started_at=400.0).start()
+    try:
+        assert wait_for(lambda: control.stop_pending)
+        assert control.boundary(1) is True
+    finally:
+        control.close()
+
+
 def test_a_malformed_request_is_not_an_error(tmp_path):
     directory = tmp_path / "control"
     directory.mkdir(parents=True, exist_ok=True)

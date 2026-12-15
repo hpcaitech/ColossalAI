@@ -32,6 +32,7 @@ from examples.worldmodel.cosmos3.droid_dataset import (
     DroidActionPolicyDataset,
     count_idle_frames,
 )
+from examples.worldmodel.cosmos3.runtime import split_visit_index
 
 __all__ = ["LatentCache", "LatentCacheDataset", "load_cache_index"]
 
@@ -145,7 +146,8 @@ class LatentCacheDataset(Dataset):
         if callable(setter):
             setter(epoch)
 
-    def __getitem__(self, index: int) -> dict:
+    def __getitem__(self, index: int | tuple[int, int]) -> dict:
+        index, visit_epoch = split_visit_index(index)
         window = self.base.windows[index]
         # The extractor keys entries by the dataset's logical sample id (revision, root role, episode, start,
         # chunk length); reconstructing it here from the physical path would miss a cache built with a revision
@@ -155,7 +157,7 @@ class LatentCacheDataset(Dataset):
         action, state = self.base._read_actions(window)
         # The cached latent replaces the video, so the caption draw is the only per-visit randomness left;
         # seed it from the same visit seed the online path uses, or a resume would re-describe the window.
-        seed = self.base.visit_seed_for(index) if hasattr(self.base, "visit_seed_for") else None
+        seed = self.base.visit_seed_for(index, visit_epoch) if hasattr(self.base, "visit_seed_for") else None
         task = (random if seed is None else random.Random(seed)).choice(window.task.split(" | "))
         full_action = torch.cat([state.reshape(1, -1).to(action.dtype), action], dim=0)
         return {

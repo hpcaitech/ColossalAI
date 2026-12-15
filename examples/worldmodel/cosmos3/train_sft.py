@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import importlib
+import json
 import math
 import os
 import random
@@ -62,7 +64,7 @@ from colossalai.cluster import DistCoordinator
 from colossalai.nn.optimizer import HybridAdam
 from colossalai.shardformer.modeling.cosmos3 import get_cosmos3_selective_checkpoint_stats
 from colossalai.shardformer.policies.cosmos3 import Cosmos3OmniPolicy
-from examples.worldmodel.cosmos3.droid_dataset import DroidActionPolicyDataset, collate
+from examples.worldmodel.cosmos3.droid_dataset import DROID_FILTER_SOURCE_PREFIX, DroidActionPolicyDataset, collate
 from examples.worldmodel.cosmos3.numa_affinity import apply_affinity
 from examples.worldmodel.cosmos3.packing import compute_loss, pack_batch
 from examples.worldmodel.cosmos3.resume_sampler import ResumeDistributedSampler
@@ -77,16 +79,17 @@ from examples.worldmodel.cosmos3.upstream_dataset import UpstreamDroidDataset
 from examples.worldmodel.cosmos3_harness.checkpoint import (
     apply_checkpoint,
     flush_checkpoint,
+    load_master_weights,
     load_rank_tensors,
+    master_weights_payload,
     rank_tensors_payload,
     save_checkpoint,
     validate_checkpoint,
 )
-from examples.worldmodel.cosmos3_harness.checkpoint_ledger import CheckpointLedger
 from examples.worldmodel.cosmos3_harness.optim import build_adamw
 from examples.worldmodel.cosmos3_harness.run_context import collect_rank_identity, collect_run_identity, enrich_manifest
 from examples.worldmodel.cosmos3_harness.run_control import RunControl
-from examples.worldmodel.cosmos3_harness.training_heartbeat import TrainingHeartbeat, write_terminal
+from examples.worldmodel.cosmos3_harness.training_heartbeat import write_terminal
 from examples.worldmodel.cosmos3_harness.training_metrics import (
     ASCEND_910B2_CUBE_PEAK_TFLOPS,
     AnomalyDetector,
@@ -434,6 +437,14 @@ def parse_args(argv=None):
         "the public training state; --resume continues the same trajectory.",
     )
     parser.add_argument(
+        "--save-every-epoch",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Also publish a generation at the end of every pass over the dataset. The boundary lands inside an "
+        "optimizer step (grad_accum microsteps), so the save happens at the end of that step; a step that is "
+        "already a --save-every step is not saved twice.",
+    )
+    parser.add_argument(
         "--resume",
         type=Path,
         help="Checkpoint directory or an individual checkpoint-* generation written by this script.",
@@ -460,13 +471,8 @@ def parse_args(argv=None):
     parser.add_argument("--metrics-every", type=int, default=10)
     parser.add_argument("--metrics-dir", type=Path)
     parser.add_argument("--run-id", help="Override the generated run identifier (used by external launchers).")
-    parser.add_argument("--run-name", help="Human-readable name shown by the monitor.")
-    parser.add_argument("--log-path", help="Path of this run's stdout log, so the dashboard can tail it.")
-    parser.add_argument("--heartbeat-seconds", type=float, default=2.0, help="Liveness heartbeat interval.")
-    parser.add_argument(
-        "--no-heartbeat", action="store_true", help="Disable the liveness heartbeat (benchmark purity)."
-    )
-    parser.add_argument("--no-checkpoint-ledger", action="store_true", help="Disable the checkpoint ledger.")
+    parser.add_argument("--run-name", help="Human-readable name for this run; recorded in the manifest.")
+    parser.add_argument("--log-path", help="Path of this run's stdout log; recorded in the manifest.")
     parser.add_argument(
         "--graceful-stop",
         action=argparse.BooleanOptionalAction,
@@ -548,6 +554,13 @@ def parse_args(argv=None):
         "(same pixels and affine as the host path, 4x less H2D).",
     )
     parser.add_argument("--keep-ranges", type=Path, help="Curated keep_ranges_1_0_1.json used by the released recipe.")
+    parser.add_argument(
+        "--filter-dict-source-prefix",
+        default=None,
+        help="URI prefix in front of the episode ids in --keep-ranges, e.g. gs://xembodiment_data/r2d2/r2d2-data-full. "
+        "The released file is keyed by composite gs:// URIs and the reader refuses to guess the prefix, so it is "
+        "required for that file. None reads $DROID_FILTER_SOURCE_PREFIX; the value the run used goes in the manifest.",
+    )
     parser.add_argument("--success-only", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -679,6 +692,11 @@ def parse_args(argv=None):
         "--vae-gate-relative-l2", type=float, help="Independent relative L2 budget; default is twice dtype epsilon."
     )
     args = parser.parse_args(argv)
+    # Resolved once, here, so both readers, the startup line and the manifest see one value. Left as "" when neither
+    # the flag nor the environment names a prefix: the released keep_ranges file is keyed by composite gs:// URIs,
+    # and the reader raises rather than guessing which dataset they belong to.
+    if args.filter_dict_source_prefix is None:
+        args.filter_dict_source_prefix = os.environ.get(DROID_FILTER_SOURCE_PREFIX, "")
     for name in (
         "chunk_length",
         "samples_per_rank",
@@ -698,8 +716,6 @@ def parse_args(argv=None):
         parser.error("--fuse-vae-norm and --vae-norm-kernel are alternative WanRMS_norm patchers; choose one")
     if args.dit_norm_kernel and args.dit_sum_mean_norm:
         parser.error("--dit-norm-kernel and --dit-sum-mean-norm are alternative Cosmos3NemotronRMSNorm patchers")
-    if args.heartbeat_seconds <= 0:
-        parser.error("--heartbeat-seconds must be positive")
     if args.vae_encode_batch < 0 or args.vae_chunk_frames < 0 or args.vae_chunk_frames % 4:
         parser.error("VAE batch must be nonnegative; chunk frames must be a nonnegative multiple of four")
     modes = {args.vae_compile} - {"none"}
@@ -914,6 +930,14 @@ def checkpoint_config(args, plugin, unique_dp, dataset_size):
         },
         "data": {
             "root": str(args.data),
+            # The sampler's order is part of what a cursor means: ``sampler_cursor`` counts batches consumed
+            # from this epoch's index stream, so replaying it against a different stream repeats some windows
+            # and skips others -- measured on an 8-window toy epoch, a cursor of 2 batches saved by the
+            # pre-shuffle entry replays as [7, 3, 2, 5, 1, 6], which sees window 1 twice and window 4 never.
+            # Recording the order here puts it in the fingerprint, so a generation written before shuffling
+            # was turned on is refused rather than resumed inexactly. That refusal is the point; see
+            # README.md for what to do with a run that is already in flight.
+            "order": "shuffled",
             "success_only": args.success_only,
             "keep_ranges": str(args.keep_ranges) if args.keep_ranges else None,
             "latent_cache": str(args.latent_cache) if args.latent_cache else None,
@@ -974,11 +998,28 @@ def maybe_empty_cache(threshold_bytes: float, device) -> bool:
     return low
 
 
-def flush_pending(pending, ledger, stats):
+def generation_bytes(generation) -> int:
+    """Bytes a published generation occupies, read from its own manifest.
+
+    ``complete.json`` carries ``total_bytes`` gathered across the ranks, and that gather is the only record of
+    the rank files written on other nodes: under a node-local ``--out`` a walk from here sees this node's
+    copies and nothing else, so it under-reports the generation by every other node's RNG, master weights and
+    EMA shadow. The checkpoint ledger used to report this number.
+    """
+    try:
+        payload = json.loads((Path(generation) / "complete.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    total = payload.get("total_bytes")
+    return int(total) if isinstance(total, int) and total >= 0 else 0
+
+
+def flush_pending(pending, stats):
     """Publish every finished asynchronous generation. Collective: every rank calls this."""
     while pending:
-        checkpoint, checkpoint_id = pending.pop(0)
-        flush_checkpoint(checkpoint, ledger=ledger, checkpoint_id=checkpoint_id, stats=stats)
+        generation = flush_checkpoint(pending.pop(0))
+        stats["count"] += 1
+        stats["bytes"] += generation_bytes(generation)
 
 
 def fix_checkpoint_modes(save_dir: Path, coord: DistCoordinator):
@@ -1060,6 +1101,7 @@ def main():
         augment_seed=args.seed,
         max_episodes=args.max_episodes,
         keep_ranges=args.keep_ranges,
+        filter_dict_source_prefix=args.filter_dict_source_prefix,
         success_only=args.success_only,
         action_cache=args.action_cache,
         video_content_pad=args.vae_content_pad,
@@ -1069,6 +1111,10 @@ def main():
     # inferred from the flag: on a host that also has the framework installed the installed one wins, and a
     # run that quietly used the other copy would be comparing something else.
     coord.print_on_master(f"[data] {len(dataset)} window(s) from reader {args.dataset!r}")
+    if args.keep_ranges is not None:
+        coord.print_on_master(
+            f"[data] keep-ranges {args.keep_ranges} (source prefix {args.filter_dict_source_prefix!r})"
+        )
     coord.print_on_master(f"[data] pipeline from {report_pipeline_source()}")
     if args.latent_cache is not None:
         from examples.worldmodel.cosmos3.latent_cache import LatentCacheDataset
@@ -1108,7 +1154,12 @@ def main():
     dataloader = plugin.prepare_dataloader(
         dataset,
         batch_size=args.samples_per_rank,
-        shuffle=False,
+        # The sampler, not the DataLoader, does the shuffling: ``prepare_dataloader`` forwards this to
+        # ``DistributedSampler``, whose own seed stays at its default on every rank (the ``seed`` argument
+        # below reaches only ``worker_init_fn``), so all ranks draw the same permutation of ``epoch`` and
+        # the per-rank partition stays disjoint.  Without it an optimizer step sees one slice of the
+        # episode order, which is a handful of episodes out of thousands.
+        shuffle=True,
         drop_last=True,
         collate_fn=collate,
         num_workers=args.num_workers,
@@ -1201,6 +1252,39 @@ def main():
         # was checked in the preflight with the rest of this rank's own files.
         ema.load_state(*load_rank_tensors(Path(resume_root) / f"ema-{coord.rank:05d}.pt"))
         coord.print_on_master("[ema] shadow restored from the checkpoint")
+    if resume_root is not None and os.environ.get("COSMOS3_CHECK_ACTION_HEAD") == "1":
+        # --reinit-action-head draws a fresh action head in build_model, and the resume is supposed to
+        # overwrite it from the generation. Compare this rank's live fp32 masters for action_proj_out
+        # against the same entries in the master file the resume read, which is the only point where the
+        # two can still be told apart: a match means the checkpoint won, a mismatch means the random
+        # draw survived and the run must not continue.
+        live = master_weights_payload(model, optimizer)
+        saved = load_master_weights(Path(resume_root) / f"master-{coord.rank:05d}.pt")
+        if live is None or saved is None:
+            raise RuntimeError("action-head check: this setup exposes no fp32 master weights to compare")
+        # The two helpers do not return the same shape: master_weights_payload gives the dict that goes
+        # into the file ({"format", "keys", "tensors"}), load_master_weights gives (keys, tensors).
+        # Every tensor reinitialize_action_head() touches, not just one of them: it redraws action_proj_in
+        # and action_proj_out and action_modality_embed, so checking one leaves a resume that kept a random
+        # copy of either of the others looking like a resume that worked.
+        head_names = ("action_proj_in", "action_proj_out", "action_modality_embed")
+        live_map = {k: t for k, t in zip(live["keys"], live["tensors"]) if any(n in k for n in head_names)}
+        saved_map = {k: t for k, t in zip(saved[0], saved[1]) if any(n in k for n in head_names)}
+        if not live_map or set(live_map) != set(saved_map):
+            raise RuntimeError(f"action-head check: live keys {sorted(live_map)} != saved keys {sorted(saved_map)}")
+        bad = [k for k in live_map if not torch.equal(live_map[k].float().cpu(), saved_map[k].float().cpu())]
+        digest = hashlib.sha256()
+        for k in sorted(live_map):
+            digest.update(k.encode())
+            digest.update(live_map[k].float().cpu().numpy().tobytes())
+        covered = sorted({n for n in head_names if any(n in k for k in live_map)})
+        print(
+            f"[ckpt] action-head check rank {coord.rank}: {len(live_map)} tensor(s) over {covered} "
+            f"{'MATCH' if not bad else 'MISMATCH ' + str(bad)} sha256={digest.hexdigest()[:16]}",
+            flush=True,
+        )
+        if bad:
+            raise RuntimeError(f"action-head check: {bad} differ from the generation; the resume did not load it")
     if ema is not None:
         held = sum(t.numel() for t in ema.shadow)
         coord.print_on_master(
@@ -1255,6 +1339,13 @@ def main():
         "effective_global_batch": args.samples_per_rank * args.grad_accum * unique_dp,
         "save_kind": "resumable_generation",
         "curated_ranges": args.keep_ranges,
+        # The same keep_ranges file with a different prefix selects different episodes, so the run record has
+        # to carry both. It belongs here and not in checkpoint_config(): validate_checkpoint compares that
+        # dictionary for equality, so a key added there refuses every generation written before it existed --
+        # measured, with --keep-ranges unset and the value None, as
+        # "data.filter_dict_source_prefix: checkpoint '<absent>', this run None". What guards the selection on
+        # resume is batching.dataset_size, which moves whenever the window count does.
+        "filter_dict_source_prefix": (args.filter_dict_source_prefix or None) if args.keep_ranges else None,
     }
     identity = collect_run_identity(args, run_name=args.run_name, run_id=args.run_id) if coord.rank == 0 else None
     if dist.is_initialized():
@@ -1273,39 +1364,23 @@ def main():
         checkpoint_schedule={
             "resumable": {
                 "every": args.save_every,
+                "every_epoch": bool(args.save_every_epoch),
                 "root": str(checkpoint_root),
                 "pattern": "checkpoint-{generation}",
                 "async": bool(args.async_save),
                 "format": "immutable_generation",
             },
             "save_kind": "resumable_generation",
-            # Read by the monitor's checkpoint header; keep the flat keys it already understands.
+            # Flat duplicates of the nested values above, for readers that only look at the top level.
             "save_every": args.save_every,
+            "save_every_epoch": bool(args.save_every_epoch),
             "async_save": bool(args.async_save),
         },
         log_path=args.log_path,
-        heartbeat_seconds=args.heartbeat_seconds,
         metrics_every=args.metrics_every,
         log_every=args.log_every,
     )
     metrics.start(manifest)
-    heartbeat = None
-    if not args.no_heartbeat:
-        heartbeat = TrainingHeartbeat(
-            metrics_dir,
-            coord.rank,
-            device,
-            args.heartbeat_seconds,
-            run_id=manifest.get("run_id"),
-            world_size=coord.world_size,
-            local_rank=rank_identity.get("local_rank"),
-            device_name=rank_identity.get("device_name"),
-        ).start()
-    ledger = (
-        None
-        if args.no_checkpoint_ledger or coord.rank != 0
-        else CheckpointLedger(metrics_dir, rank=coord.rank, run_id=manifest.get("run_id"), world_size=coord.world_size)
-    )
 
     def save_ema(step: int) -> None:
         """Export the recipe's averaged weights beside the resumable generation.
@@ -1350,52 +1425,40 @@ def main():
     last_values = None
     best_loss = None
     checkpoint_stats = {"count": 0, "bytes": 0}
+    # The heartbeat thread used to sample device_used_gib every couple of seconds and keep the maximum.
+    # Without it the only remaining sample points are the metrics steps, so the peak is taken there; an
+    # instantaneous read on the way out would miss every earlier high-water mark, which is the number this
+    # field is for. It is therefore as dense as --metrics-every makes it, and no denser.
+    peak_device_used_gib = 0.0
 
     def save_generation(current_step, reason=None):
         """Publish the previous generation, then write the one for ``current_step``; returns its exposed cost."""
-        flush_pending(pending_checkpoints, ledger, checkpoint_stats)
-        checkpoint_id = None
-        if ledger is not None:
-            checkpoint_id = ledger.begin(
-                step=current_step,
-                kind="resumable_generation",
-                path=checkpoint_root,
-                async_=args.async_save,
-                format_="immutable_generation",
-                schedule_every=args.save_every,
-                extra={"reason": reason} if reason else None,
-            )
+        flush_pending(pending_checkpoints, checkpoint_stats)
+        if reason:
+            # The only record of why an off-schedule generation exists, now that the ledger is gone.
+            coord.print_on_master(f"[ckpt] saving step {current_step} ({reason})")
         save_started = time.perf_counter()
-        try:
-            pending_checkpoint = save_checkpoint(
-                checkpoint_root,
-                model,
-                optimizer,
-                {"step": current_step, "epoch": epoch, "sampler_cursor": batches_in_epoch, "config": ckpt_config},
-                booster=booster,
-                async_=args.async_save,
-                on_rank_state=capture_rank_state,
-                rank_tensors={"ema": ema.state_payload()} if ema is not None else None,
-                chmod=True,
-            )
-            if ema is not None:
-                save_ema(current_step)
-        except Exception as exc:
-            if ledger is not None and checkpoint_id is not None:
-                ledger.fail(checkpoint_id, f"{type(exc).__name__}: {exc}")
-            raise
+        # No try/except here: the one that used to wrap this existed only to tell the checkpoint ledger the
+        # save had failed before re-raising. A failure now propagates the same way it did then.
+        pending_checkpoint = save_checkpoint(
+            checkpoint_root,
+            model,
+            optimizer,
+            {"step": current_step, "epoch": epoch, "sampler_cursor": batches_in_epoch, "config": ckpt_config},
+            booster=booster,
+            async_=args.async_save,
+            on_rank_state=capture_rank_state,
+            rank_tensors={"ema": ema.state_payload()} if ema is not None else None,
+            chmod=True,
+        )
+        if ema is not None:
+            save_ema(current_step)
         cost_ms = (time.perf_counter() - save_started) * 1e3
         if args.async_save:
-            pending_checkpoints.append((pending_checkpoint, checkpoint_id))
-        elif ledger is not None and checkpoint_id is not None:
-            finished = ledger.end(
-                checkpoint_id,
-                status="complete",
-                path=pending_checkpoint.generation,
-                generation=pending_checkpoint.generation.name,
-            )
+            pending_checkpoints.append(pending_checkpoint)
+        else:
             checkpoint_stats["count"] += 1
-            checkpoint_stats["bytes"] += int(finished.get("bytes") or 0)
+            checkpoint_stats["bytes"] += generation_bytes(pending_checkpoint.generation)
         return cost_ms
 
     empty_cache_bytes = empty_cache_threshold_gib(args.vae_norm_kernel) * 2**30
@@ -1418,8 +1481,6 @@ def main():
                 )
                 active_profiler.start()
                 print(f"[profile] step {step_index} -> {profile_dir}", flush=True)
-            if heartbeat:
-                heartbeat.update("data", step=step_index)
             record_now = step_index == 0 or (step_index + 1) % args.metrics_every == 0
             print_now = step_index == 0 or (step_index + 1) % args.log_every == 0
             if record_now:
@@ -1427,6 +1488,7 @@ def main():
             window_start = time.perf_counter()
             watch.reset(enabled=record_now)
             window = AccumulationWindow(count_samples=cp_leader)
+            epoch_wrapped = False
             for microstep in range(args.grad_accum):
                 wait_start = time.perf_counter()
                 batch = None
@@ -1443,6 +1505,7 @@ def main():
                 batches_in_epoch, epoch, wrapped = advance_cursor(batches_in_epoch, epoch, batches_per_epoch)
                 if wrapped and cp_leader:
                     dataloader.sampler.set_epoch(epoch)
+                epoch_wrapped = epoch_wrapped or wrapped
                 wait_ms = (time.perf_counter() - wait_start) * 1e3
                 inputs = targets = meta = None
                 with watch.section("data"):
@@ -1482,20 +1545,14 @@ def main():
                             f"[pack-hash] inputs {_tensor_digest(inputs)} targets {_tensor_digest(targets)}",
                             flush=True,
                         )
-                if heartbeat:
-                    heartbeat.update("forward", step=step_index, microstep=microstep + 1, microsteps=args.grad_accum)
                 with watch.section("forward"):
                     out = model(**inputs)
                     raw_loss, components = compute_loss(out, targets, return_components=True)
-                if heartbeat:
-                    heartbeat.update("backward", step=step_index, microstep=microstep + 1, microsteps=args.grad_accum)
                 with watch.section("backward"):
                     booster.backward(raw_loss / args.grad_accum, optimizer)
                 window.add(meta.num_samples, meta, raw_loss, components, wait_ms)
             if args.async_save:
                 booster.checkpoint_io.synchronize()
-            if heartbeat:
-                heartbeat.update("optimizer", step=step_index)
             with watch.section("optim"):
                 # The reference's order for one applied update: the schedule's rate for this zero-based
                 # index, the step, then the EMA with that same index, then the gradients are cleared
@@ -1514,8 +1571,6 @@ def main():
                 active_profiler.stop()
                 print("[profile] stopped", flush=True)
             step = step_index + 1
-            if heartbeat:
-                heartbeat.update("step_complete", step=step)
             control.mark("step_complete", step=step)
             dispatch_ms = (time.perf_counter() - window_start) * 1e3
             if record_now or print_now:
@@ -1556,6 +1611,20 @@ def main():
                     selective_stats=selective_stats,
                 )
                 peak_tflops = ASCEND_910B2_CUBE_PEAK_TFLOPS
+                # These fields describe this rank. ``step_flops`` is derived from ``window``, so the divisor is
+                # the number of cards those FLOPs were spread over, not the cluster. Passing ``coord.world_size``
+                # made every per-rank row world_size times too small. The aggregated record was unaffected:
+                # ``aggregate_records`` overwrites mfu* from the summed FLOPs and the number of contributing
+                # ranks, so only the per-rank JSONL rows carried the wrong number.
+                #
+                # With ``--sp-size > 1`` only the CP leader pulls batches (``count_samples=cp_leader``), so its
+                # window is the whole group's and its model FLOPs belong to ``sp_size`` cards; the VAE encode ran
+                # on the leader alone, so those stay on one. At the default ``--sp-size 1`` both divisors are 1
+                # and this is the same arithmetic as before.
+                cp_cards = max(1, int(args.sp_size))
+                combined_flops = (step_flops["flops_forward"] + step_flops["flops_backward"]) / cp_cards + step_flops[
+                    "flops_vae"
+                ]
                 flops_fields = {
                     "flops": step_flops["flops"],
                     "flops_forward": step_flops["flops_forward"],
@@ -1564,17 +1633,20 @@ def main():
                     "recompute_fraction": step_flops["recompute_fraction"],
                     "checkpointing_mode": args.activation_checkpointing,
                     "peak_tflops_per_npu": peak_tflops,
-                    "tflops": (step_flops["flops"] / (step_ms / 1e3) / 1e12) if step_ms > 0 else None,
-                    "mfu": step_mfu(step_ms, step_flops["flops"], coord.world_size, peak_tflops),
-                    "mfu_forward": step_mfu(
-                        timings.get("forward"), step_flops["flops_forward"], coord.world_size, peak_tflops
-                    ),
+                    # Same per-card basis as mfu below, or the two disagree inside one row: the raw flops*
+                    # fields stay group-wide because aggregate_records sums them, but a rate describing this
+                    # card has to use this card's share.
+                    "tflops": (combined_flops / (step_ms / 1e3) / 1e12) if step_ms > 0 else None,
+                    "mfu": step_mfu(step_ms, combined_flops, 1, peak_tflops),
+                    "mfu_forward": step_mfu(timings.get("forward"), step_flops["flops_forward"], cp_cards, peak_tflops),
                     "mfu_backward": step_mfu(
-                        timings.get("backward"), step_flops["flops_backward"], coord.world_size, peak_tflops
+                        timings.get("backward"), step_flops["flops_backward"], cp_cards, peak_tflops
                     ),
-                    "mfu_vae": step_mfu(vae_ms, step_flops["flops_vae"], coord.world_size, peak_tflops),
+                    "mfu_vae": step_mfu(vae_ms, step_flops["flops_vae"], 1, peak_tflops),
                     "vae_ms": vae_ms,
                 }
+                step_memory = device_memory_gib()
+                peak_device_used_gib = max(peak_device_used_gib, step_memory.get("device_used_gib") or 0.0)
                 metrics.step(
                     step,
                     **sections,
@@ -1601,11 +1673,15 @@ def main():
                         "grad_norm": get_grad_norm() if get_grad_norm else None,
                         **optimizer_learning_rates(optimizer),
                     },
-                    mem=device_memory_gib(),
+                    mem=step_memory,
                 )
-            if step % args.save_every == 0:
-                # Publish the previous generation before staging into the pinned buffers it reads.
-                save_ms = save_generation(step)
+            periodic_save = step % args.save_every == 0
+            epoch_save = args.save_every_epoch and epoch_wrapped
+            saved_this_step = periodic_save or epoch_save
+            if saved_this_step:
+                # Publish the previous generation before staging into the pinned buffers it reads. An epoch
+                # boundary is crossed mid-step, so the epoch save lands at the end of that optimizer step.
+                save_ms = save_generation(step, reason=None if periodic_save else "epoch")
             # Collective: every rank asks the same question at the same point of every step and leaves the
             # loop on the same iteration.  A rank-local exit would desynchronise the next gradient all-reduce.
             if control.boundary(step):
@@ -1620,38 +1696,33 @@ def main():
             # unless the periodic save just wrote it.  If either the save or the flush fails, the run did not
             # stop cleanly and must be reported as failed rather than as a clean stop.
             try:
-                if step % args.save_every != 0:
+                if not saved_this_step:
                     save_ms = save_generation(step, reason="stop")
             except BaseException:
                 stopped = False
                 raise
         # Confirm the last generation before the run is reported complete.
         try:
-            flush_pending(pending_checkpoints, ledger, checkpoint_stats)
+            flush_pending(pending_checkpoints, checkpoint_stats)
         except BaseException:
             stopped = False
             raise
         completed = not stopped
     finally:
         # Cleanup runs even if shutdown_dataloader raises, and the shutdown exception still propagates after the
-        # terminal/metrics files are written.  A monitor must see "failed", not a run that silently disappears.
+        # terminal/metrics files are written.  The terminal file is how a reader tells "failed" from a run that
+        # silently disappeared, so it has to be written on the way out of a failure too.
         final_phase = "completed" if completed else ("stopped" if stopped else "failed")
         try:
             shutdown_dataloader(iterator)
         finally:
             if pending_checkpoints:
                 try:
-                    flush_pending(pending_checkpoints, ledger, checkpoint_stats)
+                    flush_pending(pending_checkpoints, checkpoint_stats)
                 except Exception:
                     # Never let a failed flush hide the exception that brought us into this finally.
                     if completed or stopped:
                         raise
-            if ledger is not None:
-                ledger.complete_pending(status="complete" if completed else ("stopped" if stopped else "aborted"))
-                ledger.close()
-            if heartbeat:
-                heartbeat.update(final_phase, step=step)
-                heartbeat.close()
             control.mark(final_phase, step=step)
             control.close()
             memory = device_memory_gib()
@@ -1679,9 +1750,8 @@ def main():
                     "run_id": manifest.get("run_id"),
                     "last_loss": (last_values or {}).get("total"),
                     "best_loss": best_loss,
-                    "peak_device_used_gib": (
-                        heartbeat.peak if heartbeat is not None else memory.get("device_used_gib")
-                    ),
+                    "peak_device_used_gib": max(peak_device_used_gib, memory.get("device_used_gib") or 0.0) or None,
+                    "device_used_gib_at_exit": memory.get("device_used_gib"),
                     "checkpoint_count": checkpoint_stats["count"],
                     "checkpoint_bytes": checkpoint_stats["bytes"],
                     "selective_checkpointing": get_cosmos3_selective_checkpoint_stats(target),

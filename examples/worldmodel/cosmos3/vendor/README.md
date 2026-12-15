@@ -35,12 +35,12 @@ The line is: **reading the data is upstream's, turning it into model input is ou
 | multi-view composition and padding | upstream (`droid_lerobot_dataset.py::_compose_multi_view`) |
 | image augmentation | upstream (`droid_lerobot_dataset.py:349`) |
 | action, state, idle frames | upstream (`base_dataset.py::_build_result`) |
-| prompt assembly | ours (`../packing.py::build_action_json_prompt`) |
+| prompt assembly | upstream (`action/utils/json_formatter.py::ActionPromptJsonFormatter`) |
 | CFG dropout | ours (`../packing.py::tokenize_prompt`) |
 | tokenization | ours (`../packing.py`) |
 | VAE encode, noising, packing | ours (`../packing.py::pack_one`) |
 
-Upstream has the last four too, in its SFT wrapper (`utils/transforms.py`, `augmentors/text_tokenizer.py`,
+Upstream has the last three too, in its SFT wrapper (`utils/transforms.py`, `augmentors/text_tokenizer.py`,
 tied together by `action_sft_dataset.py`), and they are deliberately not copied. Two reasons.
 
 The first is that the chain cannot be taken without taking `sequence_packing`, upstream's own packing,
@@ -48,11 +48,20 @@ which this example cannot use at all: it trains diffusers' `Cosmos3OmniTransform
 loose tensors, against upstream's `OmniMoTModel`, whose forward takes a `packed_seq` object. Copying 9949
 further lines to reach code that then has to be bypassed buys nothing.
 
-The second is that the three text stages are already known to agree. With the instruction pinned to the
+The second is that the two remaining text stages are known to agree. With the instruction pinned to the
 same index on both sides, every tensor the two forwards receive was compared on the same pinned window:
 nine of nine identical byte for byte at step 0, including `text_ids` at 170 tokens, and the same nine at
-step 1. The prompt this example builds, drops and tokenizes is therefore the prompt upstream builds, drops
-and tokenizes -- measured, not assumed, which is the standard the copy itself is held to.
+step 1.
+
+Prompt assembly used to be in that list, on the strength of the same measurement, and it should not have
+been. The pinned window has a non-empty instruction, so the comparison never reached the branch where the
+two sides differ: for DROID's placeholder annotation `' |  | '` every candidate splits to `""`, and
+upstream returns the empty caption untouched (`json_formatter.py:90-91`) while the reimplementation emitted
+a JSON shell whose `description` was `"."`. That is 21.3 % of the frames in the success split. Nothing
+errored, and the agreement that was measured was real -- it was simply measured on one window and read as
+if it covered the function. Prompt assembly is upstream's code now, which is why the table above moved it,
+and the lesson is the one this file opens with: what is measured is what was measured, not what it
+resembles.
 
 ## Checking for drift
 
