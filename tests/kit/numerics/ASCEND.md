@@ -121,6 +121,40 @@ fallback is also Triton, and on this host the active Triton backend is the Ascen
 It is the check for a loss normalized by valid tokens, so an entry whose loss is not token-weighted has nothing for
 it to compare. That is the entry's gap, not the machine's.
 
+### An fp16 cell can fail on the default loss scale alone
+
+`NumericsSpec.fp16_loss_scale` is unset by default, which leaves `ddp_fp16` on torch's initial scale and
+`gemini_fp16` on `GeminiPlugin`'s, both 65536. On this hardware that scale overflows the fp16 backward of the
+Qwen3-MoE and Qwen3.5 entries, and the cell then fails for that reason and no other. Declaring a smaller one is
+the fix, and both sides of the check use the declared value:
+
+```python
+numerics=NumericsSpec(
+    # The default 65536 overflows the fp16 backward on a 910B2; both runs use this declared scale.
+    fp16_loss_scale=1024.0,
+)
+```
+
+Measured on a 910B2 at one commit with nothing but the scale changed:
+
+| entry | cell | 65536 | 1024 |
+| --- | --- | --- | --- |
+| `transformers_qwen3_5_for_causal_lm` | `resume/gemini_fp16` | `RuntimeError: step 1: the fp16 loss scale changed, so the run is not reproducible` | passed, 325/325, max ratio 0.0 |
+| `transformers_qwen3_5_for_causal_lm` | `data_parallel/gemini_fp16` | failed, 53 tensors with no gradient | passed, 52/52, max ratio 0.0399 |
+| `transformers_qwen3_5_moe_for_causal_lm` | `data_parallel/gemini_fp16` | failed, 138 tensors with no gradient | passed, 69/69, max ratio 0.1511 |
+| `transformers_qwen3_moe_for_causal_lm` | `data_parallel_tokens/gemini_fp16` | failed, 50 tensors with no gradient | passed, 25/25, max ratio 0.0 |
+
+`gemma4` already declares `1024.0` for the same reason, with the note that the default overflows near the first
+RMSNorm. Recognising it: a cell that reports no gradient at all, or reports that the loss scale changed, is this;
+a cell that reports a ratio has produced numbers and is a different matter.
+
+What the scale does not fix is `independent_impl`. On `transformers_qwen3_moe_for_causal_lm` it fails under both
+`ddp_fp16` and `gemini_fp16` at either scale. Under `gemini_fp16` its 25 gradient tensors still carry the loss
+scale itself: their error is exactly proportional to it, a factor of 64.0 between the two scales, because
+`HybridAdam` drops the `div_scale` that `GeminiOptimizer` hands it on this device (issue #47). Dividing that
+factor out by hand still leaves them about a thousand times over the allowance, so the dropped scale is not the
+whole story for that cell either. Read the next section before attributing one to your model.
+
 ### An fp16 cell can fail here and pass on a GPU
 
 `independent_impl` under `ddp_fp16` and `gemini_fp16` has been seen to fail on a 910B2 while the same entry, same
