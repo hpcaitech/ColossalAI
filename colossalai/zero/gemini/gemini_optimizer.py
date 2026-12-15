@@ -534,7 +534,14 @@ class GeminiOptimizer(OptimizerWrapper):
                     ).cpu()
 
         # Materials for gathering, including compacted state tensors, and the offset of shard inside each state.
-        compacted_states = self.pack_optimizer_states_to_tensor(param_id, state_names) if own_param else None
+        # Object collectives preserve a tensor's CUDA device in its pickle.
+        # Stage states on CPU so every receiver does not recreate remote GPU
+        # allocations (potentially all on import-time cuda:0) while saving.
+        compacted_states = (
+            self.pack_optimizer_states_to_tensor(param_id, state_names, device=torch.device("cpu"))
+            if own_param
+            else None
+        )
         _, shard_offset, shard_size = self.get_offsets(param_id)
 
         # Collectors gather state shards through all_gathering.

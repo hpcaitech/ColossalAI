@@ -8,7 +8,7 @@ import colossalai
 from colossalai.booster import Booster
 from colossalai.booster.plugin import GeminiPlugin
 from colossalai.nn.optimizer import HybridAdam
-from colossalai.testing import spawn
+from colossalai.testing import rerun_if_address_is_in_use, spawn
 
 
 def _run(rank, world_size, port, keep_gathered, asynchronous):
@@ -43,6 +43,7 @@ def _run(rank, world_size, port, keep_gathered, asynchronous):
 @pytest.mark.parametrize("world_size", [1, 2])
 @pytest.mark.parametrize("keep_gathered", [False, True])
 @pytest.mark.parametrize("asynchronous", [False, True])
+@rerun_if_address_is_in_use()
 def test_accumulated_gradient_reduction(world_size, keep_gathered, asynchronous):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires {world_size} CUDA devices")

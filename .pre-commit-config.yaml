@@ -4,7 +4,8 @@
 # and black would each rewrite those files and end that property, so they are excluded here rather than
 # being allowed to reformat code this repository does not own.  The dashboard's vendored ECharts build is
 # third-party bytes for the same reason; its provenance is recorded in static/vendor/PROVENANCE.md.
-exclude: '^(examples/worldmodel/cosmos3/vendor/|examples/worldmodel/cosmos3_monitor/static/vendor/)'
+# The Ouro fixtures are excluded for the same reason: the loader verifies their pinned hashes.
+exclude: '^(examples/worldmodel/cosmos3/vendor/|examples/worldmodel/cosmos3_monitor/static/vendor/|tests/fixtures/ouro/(ouro14|ouro26)/)'
 repos:
 
   - repo: https://github.com/PyCQA/autoflake

@@ -103,8 +103,13 @@ class CPUAdam(NVMeOptimizer):
         bias_correction1,
         bias_correction2,
         use_adamw=False,
+        div_scale: float = -1,
     ):
         grad = grad.to(data.dtype)
+        # Same contract as the compiled kernels: a positive ``div_scale`` divides the gradient before weight decay.
+        # Out of place, because ``grad`` may still be the caller's ``p.grad``.
+        if div_scale > 0:
+            grad = grad / div_scale
 
         if weight_decay != 0:
             if use_adamw:
@@ -122,6 +127,13 @@ class CPUAdam(NVMeOptimizer):
         step_size = lr / bias_correction1
 
         data.addcdiv_(exp_avg, denom, value=-step_size)
+
+    @staticmethod
+    def _bias_corrections(group, step, beta1, beta2):
+        """Bias corrections for :meth:`torch_adam_update`, honouring ``bias_correction=False`` like the kernels."""
+        if not group["bias_correction"]:
+            return 1.0, 1.0
+        return 1 - beta1**step, 1 - beta2**step
 
     @torch.no_grad()
     def step(self, closure=None, div_scale: float = -1):
@@ -157,8 +169,7 @@ class CPUAdam(NVMeOptimizer):
                     self._pre_update(p, "exp_avg", "exp_avg_sq")
                     if p.grad.dtype is torch.bfloat16:
                         # cpu adam kernel does not support bf16 now
-                        bias_correction1 = 1 - beta1 ** state["step"]
-                        bias_correction2 = 1 - beta2 ** state["step"]
+                        bias_correction1, bias_correction2 = self._bias_corrections(group, state["step"], beta1, beta2)
                         self.torch_adam_update(
                             p.data,
                             p.grad.data,
@@ -172,6 +183,7 @@ class CPUAdam(NVMeOptimizer):
                             bias_correction1,
                             bias_correction2,
                             self.adamw_mode,
+                            div_scale,
                         )
                     else:
                         self.cpu_adam_op.step(
@@ -190,12 +202,10 @@ class CPUAdam(NVMeOptimizer):
                         )
                     self._post_update(p, "exp_avg", "exp_avg_sq")
                 elif target_device.type == "cuda":
-                    assert div_scale == -1, "div_scale should remain default"
                     assert state["exp_avg"].device.type == "cuda", "exp_avg should stay on cuda"
                     assert state["exp_avg_sq"].device.type == "cuda", "exp_avg should stay on cuda"
 
-                    bias_correction1 = 1 - beta1 ** state["step"]
-                    bias_correction2 = 1 - beta2 ** state["step"]
+                    bias_correction1, bias_correction2 = self._bias_corrections(group, state["step"], beta1, beta2)
 
                     # adam on cuda
                     self.torch_adam_update(
@@ -211,6 +221,7 @@ class CPUAdam(NVMeOptimizer):
                         bias_correction1,
                         bias_correction2,
                         self.adamw_mode,
+                        div_scale,
                     )
                 else:
                     raise RuntimeError

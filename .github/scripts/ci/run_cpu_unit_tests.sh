@@ -14,8 +14,11 @@ TESTS=(
     .github/workflows/scripts/example_checks/test_run_test_ci.py
     docker/torch213/test_verify_image.py
     tests/test_booster/test_plugin/test_qwen3_l1.py
+    tests/test_booster/test_plugin/test_gemini_plugin_pin_memory_cpu.py
     tests/test_checkpoint_io/test_optimizer_safetensors_v2.py
     tests/test_config/test_load_config.py
+    tests/test_diffusion/test_objective.py
+    tests/test_diffusion/test_categorical.py
     tests/test_infer/test_async_engine/test_request_tracer.py
     tests/test_lazy/test_chatglm_cpu.py
     tests/test_moe/test_ep_moe_layer_cpu.py
@@ -37,13 +40,20 @@ TESTS=(
     tests/test_moe/test_moe_zero2_schedule.py
     tests/test_moe/test_moe_zero2_local.py
     tests/test_numerics/test_numerics_core.py
+    tests/test_numerics/test_numerics_frozen.py
     tests/test_model_zoo/test_gemma4.py
+    tests/test_diffusiongemma
+    tests/test_model_zoo/test_gemma4_moe.py
     tests/test_numerics/test_numerics_data_parallel.py
     tests/test_numerics/test_worker_process_group.py
     tests/test_numerics/test_numerics_independent_impl.py
     tests/test_numerics/test_numerics_resume.py
     tests/test_numerics/test_qwen3_gradient_equivalence.py
+    tests/test_optimizer/test_dist_muon.py
     tests/test_optimizer/test_lr_scheduler.py
+    tests/test_optimizer/test_muon.py
+    tests/test_optimizer/test_orscale.py
+    tests/test_optimizer/test_torch_adam_update.py
     tests/test_pipeline/test_pipeline_utils/test_t5_pipeline_utils.py
     tests/test_pipeline/test_pipeline_utils/test_whisper_pipeline_utils.py
     tests/test_pipeline/test_schedule/test_pipeline_schedule_utils.py
@@ -62,6 +72,13 @@ TESTS=(
     tests/test_zero/test_gemini/test_post_accumulate_grad.py
     tests/test_zero/test_low_level/test_ordered_gradients.py
     tests/test_multimodal/test_attention_plan_and_mot_cp.py
+    tests/test_zero/test_gemini/test_composite_param_op.py::test_gemini_param_op_rejects_dunder
+    tests/test_zero/test_gemini/test_composite_param_op.py::test_gemini_param_op_cpu_interception_and_no_recursion
+    tests/test_zero/test_gemini/test_composite_param_op.py::test_run_module_as_param_op_cpu_interception
+    tests/test_zero/test_gemini/test_composite_param_op.py::test_run_module_as_param_op_restores_parameters_on_error
+    tests/test_zero/test_gemini/test_composite_param_op.py::test_enable_restore_hf_experts_skips_plain_module
+    tests/test_zero/test_gemini/test_composite_param_op.py::test_hf_experts_implementation_round_trip_and_config_save
+    tests/test_zero/test_gemini/test_placement_policy_cpu.py
 )
 
 if [[ ! "${COLOSSAL_SHARD}" =~ ^[0-9]+/[0-9]+$ ]]; then

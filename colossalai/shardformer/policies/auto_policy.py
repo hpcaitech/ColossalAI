@@ -26,6 +26,9 @@ class PolicyLocation:
 # as each policy file imports its own model zoo library
 # we will allow the user to only import the policy file needed
 _POLICY_LIST = {
+    "colossalai.shardformer.modeling.diffusion_gemma.DiffusionGemmaTrainingModel": PolicyLocation(
+        file_name="diffusion_gemma", class_name="DiffusionGemmaPolicy"
+    ),
     # Phase-two remote-code models (native nonparallel scope).
     "colossalai.shardformer.modeling.llada.LLaDAModelLM": PolicyLocation("llada", "LLaDAModelLMPolicy"),
     "colossalai.shardformer.modeling.llada2_moe.LLaDA2MoeModelLM": PolicyLocation(
@@ -38,6 +41,12 @@ _POLICY_LIST = {
     "transformers.models.gemma4.modeling_gemma4.Gemma4ForCausalLM": PolicyLocation("gemma4", "Gemma4ForCausalLMPolicy"),
     "transformers.models.gemma4.modeling_gemma4.Gemma4ForConditionalGeneration": PolicyLocation(
         "gemma4", "Gemma4ForConditionalGenerationPolicy"
+    ),
+    "transformers.models.diffusion_gemma.modeling_diffusion_gemma.DiffusionGemmaModel": PolicyLocation(
+        "diffusion_gemma", "DiffusionGemmaPolicy"
+    ),
+    "transformers.models.diffusion_gemma.modeling_diffusion_gemma.DiffusionGemmaForBlockDiffusion": PolicyLocation(
+        "diffusion_gemma", "DiffusionGemmaPolicy"
     ),
     # BERT
     "transformers.models.bert.modeling_bert.BertModel": PolicyLocation(file_name="bert", class_name="BertModelPolicy"),
