@@ -1,5 +1,6 @@
 import os
 import tempfile
+from contextlib import contextmanager
 from functools import partial
 from types import SimpleNamespace
 
@@ -19,6 +20,7 @@ from colossalai.testing import free_port, rerun_if_address_is_in_use, spawn
 from tests.kit.numerics import NumericsSpec, Trace, judge_equal, judge_relative_bound
 from tests.kit.numerics.capture.training import prepare, run_steps
 from tests.kit.numerics.scenarios import resume
+from tests.kit.numerics.scenarios._distributed import destroy_worker_process_group
 
 STEPS, LR = 3, 0.02
 # odd sizes, so that ZeRO pads every matrix and the padding sits inside the last rank's slice
@@ -92,10 +94,25 @@ def shard_of(t, world_size, rank):
     return flat.view(world_size, -1)[rank]
 
 
-def run_shards(rank, world_size, port, test_cls, ref_cls, kwargs, bound, buggy):
-    # colossalai.launch would pick NCCL on a GPU machine; these shards live on the CPU
+@contextmanager
+def gloo_process_group(rank, world_size, port):
+    """The numerics kit's ``worker_process_group`` on gloo: colossalai.launch would pick NCCL on a GPU machine, and
+    these shards live on the CPU. A bare ``dist.destroy_process_group()`` can deadlock with gloo on torch 2.5."""
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    try:
+        dist.init_process_group("gloo", rank=rank, world_size=world_size)
+        yield
+        dist.barrier()
+    finally:
+        destroy_worker_process_group()
+
+
+def run_shards(rank, world_size, port, *args):
+    with gloo_process_group(rank, world_size, port):
+        check_shards(rank, world_size, *args)
+
+
+def check_shards(rank, world_size, test_cls, ref_cls, kwargs, bound, buggy):
     gen = torch.Generator().manual_seed(0)
     shapes = {"tall": (HIDDEN, DIM_OUT), "wide": (DIM_IN, HIDDEN), "square": (48, 48), "bias": (HIDDEN,)}
     # weights about as large as their orthogonalized updates, so that OrScale's trust ratios are near 1, not clipped
@@ -157,7 +174,6 @@ def run_shards(rank, world_size, port, test_cls, ref_cls, kwargs, bound, buggy):
         assert {e.name for e in report.failures} >= {f"matrix/{n}" for n in matrices}, report.format()
     else:
         report.assert_pass()
-    dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("world_size", [2, 3])
@@ -173,18 +189,16 @@ def test_shard_local_computation_detected(case):
 
 
 def run_setup_checks(rank, world_size, port):
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=world_size)
-    weight = nn.Parameter(torch.randn(4, 6))
-    optimizer = Muon([weight])
-    with pytest.raises(NotImplementedError, match="tensor parallelism"):
-        optimizer.setup_distributed(tp_group=dist.group.WORLD)
-    # not one of world_size equal slices, as with expert parameters ZeRO shards over their own group
-    shard = nn.Parameter(torch.randn(5))
-    optimizer.param_groups[0]["params"] = [shard]
-    with pytest.raises(ValueError, match="do not span the data-parallel group"):
-        optimizer.setup_distributed(None, None, {id(shard): weight}, None, True)
-    dist.destroy_process_group()
+    with gloo_process_group(rank, world_size, port):
+        weight = nn.Parameter(torch.randn(4, 6))
+        optimizer = Muon([weight])
+        with pytest.raises(NotImplementedError, match="tensor parallelism"):
+            optimizer.setup_distributed(tp_group=dist.group.WORLD)
+        # not one of world_size equal slices, as with expert parameters ZeRO shards over their own group
+        shard = nn.Parameter(torch.randn(5))
+        optimizer.param_groups[0]["params"] = [shard]
+        with pytest.raises(ValueError, match="do not span the data-parallel group"):
+            optimizer.setup_distributed(None, None, {id(shard): weight}, None, True)
 
 
 def test_setup_rejects_tensor_parallel_and_foreign_shards():
