@@ -19,7 +19,8 @@
 #
 # Start from the base image pinned by digest in README.md. Thirty-four further packages come from the CANN
 # installer inside that image and are not installable from an index; twenty-seven more are already there at
-# these versions. Both groups are listed in README.md for verification rather than installation.
+# these versions. Both groups are listed, with the command that regenerates them, in
+# requirements-training-env-image.txt -- for verification rather than installation.
 
 # torchvision has to come from PyTorch's CPU index: PyPI's aarch64 wheels link libcudart and will not load on
 # a machine without CUDA.

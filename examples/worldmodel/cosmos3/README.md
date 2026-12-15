@@ -49,12 +49,16 @@ the driver directory, so a login shell breaks the same import the mounts above f
 The digest matters more than the tag: `2.13.0rc1-cann9.1.0-910b-openeuler24.03-py3.12` can be re-pushed, and
 torch and torch_npu come from the image rather than from an index, so a moved tag silently changes the two
 packages nothing else pins. The digest above is the one that image was pulled through -- a mirror of Docker
-Hub, because these hosts cannot reach `registry-1.docker.io`. A mirror proxying the same manifest serves the
-same digest, but that has not been checked against Docker Hub from here; pulling
-`ascendai/torch-npu@sha256:b0ebb6df...` directly should give the same image and is worth confirming where the
-network allows it. `--system-site-packages` is required -- the CANN toolchain lives in the image's
+Hub, because these hosts cannot reach `registry-1.docker.io`. That digest was checked against Docker Hub on
+2026-12-16 from a host that can reach it: `registry-1.docker.io` returns the same
+`docker-content-digest` for the tag, so pulling `ascendai/torch-npu@sha256:b0ebb6df...` directly gives the same
+image and either registry can be used. `--system-site-packages` is required -- the CANN toolchain lives in the image's
 own interpreter, and 34 of the environment's packages are installed from `file:///` paths by that installer
-and cannot be fetched from any index.
+and cannot be fetched from any index. Those 34, and the 27 the image already carries that the recipe relies
+on, are listed in
+[requirements-training-env-image.txt](requirements-training-env-image.txt)
+together with the `pip freeze` commands that regenerate them, so the whole environment can be checked against
+the recorded run and not just the part this directory installs.
 
 `requirements-training-env.txt` is `pip freeze` from the run's own virtual environment minus what the image
 provides: 72 pinned packages, and the file says which two it upgrades over the image. Read it rather than
@@ -68,8 +72,9 @@ knowing: that run built its prompts with a reimplementation of upstream's format
 reimplementation had drifted -- it emitted a JSON shell where upstream returns an empty caption, for 21.3 % of
 the frames in the success split -- so this tree calls the vendored formatter instead, and that reaches
 `cosmos_framework.utils.log`. Without `loguru`, 25 of the tests under `tests/` fail or error; with it, 351 pass
-and 3 skip. So "the environment the numbers were measured in" and "an environment that runs this tree" differ
-by exactly this one package, and the difference is the fix, not an omission.
+and 3 skip. The version resolved and tested here is `loguru==0.8.0`; it is left unpinned above because nothing
+in this tree depends on its version. So "the environment the numbers were measured in" and "an environment that
+runs this tree" differ by exactly this one package, and the difference is the fix, not an omission.
 
 One package in the published environment cannot be installed from an index: `tilelang`, which
 `--vae-norm-kernel` imports. That run used a locally built wheel,
@@ -80,9 +85,11 @@ build. Everything else in the recipe reproduces without it; run with `--no-vae-n
 wheel, and the fused channel-first RMSNorm is the only thing you lose (it is bit-identical to the path that
 replaces it, so the numbers do not move).
 
-The published run used `--dataset example`, so `lerobot`, `torchcodec`, `datasets` and `loguru` are **not** in
-its environment and are not installed here -- they are reached only through the vendored upstream reader, which
-`--dataset upstream` selects. Install those four only if you want that path, with the `--no-deps` rule
+The published run used `--dataset example`, so `lerobot`, `torchcodec` and `datasets` are **not** in its
+environment and are not installed here -- they are reached only through the vendored upstream reader, which
+`--dataset upstream` selects. (`loguru` is the exception and is installed above: the ordinary action-prompt path
+reaches the vendored formatter's logging module too, not only `--dataset upstream`.) Install those three only if
+you want that path, with the `--no-deps` rule
 [vendor/README.md](vendor/README.md) explains: resolving `lerobot`'s own closure pulls diffusers and PyAV back
 down over the versions above.
 
