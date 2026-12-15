@@ -6,7 +6,7 @@ the host (1.19e-7 in fp32), far below the VAE's own bf16 noise (~2e-2), and the 
 
 Kept separate from ``video_pad_norm.py`` so the trainer does not import tilelang: on this stack the TileLang
 vector kernel for the same op is launch/Cast bound (~5 GB/s) while these aclnn ops do an 8-sample encode batch in
-~27 ms (draft_cosmos3_online_opt_zh.md F6).
+~27 ms.
 """
 
 from __future__ import annotations
@@ -37,6 +37,10 @@ def reflect_pad_last2(x: torch.Tensor, pad_h: int, pad_w: int) -> torch.Tensor:
     them. Treating an unset ``--vae-content-pad`` as the recipe's full canvas is what first made ``pad_w == W``
     reachable.
     """
+    if pad_h < 0 or pad_w < 0:
+        raise ValueError("padding must be non-negative")
+    if (pad_h and x.shape[-2] == 0) or (pad_w and x.shape[-1] == 0):
+        raise ValueError("cannot pad an empty spatial dimension")
     if (pad_h or pad_w) and not (pad_h < x.shape[-2] and pad_w < x.shape[-1]):
         if pad_h:
             x = _replicate_pad(x, pad_h, dim=-2)

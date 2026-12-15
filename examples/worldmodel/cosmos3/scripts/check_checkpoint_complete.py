@@ -1,33 +1,21 @@
-"""Is this node's copy of a run's checkpoint resumable?  Reads one node's run directory and says why not.
+"""Check whether this node holds the files needed to resume a checkpoint.
 
-``save_checkpoint`` writes the model, optimizer and public training state on rank zero's node, and each
-rank's ``rng-<rank>.pt`` / ``master-<rank>.pt`` on the node that rank runs on.  With ``--out`` on a shared
-filesystem every node sees one complete generation.  With ``--out`` on each node's local disk, rank zero's
-node publishes ``checkpoint-<id>`` (with ``complete.json`` and ``latest.json``) while the other nodes keep
-only their own rank files in ``.incomplete-<id>``.
-
-``--resume`` handles both: it reads the generation name and manifest from rank zero, every rank reports
-whether its node is complete, and a node that lacks the shared files receives them over the training
-interconnect before validation.  This script applies the same rules from one node's point of view:
-
-    python scripts/check_checkpoint_complete.py /mnt/disk0/<user>/nzf/bench_online/runs/<tag> --world 48
-
-Exit status is 0 when this node can take part in a resume (either it already holds the generation, or it
-holds the rank files it wrote and rank zero's node can serve the rest).
+Use --local-ranks to specify all global ranks on this node, for example 0-7,16.
+For an unpublished .incomplete-* directory, --manifest can point to rank 0's
+checkpoint-*/complete.json. Missing shared files may be fetched from rank 0;
+rank-local files cannot. Exit 0 means the local files passed the selected checks,
+1 means a check failed, and 2 means there is insufficient evidence to decide.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
-# Must match cosmos3_harness/checkpoint.py::_RANK_FILE_PREFIXES, which is ("rng-", "master-", "ema-").
-# "ema-" was missing here, so this script classified ema-<rank>.pt as a shared file that rank zero's node
-# could serve on resume. It cannot: that node holds only its own ranks' copies, and train_sft.py loads
-# ema-<rank>.pt per rank, so it is rank-local like the other two. The effect was a generation reported
-# RESUME-SAFE when the EMA shadows of the other nodes' ranks were not anywhere.
 RANK_FILE_PREFIXES = ("rng-", "master-", "ema-")
 
 
@@ -36,12 +24,22 @@ def is_rank_file(name: str) -> bool:
 
 
 def rank_of(name: str) -> int | None:
-    stem = Path(name).name
-    _, _, suffix = stem.partition("-")
-    try:
-        return int(suffix.split(".")[0])
-    except (TypeError, ValueError):
-        return None
+    match = re.fullmatch(r"(?:rng|master|ema)-(\d+)\.pt", name)
+    return int(match.group(1)) if match else None
+
+
+def parse_ranks(value: str) -> set[int]:
+    ranks: set[int] = set()
+    for part in value.split(","):
+        match = re.fullmatch(r"(\d+)(?:-(\d+))?", part.strip())
+        if not match:
+            raise argparse.ArgumentTypeError("ranks must be comma-separated numbers or inclusive ranges")
+        start = int(match.group(1))
+        end = int(match.group(2) or start)
+        if end < start:
+            raise argparse.ArgumentTypeError("rank ranges must be ascending")
+        ranks.update(range(start, end + 1))
+    return ranks
 
 
 def published_generation(root: Path) -> Path | None:
@@ -57,111 +55,151 @@ def newest_staging(root: Path) -> Path | None:
     return staging[-1] if staging else None
 
 
+def checksum(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("run_dir", type=Path, help="the run directory that holds metrics/ and checkpoints/")
-    parser.add_argument("--world", type=int, default=48, help="world size the checkpoint must cover")
-    parser.add_argument("--no-hash", action="store_true", help="skip the SHA256 pass over the shared files")
+    parser.add_argument("run_dir", type=Path, help="run directory containing checkpoints/")
+    parser.add_argument("--world", type=int, default=48, help="checkpoint world size")
+    parser.add_argument("--local-ranks", type=parse_ranks, help="all global ranks on this node, e.g. 0-7,16")
+    parser.add_argument("--manifest", type=Path, help="rank 0's checkpoint-*/complete.json")
+    parser.add_argument("--no-hash", action="store_true", help="check presence only; skip all SHA256 checks")
     args = parser.parse_args()
+    if args.world <= 0:
+        parser.error("--world must be positive")
+    if args.local_ranks is not None and any(rank >= args.world for rank in args.local_ranks):
+        parser.error("--local-ranks must be within 0..world-1")
 
     root = args.run_dir / "checkpoints"
-    generation = published_generation(root)
-    if generation is None:
+    try:
+        generation = published_generation(root)
         staging = newest_staging(root)
-        if staging is None:
-            print(f"[ckpt] FAIL no checkpoint generation or staging directory under {root}")
-            return 1
-        held = sorted(p.name for p in staging.iterdir() if p.is_file())
-        ranks = sorted({rank_of(name) for name in held if is_rank_file(name)} - {None})
-        print(f"[ckpt] this node never published; newest staging is {staging.name}")
-        print(f"[ckpt] it holds {len(ranks)} rank file(s): {ranks[:8]}{' ...' if len(ranks) > 8 else ''}")
-        print(
-            "[ckpt] RESUME-SAFE from this node: --resume fetches model/optimizer/training_state from "
-            "rank 0's node and keeps these rank files"
-        )
-        return 0
-
-    print(f"[ckpt] generation {generation.name}")
-    complete = generation / "complete.json"
-    if not complete.is_file():
-        print("[ckpt] FAIL no complete.json next to this generation")
+        manifest_path = args.manifest or (generation / "complete.json" if generation else None)
+        if manifest_path is None:
+            if staging is None:
+                print(f"[ckpt] FAIL no checkpoint generation or staging directory under {root}")
+                return 1
+            held_rank_files = [p.name for p in staging.iterdir() if p.is_file() and rank_of(p.name) is not None]
+            if not held_rank_files:
+                print(f"[ckpt] FAIL staging {staging.name} has no rank-local files")
+                return 1
+            if args.local_ranks is not None:
+                missing_rng = [
+                    f"rng-{rank:05d}.pt"
+                    for rank in sorted(args.local_ranks)
+                    if not (staging / f"rng-{rank:05d}.pt").is_file()
+                ]
+                if missing_rng:
+                    print(f"[ckpt] FAIL missing rank-local RNG: {', '.join(missing_rng)}")
+                    return 1
+            print(f"[ckpt] UNVERIFIED staging {staging.name}: supply rank 0's manifest with --manifest")
+            return 2
+        manifest = json.loads(manifest_path.read_text())
+        files = manifest.get("files")
+        if not isinstance(files, dict) or not files:
+            raise ValueError("manifest has no file table")
+        declared = manifest.get("generation")
+        parent_name = manifest_path.parent.name
+        parent_generation = parent_name if parent_name.startswith("checkpoint-") else None
+        if declared and parent_generation and declared != parent_generation:
+            raise ValueError("manifest generation differs from its checkpoint directory")
+        manifest_generation = declared or parent_generation
+        if (
+            not isinstance(manifest_generation, str)
+            or not manifest_generation.startswith("checkpoint-")
+            or Path(manifest_generation).name != manifest_generation
+        ):
+            print("[ckpt] INCONCLUSIVE cannot determine manifest generation from its contents or directory")
+            return 2
+        expected_generation = root / manifest_generation
+        expected_staging = root / (".incomplete-" + manifest_generation[len("checkpoint-") :])
+        if expected_generation.is_dir():
+            directory = expected_generation
+        elif expected_staging.is_dir():
+            directory = expected_staging
+        elif staging is not None:
+            raise ValueError(f"staging {staging.name} does not match manifest generation {manifest_generation}")
+        else:
+            raise ValueError(f"no local directory for manifest generation {manifest_generation}")
+        if manifest.get("world_size") is not None and manifest["world_size"] != args.world:
+            raise ValueError(f"manifest world size {manifest['world_size']} differs from --world {args.world}")
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        print(f"[ckpt] FAIL {exc}")
         return 1
-    manifest = json.loads(complete.read_text())
-    files = manifest.get("files") or {}
-    manifest.get("sizes") or {}
-    print(f"[ckpt] manifest lists {len(files)} files, {manifest.get('total_bytes', 0) / 2**30:.1f} GiB")
 
+    print(f"[ckpt] generation {manifest_generation}; checking {directory.name}")
+    if args.no_hash:
+        print("[ckpt] WARNING --no-hash: SHA256 checks are skipped for all files")
     problems: list[str] = []
     for prefix in ("model/", "optimizer/"):
         if not any(name.startswith(prefix) for name in files):
             problems.append(f"manifest has no {prefix} files")
     if "training_state.pt" not in files:
         problems.append("manifest has no training_state.pt")
+    if any(is_rank_file(name) and rank_of(name) is None for name in files):
+        problems.append("manifest contains an invalid rank-local filename")
 
-    missing_rank_entries = [rank for rank in range(args.world) if f"rng-{rank:05d}.pt" not in files]
-    if missing_rank_entries:
-        shown = ", ".join(str(rank) for rank in missing_rank_entries[:6])
-        print(
-            f"[ckpt] WARN the manifest records no RNG for {len(missing_rank_entries)} of {args.world} ranks "
-            f"({shown}{' ...' if len(missing_rank_entries) > 6 else ''}): this generation predates the "
-            "per-rank digest gather, so only a shared filesystem can resume it"
-        )
+    rank_names = [name for name in files if is_rank_file(name) and rank_of(name) is not None]
+    observed_names = [p.name for p in directory.iterdir() if p.is_file() and is_rank_file(p.name)]
+    unlisted = sorted(name for name in observed_names if name not in files)
+    if unlisted:
+        problems.append(f"rank-local file(s) absent from manifest: {', '.join(unlisted)}")
+    observed_ranks = {rank_of(name) for name in observed_names if rank_of(name) is not None}
+    ranks = args.local_ranks
+    if ranks is None:
+        if args.world == 1:
+            ranks = {0}
+        elif all((directory / f"rng-{rank:05d}.pt").is_file() for rank in range(args.world)):
+            ranks = set(range(args.world))
+    if ranks is not None:
+        print(f"[ckpt] local ranks: {sorted(ranks)}")
+        for rank in sorted(ranks):
+            name = f"rng-{rank:05d}.pt"
+            if name not in files:
+                problems.append(f"manifest has no RNG for rank {rank} ({name})")
+        selected = [name for name in rank_names if rank_of(name) in ranks]
+    else:
+        # Observed ranks may have missing files; validate their whole manifest entries.
+        selected = [name for name in rank_names if rank_of(name) in observed_ranks]
+        for rank in sorted(observed_ranks):
+            name = f"rng-{rank:05d}.pt"
+            if name not in files:
+                problems.append(f"manifest has no RNG for observed rank {rank} ({name})")
 
-    on_disk = {path.name for path in generation.iterdir()} if generation.is_dir() else set()
-    held = sorted(name for name in on_disk if is_rank_file(name))
-    print(f"[ckpt] this node holds {len(held)} rank file(s): {', '.join(held[:6])}{' ...' if len(held) > 6 else ''}")
-
+    missing_local = [name for name in selected if not (directory / name).is_file()]
+    if missing_local:
+        problems.append(f"missing rank-local file(s): {', '.join(missing_local)}")
     shared = [name for name in files if not is_rank_file(name)]
-    absent = [name for name in shared if not (generation / name).is_file()]
+    absent = [name for name in shared if not (directory / name).is_file()]
     if absent:
-        print(f"[ckpt] this node is missing {len(absent)} of {len(shared)} shared files, e.g. {absent[:3]}")
-    # The rank files are this node's own copies, so they are checked whether or not the shared shards are
-    # here. Under a node-local --out every node except rank zero's is *expected* to be missing those, so
-    # gating this on their presence skipped the check on exactly the nodes that hold the only copy of their
-    # ranks' RNG, master weights and EMA shadow -- five of the six on this cluster.
-    #
-    # A rank this node holds any file for is a rank it is responsible for, so every rank-local entry the
-    # manifest has for that rank has to be present: a deleted ema-<rank>.pt is in neither ``shared`` nor
-    # ``held``, so it was reported as nothing at all, while --resume stops on it.
-    held_ranks = {rank_of(name) for name in held} - {None}
-    owned = sorted(name for name in files if is_rank_file(name) and rank_of(name) in held_ranks)
-    missing_owned = [name for name in owned if not (generation / name).is_file()]
-    if missing_owned:
-        problems.append(
-            f"{len(missing_owned)} rank file(s) for the rank(s) this node holds are missing, "
-            f"e.g. {missing_owned[:3]}"
-        )
-    unknown = [name for name in held if name not in files]
-    if unknown:
-        problems.append(f"{len(unknown)} rank file(s) are not in the manifest, e.g. {unknown[:3]}")
-
+        print(f"[ckpt] missing {len(absent)} shared file(s), e.g. {absent[:3]}; resume must fetch them from rank 0")
     if not args.no_hash:
-        import hashlib
-
-        # Shared shards only when they are all here; a node that will fetch them has nothing to verify yet.
-        to_check = [name for name in owned if name not in missing_owned]
-        if not absent:
-            to_check = shared + to_check
         bad = []
-        for name in to_check:
-            path = generation / name
-            digest = hashlib.sha256()
-            with path.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            if digest.hexdigest() != files[name]:
+        for name in shared + selected:
+            path = directory / name
+            if path.is_file() and checksum(path) != files[name]:
                 bad.append(name)
         if bad:
-            problems.append(f"{len(bad)} file(s) fail their checksum, e.g. {bad[:3]}")
-
+            problems.append(f"{len(bad)} file(s) fail their checksum: {', '.join(bad)}")
     if problems:
         for problem in problems:
             print(f"[ckpt] FAIL {problem}")
         return 1
-    if absent:
-        print("[ckpt] RESUME-SAFE from this node: --resume fetches the shared files from rank 0's node")
+    if ranks is None:
+        print("[ckpt] INCONCLUSIVE local rank ownership is unknown; specify --local-ranks")
+        return 2
+    if args.no_hash:
+        print("[ckpt] RESUME-SAFE by presence only; UNVERIFIED checksums (--no-hash)")
+    elif absent:
+        print("[ckpt] RESUME-SAFE locally if rank 0 can provide the missing shared files")
     else:
-        print("[ckpt] RESUME-SAFE on this node: the generation is complete here")
+        print("[ckpt] RESUME-SAFE on this node: required files passed SHA256 checks")
     return 0
 
 

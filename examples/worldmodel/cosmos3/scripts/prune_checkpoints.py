@@ -5,8 +5,8 @@ per save.  At ``--save-every 100`` over 10k steps that is 1.7 TB per node, which
 be asked to.  Nothing in the training loop deletes generations: a resume needs the newest one, an audit may want an
 older one, and an automatic delete is the wrong failure mode.  This script is the manual step.
 
-    python scripts/prune_checkpoints.py /mnt/disk0/.../runs/<tag> --keep 3            # show what would go
-    python scripts/prune_checkpoints.py /mnt/disk0/.../runs/<tag> --keep 3 --apply    # delete
+    python scripts/prune_checkpoints.py /path/to/runs/<tag> --keep 3            # show what would go
+    python scripts/prune_checkpoints.py /path/to/runs/<tag> --keep 3 --apply    # delete
 
 It refuses to delete the generation ``latest.json`` points at, the newest generation, anything that is not a
 completed ``checkpoint-*`` directory (staging ``.incomplete-*`` directories are reported, never removed), or a

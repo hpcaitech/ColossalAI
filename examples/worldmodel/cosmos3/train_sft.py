@@ -124,6 +124,7 @@ TRAINABLE_KEYS = (
     "action_modality_embed",
 )
 LR_MULTIPLIED = ("action_proj_in", "action_proj_out", "action_modality_embed")
+ACTION_HEAD_CHECK_NAMES = ("action_proj_in", "action_proj_out", "action_modality_embed")
 
 # The recipe's learning-rate schedule: action_policy_droid_nano.py:93-101 overrides /scheduler with
 # "lambdalinear" and gives warm_up_steps [0], f_start [0.0], f_max [0.4], f_min [0.0]; the cycle length
@@ -367,6 +368,35 @@ def _tensor_digest(payload) -> str:
     return digest.hexdigest()[:16]
 
 
+def verify_action_head_masters(live, saved, *, rank: int = 0) -> list[str]:
+    """Check this rank's restored action-head masters against the generation."""
+    if live is None or saved is None:
+        raise RuntimeError("action-head check: this setup exposes no fp32 master weights to compare")
+
+    def selected(keys, tensors):
+        return {k: t for k, t in zip(keys, tensors) if any(name in k for name in ACTION_HEAD_CHECK_NAMES)}
+
+    live_map = selected(live["keys"], live["tensors"])
+    saved_map = selected(saved[0], saved[1])
+    if not live_map or not saved_map or set(live_map) != set(saved_map):
+        raise RuntimeError(f"action-head check: live keys {sorted(live_map)} != saved keys {sorted(saved_map)}")
+
+    covered = sorted(name for name in ACTION_HEAD_CHECK_NAMES if any(name in k for k in live_map))
+    bad = [k for k in sorted(live_map) if not torch.equal(live_map[k].float().cpu(), saved_map[k].float().cpu())]
+    digest = hashlib.sha256()
+    for k in sorted(live_map):
+        digest.update(k.encode())
+        digest.update(live_map[k].detach().float().cpu().contiguous().numpy().tobytes())
+    print(
+        f"[ckpt] action-head check rank {rank}: {len(live_map)} tensor(s), covered={covered} "
+        f"{'MATCH' if not bad else 'MISMATCH ' + str(bad)} sha256={digest.hexdigest()[:16]}",
+        flush=True,
+    )
+    if bad:
+        raise RuntimeError(f"action-head check: {bad} differ from the generation; the resume did not load it")
+    return covered
+
+
 def resolve_version(distribution: str) -> str:
     """Installed version of a distribution, or ``"absent"`` when it is not installed.
 
@@ -394,6 +424,45 @@ def step_mfu(
     if step_ms is None or step_ms <= 0 or not flops:
         return None
     return compute_mfu(step_ms, flops, world_size, peak_tflops_per_npu)
+
+
+def rank_flops_fields(
+    flops_model, window, *, sp_size, cp_leader, step_ms, timings, checkpointing, peak_tflops, selective_stats=None
+):
+    """Estimate model work evenly across CP ranks, with VAE work on the encoding leader."""
+    cp_cards = max(1, int(sp_size))
+    vae_ms = timings.get("vae") if cp_leader else None
+    group = cosmos3_step_flops(
+        flops_model,
+        samples=window.group_samples,
+        ar_tokens=window.group_ar_tokens,
+        dm_tokens=window.group_dm_tokens,
+        checkpointing=checkpointing,
+        include_vae=cp_leader and vae_ms is not None,
+        selective_stats=selective_stats,
+    )
+    forward = group["flops_forward"] / cp_cards
+    backward = group["flops_backward"] / cp_cards
+    vae = group["flops_vae"] if cp_leader else 0.0
+    total = forward + backward + vae
+    return {
+        "flops": total,
+        "flops_forward": forward,
+        "flops_backward": backward,
+        "flops_vae": vae,
+        "recompute_fraction": group["recompute_fraction"],
+        "checkpointing_mode": checkpointing,
+        "peak_tflops_per_npu": peak_tflops,
+        "tflops": total / (step_ms / 1e3) / 1e12 if step_ms > 0 else None,
+        "mfu": step_mfu(step_ms, total, 1, peak_tflops),
+        "mfu_forward": step_mfu(timings.get("forward"), forward, 1, peak_tflops),
+        "mfu_backward": step_mfu(timings.get("backward"), backward, 1, peak_tflops),
+        "mfu_vae": step_mfu(vae_ms, vae, 1, peak_tflops),
+        "vae_ms": vae_ms,
+    }
+
+
+OPTIONAL_CHECKPOINT_CONFIG_PATHS = ("data.filter_dict_source_prefix",)
 
 
 def parse_args(argv=None):
@@ -940,6 +1009,7 @@ def checkpoint_config(args, plugin, unique_dp, dataset_size):
             "order": "shuffled",
             "success_only": args.success_only,
             "keep_ranges": str(args.keep_ranges) if args.keep_ranges else None,
+            "filter_dict_source_prefix": (args.filter_dict_source_prefix or None) if args.keep_ranges else None,
             "latent_cache": str(args.latent_cache) if args.latent_cache else None,
             "action_cache": str(args.action_cache) if args.action_cache else None,
             "chunk_length": args.chunk_length,
@@ -1129,7 +1199,13 @@ def main():
     if args.resume is not None:
         # Validate before the model exists: the sampler needs the cursor at construction, and a
         # corrupted generation must be rejected before any weight is loaded.
-        resume_root, resume_state = validate_checkpoint(args.resume, expected_config=ckpt_config)
+        resume_root, resume_state = validate_checkpoint(
+            args.resume, expected_config=ckpt_config, optional_config_paths=OPTIONAL_CHECKPOINT_CONFIG_PATHS
+        )
+        if "filter_dict_source_prefix" not in (resume_state.get("config", {}).get("data", {})):
+            coord.print_on_master(
+                "[resume] checkpoint predates the filter source prefix fingerprint; its original prefix cannot be verified"
+            )
         start_step = int(resume_state["step"])
         resume_epoch = int(resume_state["epoch"])
         resume_cursor = int(resume_state["sampler_cursor"])
@@ -1253,38 +1329,10 @@ def main():
         ema.load_state(*load_rank_tensors(Path(resume_root) / f"ema-{coord.rank:05d}.pt"))
         coord.print_on_master("[ema] shadow restored from the checkpoint")
     if resume_root is not None and os.environ.get("COSMOS3_CHECK_ACTION_HEAD") == "1":
-        # --reinit-action-head draws a fresh action head in build_model, and the resume is supposed to
-        # overwrite it from the generation. Compare this rank's live fp32 masters for action_proj_out
-        # against the same entries in the master file the resume read, which is the only point where the
-        # two can still be told apart: a match means the checkpoint won, a mismatch means the random
-        # draw survived and the run must not continue.
+        # The resumed master weights must replace the head initialized in build_model.
         live = master_weights_payload(model, optimizer)
         saved = load_master_weights(Path(resume_root) / f"master-{coord.rank:05d}.pt")
-        if live is None or saved is None:
-            raise RuntimeError("action-head check: this setup exposes no fp32 master weights to compare")
-        # The two helpers do not return the same shape: master_weights_payload gives the dict that goes
-        # into the file ({"format", "keys", "tensors"}), load_master_weights gives (keys, tensors).
-        # Every tensor reinitialize_action_head() touches, not just one of them: it redraws action_proj_in
-        # and action_proj_out and action_modality_embed, so checking one leaves a resume that kept a random
-        # copy of either of the others looking like a resume that worked.
-        head_names = ("action_proj_in", "action_proj_out", "action_modality_embed")
-        live_map = {k: t for k, t in zip(live["keys"], live["tensors"]) if any(n in k for n in head_names)}
-        saved_map = {k: t for k, t in zip(saved[0], saved[1]) if any(n in k for n in head_names)}
-        if not live_map or set(live_map) != set(saved_map):
-            raise RuntimeError(f"action-head check: live keys {sorted(live_map)} != saved keys {sorted(saved_map)}")
-        bad = [k for k in live_map if not torch.equal(live_map[k].float().cpu(), saved_map[k].float().cpu())]
-        digest = hashlib.sha256()
-        for k in sorted(live_map):
-            digest.update(k.encode())
-            digest.update(live_map[k].float().cpu().numpy().tobytes())
-        covered = sorted({n for n in head_names if any(n in k for k in live_map)})
-        print(
-            f"[ckpt] action-head check rank {coord.rank}: {len(live_map)} tensor(s) over {covered} "
-            f"{'MATCH' if not bad else 'MISMATCH ' + str(bad)} sha256={digest.hexdigest()[:16]}",
-            flush=True,
-        )
-        if bad:
-            raise RuntimeError(f"action-head check: {bad} differ from the generation; the resume did not load it")
+        verify_action_head_masters(live, saved, rank=coord.rank)
     if ema is not None:
         held = sum(t.numel() for t in ema.shadow)
         coord.print_on_master(
@@ -1339,12 +1387,7 @@ def main():
         "effective_global_batch": args.samples_per_rank * args.grad_accum * unique_dp,
         "save_kind": "resumable_generation",
         "curated_ranges": args.keep_ranges,
-        # The same keep_ranges file with a different prefix selects different episodes, so the run record has
-        # to carry both. It belongs here and not in checkpoint_config(): validate_checkpoint compares that
-        # dictionary for equality, so a key added there refuses every generation written before it existed --
-        # measured, with --keep-ranges unset and the value None, as
-        # "data.filter_dict_source_prefix: checkpoint '<absent>', this run None". What guards the selection on
-        # resume is batching.dataset_size, which moves whenever the window count does.
+        # Record the effective source prefix in both the manifest and the checkpoint fingerprint.
         "filter_dict_source_prefix": (args.filter_dict_source_prefix or None) if args.keep_ranges else None,
     }
     identity = collect_run_identity(args, run_name=args.run_name, run_id=args.run_id) if coord.rank == 0 else None
@@ -1399,8 +1442,7 @@ def main():
         fix_checkpoint_modes(save_dir, coord)
         coord.print_on_master(f"[save] step {step} averaged weights -> {save_dir}")
 
-    # The dashboard reads and writes <run>/control; the run directory is the one that holds metrics/, which is
-    # what discovery sees, not necessarily --out (--metrics-dir may point elsewhere).
+    # Control files live alongside metrics, including when --metrics-dir points outside --out.
     control = RunControl(
         metrics_dir.parent,
         rank=coord.rank,
@@ -1411,6 +1453,7 @@ def main():
         poll_seconds=args.control_poll_seconds,
         run_started_at=manifest.get("started_at"),
         run_id=manifest.get("run_id"),
+        ignore_preexisting_untimestamped=resume_root is not None,
     ).start()
     watch = Stopwatch()
     iterator = None
@@ -1595,56 +1638,22 @@ def main():
                     # Exposed save cost, reported once at the first record step after the save.
                     sections["ckpt"] = {"save_ms": save_ms, "async_pending": len(pending_checkpoints)}
                     save_ms = None
-                vae_ms = timings.get("vae")
                 selective_stats = (
                     get_cosmos3_selective_checkpoint_stats(target)
                     if args.activation_checkpointing == "selective"
                     else None
                 )
-                step_flops = cosmos3_step_flops(
+                flops_fields = rank_flops_fields(
                     flops_model,
-                    samples=window.samples,
-                    ar_tokens=window.ar_tokens,
-                    dm_tokens=window.dm_tokens,
+                    window,
+                    sp_size=args.sp_size,
+                    cp_leader=cp_leader,
+                    step_ms=step_ms,
+                    timings=timings,
                     checkpointing=args.activation_checkpointing,
-                    include_vae=vae_ms is not None,
+                    peak_tflops=ASCEND_910B2_CUBE_PEAK_TFLOPS,
                     selective_stats=selective_stats,
                 )
-                peak_tflops = ASCEND_910B2_CUBE_PEAK_TFLOPS
-                # These fields describe this rank. ``step_flops`` is derived from ``window``, so the divisor is
-                # the number of cards those FLOPs were spread over, not the cluster. Passing ``coord.world_size``
-                # made every per-rank row world_size times too small. The aggregated record was unaffected:
-                # ``aggregate_records`` overwrites mfu* from the summed FLOPs and the number of contributing
-                # ranks, so only the per-rank JSONL rows carried the wrong number.
-                #
-                # With ``--sp-size > 1`` only the CP leader pulls batches (``count_samples=cp_leader``), so its
-                # window is the whole group's and its model FLOPs belong to ``sp_size`` cards; the VAE encode ran
-                # on the leader alone, so those stay on one. At the default ``--sp-size 1`` both divisors are 1
-                # and this is the same arithmetic as before.
-                cp_cards = max(1, int(args.sp_size))
-                combined_flops = (step_flops["flops_forward"] + step_flops["flops_backward"]) / cp_cards + step_flops[
-                    "flops_vae"
-                ]
-                flops_fields = {
-                    "flops": step_flops["flops"],
-                    "flops_forward": step_flops["flops_forward"],
-                    "flops_backward": step_flops["flops_backward"],
-                    "flops_vae": step_flops["flops_vae"],
-                    "recompute_fraction": step_flops["recompute_fraction"],
-                    "checkpointing_mode": args.activation_checkpointing,
-                    "peak_tflops_per_npu": peak_tflops,
-                    # Same per-card basis as mfu below, or the two disagree inside one row: the raw flops*
-                    # fields stay group-wide because aggregate_records sums them, but a rate describing this
-                    # card has to use this card's share.
-                    "tflops": (combined_flops / (step_ms / 1e3) / 1e12) if step_ms > 0 else None,
-                    "mfu": step_mfu(step_ms, combined_flops, 1, peak_tflops),
-                    "mfu_forward": step_mfu(timings.get("forward"), step_flops["flops_forward"], cp_cards, peak_tflops),
-                    "mfu_backward": step_mfu(
-                        timings.get("backward"), step_flops["flops_backward"], cp_cards, peak_tflops
-                    ),
-                    "mfu_vae": step_mfu(vae_ms, step_flops["flops_vae"], 1, peak_tflops),
-                    "vae_ms": vae_ms,
-                }
                 step_memory = device_memory_gib()
                 peak_device_used_gib = max(peak_device_used_gib, step_memory.get("device_used_gib") or 0.0)
                 metrics.step(

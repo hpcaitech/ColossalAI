@@ -2,17 +2,17 @@
 
 Why: ``DroidActionPolicyDataset._read_actions`` reads a whole parquet column set the first time a worker touches a
 file. With 32 DataLoader workers, a sampler step that crosses a file boundary makes every worker do that cold read
-at once; measured on node6, one such step waited 127 s on the data loader (82% of the step). The columns are tiny
-(16 floats + episode index per row), so a per-file ``.npy`` turns the read into an O(1) slice that the page cache
-shares across workers, and removes the parquet decode from the hot path entirely.
+at once; measured in multi-node runs, one such step waited 127 s on the data loader (82% of the step). The columns
+are tiny (16 floats + episode index per row), so a per-file ``.npy`` turns the read into an O(1) slice that the page
+cache shares across workers, and removes the parquet decode from the hot path entirely.
 
 Layout: ``<out>/<split>/data/chunk-XXX/file-YYY.npy``, float32 ``[rows, 17]``:
 columns 0:7 joint action, 7 gripper action, 8:15 joint state, 15 gripper state, 16 episode index.
 The dataset mirrors this path from ``Window.root``, so a split's cache is self-describing.
 
     python scripts/build_action_cache.py \
-        --roots /mnt/disk0/<user>/datasets/Cosmos3-DROID/success /mnt/disk0/<user>/datasets/Cosmos3-DROID/failure \
-        --out /mnt/disk0/<user>/nzf/action_cache
+        --roots /path/to/datasets/Cosmos3-DROID/success /path/to/datasets/Cosmos3-DROID/failure \
+        --out /path/to/action_cache
 """
 
 from __future__ import annotations

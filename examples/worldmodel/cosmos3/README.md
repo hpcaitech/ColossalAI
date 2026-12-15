@@ -86,10 +86,15 @@ place holds every node's JSONL. Note that the control directory follows the metr
 consumed instead of re-decoding them. It is refused unless the topology, batching, data and seed fingerprint
 match, which is the point: a resume that quietly trains something else is worse than one that stops.
 
-Before resuming a multi-node run, `scripts/check_checkpoint_complete.py <run-dir> --world 48` says whether a
-node can take part -- each node holds the only copy of its own ranks' RNG, master weights and EMA shadow.
+Before resuming a multi-node run, `scripts/check_checkpoint_complete.py <run-dir> --world 48 --local-ranks 0-7`
+checks the node holding global ranks 0–7; use the actual global rank range for each node. Each node holds the
+only copy of its own ranks' RNG, master weights and EMA shadow. For an unpublished `.incomplete-*` staging
+directory, also pass `--manifest /path/to/rank0/checkpoints/checkpoint-<step>/complete.json` for the same
+generation; without it the staged files cannot be verified.
 
-If a stop request is still sitting in the control directory from a previous attempt, clear it first; see
+On `--resume`, a preexisting unstamped stop request is retired at startup. Rank 0 retains handled request keys
+in `control/handled.json`, and `request.json` is not deleted. A fresh start can accept an unretired request;
+include the current manifest's `started_at` as `run_started_at` to target a specific attempt. See
 [What a run writes](#what-a-run-writes).
 
 ## Alignment reference
@@ -171,14 +176,14 @@ CP copies do not multiply it. Counts include every microstep and are reported on
 
 For host scheduling and CPU data pipeline tuning on multi-socket NPU nodes:
 
-- **Socket NUMA pinning**: export `COSMOS3_NUMA_PIN=$(python -m examples.worldmodel.cosmos3.numa_affinity --print-map)` so `train_sft.py` pins each rank (and its spawned DataLoader workers) to its NPU's physical socket (48 cores) before allocations, eliminating cross-socket stragglers; unset is a no-op. In a heterogeneous job prefer `COSMOS3_NUMA_PIN=auto`, which derives each node's own map in-process (node5/node9 have 4 domains, the rest 8); a failed derivation logs a note and continues unpinned.
+- **Socket NUMA pinning**: export `COSMOS3_NUMA_PIN=$(python -m examples.worldmodel.cosmos3.numa_affinity --print-map)` so `train_sft.py` pins each rank (and its spawned DataLoader workers) to its NPU's physical socket (48 cores) before allocations, eliminating cross-socket stragglers; unset is a no-op. In a heterogeneous job prefer `COSMOS3_NUMA_PIN=auto`, which derives each node's own map in-process (some nodes have 4 domains, others 8); a failed derivation logs a note and continues unpinned.
 - **Threads**: combine socket pinning with `OMP_NUM_THREADS=6` and `--num-workers 4 --worker-threads 4` (`--worker-threads` restores intra-op threads inside PyTorch workers, which `OMP_NUM_THREADS` cannot reach). `COSMOS3_FAST_JITTER=1` compiles `ColorJitter`'s hue pass via Inductor (set `TORCHINDUCTOR_CACHE_DIR` on local disk). `--prefetch-factor` defaults to `0` (PyTorch's default 2; deeper queues are exposed only for diagnostics).
 
 `--save-every` writes the same immutable, checksummed generations the harness uses, under `<out>/checkpoints/`: model/optimizer shards, one RNG file per rank, the rank-local noise generator, and a public `training_state.pt` with step, epoch and sampler cursor. `latest.json` is replaced only after the SHA256 completion manifest is written, so an incomplete generation is never resumed. `--resume <run dir or checkpoint-*>` continues the same trajectory: the sampler skips the batches that step already consumed instead of re-decoding them, and the resume is rejected unless the topology, batching, data and seed fingerprint matches.
 
 `--save-every-epoch` additionally publishes a generation at the end of every pass over the dataset. The boundary falls inside an optimizer step, since a step is `--grad-accum` microsteps, so the save lands at the end of the step that crossed it; a step that is already a `--save-every` step is not saved twice, and neither is a graceful stop on a step that just saved.
 
-`COSMOS3_CHECK_ACTION_HEAD=1` makes a resume verify that the action head came from the generation rather than from `--reinit-action-head`'s fresh draw: each rank compares its live fp32 masters for `action_proj_out` against the same entries in the `master-<rank>.pt` it read, prints the count and a digest, and fails the run on a mismatch. Unset it and a resume that silently kept the random head looks like a resume that worked.
+The action head contains `action_proj_in`, `action_proj_out`, and `action_modality_embed`. On resume, `COSMOS3_CHECK_ACTION_HEAD=1` compares their live fp32 master entries on each rank with the corresponding entries in the `master-<rank>.pt` it read. It prints the modules actually covered, tensor count and digest, and fails if the compared entries differ or fp32 masters are unavailable. This can catch a fresh `--reinit-action-head` draw surviving the restore for the entries it covers.
 
 `--async-save` stages the shards into pinned host buffers and hands them to a background writer; rank 0 publishes the generation from a first background thread and every rank confirms it at the next checkpoint entry or at the end of the run. The step therefore pays the device-to-host copy only — serialization, hashing and the rename overlap the following steps. It needs no TensorNVMe: when that extension is absent the same contract is served by a background thread (`colossalai.utils.safetensors.ThreadedSafetensorsWriter`). `--no-async-save` keeps the previous fully synchronous behaviour, matching the upstream Cosmos recipe default.
 
@@ -186,7 +191,7 @@ Online augmentation replays exactly. Each visit seeds the transforms and the cap
 
 `sampler_cursor` counts batches consumed from **this epoch's** index stream, so it only means something against the order that produced it. The order is therefore part of the resume fingerprint, and a generation written by an entry that did not shuffle is refused with `data.order: checkpoint '<absent>', this run 'shuffled'` rather than resumed. That refusal is deliberate: replaying such a cursor against a shuffled epoch shows some windows twice and never shows others (measured on an 8-window toy epoch, a 2-batch cursor replays as `[7, 3, 2, 5, 1, 6]`, repeating window 1 and skipping window 4). A run already in flight has two options: finish it on the entry that started it, or start a fresh run -- there is no way to replay the old cursor exactly. The draws differ from the pre-seeding behaviour (the global worker RNG used to decide), which is the point: two runs with the same seed and the same data now augment identically.
 
-Multi-node runs keep `--out` on each node's local disk, and resume handles that layout. Rank 0's node publishes the generation (model/optimizer/`training_state.pt`); every other node keeps only the `rng-<rank>.pt` and `master-<rank>.pt` files its ranks wrote, and `complete.json` covers all of them because each rank gathers its own digests before the save barrier. On `--resume`, rank 0 shares the generation name and manifest, each rank says whether its node is complete, and a node missing the shared files receives them over the training interconnect (one stream per file, `COSMOS3_CHECKPOINT_TRANSFER_CHUNK_MIB` chunks, written by each node's `LOCAL_RANK` 0) before validation and loading. The node then keeps a published copy, so its next resume is local. `scripts/check_checkpoint_complete.py <run-dir> --world 48` reports whether one node can take part; it counts `rng-`, `master-` and `ema-` as rank-local, matching the harness.
+Multi-node runs keep `--out` on each node's local disk, and resume handles that layout. Rank 0's node publishes the generation (model/optimizer/`training_state.pt`); every other node keeps only the `rng-<rank>.pt` and `master-<rank>.pt` files its ranks wrote, and `complete.json` covers all of them because each rank gathers its own digests before the save barrier. On `--resume`, rank 0 shares the generation name and manifest, each rank says whether its node is complete, and a node missing the shared files receives them over the training interconnect (one stream per file, `COSMOS3_CHECKPOINT_TRANSFER_CHUNK_MIB` chunks, written by each node's `LOCAL_RANK` 0) before validation and loading. The node then keeps a published copy, so its next resume is local. `scripts/check_checkpoint_complete.py <run-dir> --world 48 --local-ranks 0-7` checks whether the node holding global ranks 0–7 can take part; specify the actual global ranks for each node. It counts `rng-`, `master-` and `ema-` as rank-local, matching the harness. On a node with only an unpublished `.incomplete-*` staging directory, also pass `--manifest /path/to/rank0/checkpoints/checkpoint-<step>/complete.json` for the same generation. Without a manifest, staging is unverified; exit code 2 also indicates insufficient evidence.
 
 ## Experimental VAE options
 
@@ -207,24 +212,24 @@ Historical speed figures measured before the alignment fixes or with the old loo
 
 ## What a run writes
 
-`train_sft.py` writes per-rank JSONL metrics, a run manifest, and (on rank 0) one aggregated record per log step, all under `<out>/metrics/`. On the way out each rank writes a terminal record there as well, with the final phase and whether the run completed, stopped or failed; that file is how a reader tells a failure from a run that silently disappeared, so it is written even when the shutdown itself raises.
+`train_sft.py` writes per-rank JSONL metrics, a run manifest, and (on rank 0) one aggregated record per log step, all under `<out>/metrics/` by default. With `--metrics-dir <dir>`, those files are written under `<dir>` instead. On the way out each rank writes a terminal record there as well, with the final phase and whether the run completed, stopped or failed; that file is how a reader tells a failure from a run that silently disappeared, so it is written even when the shutdown itself raises.
 
 `--no-aggregate-metrics` turns off the rank-0 aggregation for a benchmark that must be free of it. `--run-name` and `--log-path` are recorded in the manifest and change nothing else.
 
-`--graceful-stop` (default on) stops the run after its current step so it can be resumed later. A watcher thread reads `request.json` in the control directory; when the loop agrees it writes one more generation for exactly that step and exits as `stopped` (not `failed`), so `--resume` continues from there.
+`--graceful-stop` (default on) stops the run after its current step so it can be resumed later. A watcher thread reads `<out>/control/request.json` by default (or `<metrics-dir parent>/control/request.json` with a custom `--metrics-dir`); when the loop agrees it writes one more generation for exactly that step and exits as `stopped` (not `failed`), so `--resume` continues from there.
 
-The request has to name the run it belongs to, and it has to appear whole. `run_started_at` is how a watcher tells this run's request from the previous attempt's: the file is left behind when the run stops, and a resume that reuses the same output directory would otherwise accept it again. A request that names no run is still honoured -- writing one and then launching is how a run is stopped at its first boundary -- but it is announced on stdout at startup, and the run **removes the request it acted on** when it exits, so it cannot also stop the next one. A run that did not exit cleanly leaves it behind: clear the control directory before resuming in place, or stamp requests so the watcher can tell them apart.
-
-Both paths come from the **metrics directory**, not from `--out`: the control directory is its sibling. With the default that is `<out>/metrics/run.json` and `<out>/control/request.json`, but `--metrics-dir D` moves them to `D/run.json` and `D/../control/request.json`. Take the start time from this run's `run.json`, and move the file into place rather than writing it where the watcher can read a half-written copy:
+Requests should name the run they belong to and appear whole. Set `run_started_at` to the current manifest's `started_at` so the watcher can distinguish attempts, and move the file into place rather than writing it where the watcher can read a half-written copy. Set `METRICS` to `<out>/metrics` for the default layout, or to the exact `--metrics-dir` value when specified. The control directory is a sibling of that metrics directory:
 
 ```bash
-METRICS=/path/to/run/metrics        # whatever --metrics-dir resolved to
+METRICS=/path/to/run/metrics
 python - "$METRICS" <<'PY'
 import json, os, sys, time, uuid
 from pathlib import Path
+
 metrics = Path(sys.argv[1])
-control = metrics.parent / "control"   # RunControl(metrics_dir.parent): the control dir is a sibling
-started_at = json.loads((metrics / "run.json").read_text())["started_at"]
+control = metrics.parent / 'control'
+with (metrics / 'run.json').open() as manifest:
+    started_at = json.load(manifest)['started_at']
 payload = {
     "action": "stop",
     "request_id": uuid.uuid4().hex,
@@ -232,13 +237,13 @@ payload = {
     "run_started_at": started_at,
 }
 control.mkdir(parents=True, exist_ok=True)
-tmp = control / ".request.json.new"
+tmp = control / '.request.json.new'
 tmp.write_text(json.dumps(payload))
-os.replace(tmp, control / "request.json")   # same directory, so the rename is atomic
+os.replace(tmp, control / 'request.json')  # same directory, so the rename is atomic
 PY
 ```
 
-A request with no `run_started_at` is accepted by any run that reads it after startup, which is what makes a stale one dangerous; `request_id` only deduplicates within one process. The agreement is one four-byte all-reduce per step — the only per-step collective this entry adds — because every rank must leave on the same iteration. `--no-graceful-stop` removes it; `--stop-poll-every N` trades a later stop for fewer collectives and `--control-poll-seconds` tunes the watcher.
+For unstamped requests, rank 0 records handled request keys in `control/handled.json` and reloads them on later starts; `control/status.json` also supplies a previously recorded request. Request files are left in place. These records protect against replay while available, but an unstamped request not recorded there can be accepted by a later run. On a fresh start, rank 0 prints a notice when a preexisting, unretired unstamped stop will be honoured. A `--resume` ignores unstamped requests already present at startup; a new unstamped request can still be accepted afterward. Include `run_started_at` to target a specific attempt. The agreement is one four-byte all-reduce per step — the only per-step collective this entry adds — because every rank must leave on the same iteration. `--no-graceful-stop` removes it; `--stop-poll-every N` trades a later stop for fewer collectives and `--control-poll-seconds` tunes the watcher.
 
 ## Validation
 

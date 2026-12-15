@@ -136,6 +136,7 @@ class AccumulationWindow:
     def __init__(self, count_samples: bool = True):
         self.count_samples = count_samples
         self.samples = self.ar_tokens = self.dm_tokens = self.microsteps = 0
+        self.group_samples = self.group_ar_tokens = self.group_dm_tokens = 0
         self.metric_samples = 0
         self.wait_ms = 0.0
         self.loss_sum = None
@@ -143,6 +144,9 @@ class AccumulationWindow:
 
     def add(self, samples: int, meta, loss, components: dict, wait_ms: float = 0.0):
         self.microsteps += 1
+        self.group_samples += samples
+        self.group_ar_tokens += meta.total_ar_tokens
+        self.group_dm_tokens += meta.total_dm_tokens
         if self.count_samples:
             self.samples += samples
             self.ar_tokens += meta.total_ar_tokens

@@ -38,14 +38,28 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import av
 import numpy as np
-import pyarrow.parquet as pq
 import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
 
 from examples.worldmodel.cosmos3.runtime import VisitRandomness, split_visit_index, visit_seed
+
+try:
+    import av
+except ImportError as av_error:
+    av = None
+    AV_IMPORT_ERROR = av_error
+else:
+    AV_IMPORT_ERROR = None
+
+try:
+    import pyarrow.parquet as pq
+except ImportError as pyarrow_error:
+    pq = None
+    PYARROW_IMPORT_ERROR = pyarrow_error
+else:
+    PYARROW_IMPORT_ERROR = None
 
 # The augmentation is torchvision's, as upstream's is. The import stays guarded because a torchvision that does
 # not match the torch/torch_npu build is a real failure mode here: it imports, registers no operators, and dies
@@ -54,7 +68,7 @@ from examples.worldmodel.cosmos3.runtime import VisitRandomness, split_visit_ind
 #
 # Verified working on the 910B2 nodes against torch 2.13.0+cpu / torch_npu 2.13.0rc1 with torchvision 0.28.0+cpu:
 # `_augment` on the 99x3x360x640 window costs 226-487 ms of CPU (the spread is ColorJitter drawing different
-# factors, see /mnt/disk0/<user>/share/bench_augmentation.py), and at 32 samples/rank with 4 workers it stays
+# factors), and at 32 samples/rank with 4 workers it stays
 # inside the dataloader's prefetch and does not move the step time.
 try:
     import torchvision.transforms.v2 as T
@@ -580,6 +594,8 @@ class DroidActionPolicyDataset(Dataset):
 
     def _read_episodes(self, root: Path, root_role: str) -> list[dict]:
         """Every row of one root's episodes table, with the fields the index needs."""
+        if pq is None:
+            raise RuntimeError("Reading DROID metadata requires pyarrow") from PYARROW_IMPORT_ERROR
         cols = ["episode_index", "episode_id", "tasks", "length", "data/chunk_index", "data/file_index"]
         cols.append("dataset_from_index")
         for cam in CAMS:
@@ -716,6 +732,8 @@ class DroidActionPolicyDataset(Dataset):
     # ---------- reading ----------
 
     def _read_frames(self, cam: str, win: Window) -> torch.Tensor:
+        if av is None:
+            raise RuntimeError("Decoding DROID video requires av") from AV_IMPORT_ERROR
         chunk, file_index, from_ts = win.video[cam]
         path = win.root / "videos" / CAM_FEATURE[cam] / f"chunk-{chunk:03d}" / f"file-{file_index:03d}.mp4"
         want_ts = from_ts + win.start / self.fps
@@ -740,8 +758,8 @@ class DroidActionPolicyDataset(Dataset):
 
         ``_read_actions`` used to call ``pq.read_table`` and then ``to_pylist()`` on whole columns for **every**
         sample: that converts every row of the file to Python objects in order to keep 32 of them. Measured per
-        sample on node6, it cost 774 ms of a 1339 ms ``__getitem__`` -- more than decoding all three camera streams
-        (482 ms) and the single largest item in the data path. It is also what stalled a whole rank for ~170 s: the
+        sample on a 910B2 node, it cost 774 ms of a 1339 ms ``__getitem__`` -- more than decoding all three
+        camera streams (482 ms) and the single largest item in the data path. It is also what stalled a whole rank for ~170 s: the
         first sample past a file boundary paid a cold full-column read while the other ranks waited at the next
         collective.
 
@@ -752,6 +770,8 @@ class DroidActionPolicyDataset(Dataset):
         cached = self._action_tables.get(path)
         if cached is not None:
             return cached
+        if pq is None:
+            raise RuntimeError("Reading DROID actions requires pyarrow") from PYARROW_IMPORT_ERROR
         table = pq.read_table(path, columns=[JOINT_ACTION, GRIPPER_ACTION, STATE_JOINT, STATE_GRIPPER, "episode_index"])
         if len(self._action_tables) >= 2:
             self._action_tables.pop(next(iter(self._action_tables)))

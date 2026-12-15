@@ -892,28 +892,36 @@ def _collective_preflight(check):
     return result
 
 
-def _describe_config_difference(stored, expected, prefix="", limit=6):
-    """Which keys of the fingerprint differ, for the resume error.
+_CONFIG_ABSENT = object()
 
-    A bare "the fingerprint differs" leaves the operator to diff two nested dicts by hand, on a run that
-    has just refused to start; the keys that differ are what they need, and there are rarely many.
-    """
+
+def _describe_config_difference(stored, expected, prefix="", limit=6, *, optional_config_paths=()):
+    """Describe fingerprint differences, allowing only explicitly optional missing stored paths."""
+    optional_config_paths = frozenset(optional_config_paths)
     if isinstance(stored, dict) and isinstance(expected, dict):
         found = []
         for key in sorted(set(stored) | set(expected)):
+            path = f"{prefix}{key}"
+            saved_value = stored.get(key, _CONFIG_ABSENT)
+            expected_value = expected.get(key, _CONFIG_ABSENT)
+            if saved_value is _CONFIG_ABSENT and path in optional_config_paths:
+                continue
             found.extend(
                 _describe_config_difference(
-                    stored.get(key, "<absent>"), expected.get(key, "<absent>"), f"{prefix}{key}."
+                    saved_value, expected_value, f"{path}.", limit, optional_config_paths=optional_config_paths
                 )
             )
         return "; ".join(found[:limit]) if not prefix else found[:limit]
-    if stored == expected:
+    if stored is not _CONFIG_ABSENT and expected is not _CONFIG_ABSENT and stored == expected:
         return [] if prefix else ""
-    one = f"{prefix.rstrip('.') or '<root>'}: checkpoint {stored!r}, this run {expected!r}"
+    saved_display = "<absent>" if stored is _CONFIG_ABSENT else stored
+    expected_display = "<absent>" if expected is _CONFIG_ABSENT else expected
+    one = f"{prefix.rstrip('.') or '<root>'}: checkpoint {saved_display!r}, this run {expected_display!r}"
     return [one] if prefix else one
 
 
-def _validate_checkpoint_local(directory, *, expected_config=None):
+def _validate_checkpoint_local(directory, *, expected_config=None, optional_config_paths=()):
+    optional_config_paths = frozenset(optional_config_paths)
     root = Path(directory)
     if (root / "latest.json").is_file():
         name = json.loads((root / "latest.json").read_text())["generation"]
@@ -964,11 +972,12 @@ def _validate_checkpoint_local(directory, *, expected_config=None):
         raise ValueError("Resume requires the same world size and supported checkpoint format")
     if state["config"] is not None and not isinstance(state["config"], dict):
         raise ValueError("Checkpoint configuration must be a mapping or None")
-    if expected_config is not None and state.get("config") != expected_config:
-        raise ValueError(
-            "Resume configuration/replay fingerprint differs from the checkpoint: "
-            + _describe_config_difference(state.get("config"), expected_config)
+    if expected_config is not None:
+        difference = _describe_config_difference(
+            state.get("config"), expected_config, optional_config_paths=optional_config_paths
         )
+        if difference:
+            raise ValueError("Resume configuration/replay fingerprint differs from the checkpoint: " + difference)
     master_weights = state.get("master_weights", False)
     if not isinstance(master_weights, bool):
         raise ValueError("Checkpoint master-weight flag must be boolean")
@@ -983,10 +992,14 @@ def _validate_checkpoint_local(directory, *, expected_config=None):
     return root, state
 
 
-def validate_checkpoint(directory, *, expected_config=None):
+def validate_checkpoint(directory, *, expected_config=None, optional_config_paths=()):
     """Collectively verify the generation, materialising it on every node first when disks are node-local."""
     root = materialize_local_generation(directory)
-    return _collective_preflight(lambda: _validate_checkpoint_local(root, expected_config=expected_config))
+    return _collective_preflight(
+        lambda: _validate_checkpoint_local(
+            root, expected_config=expected_config, optional_config_paths=optional_config_paths
+        )
+    )
 
 
 def apply_checkpoint(root, state, model, optimizer, *, booster=None, on_rank_state=None):
@@ -1033,6 +1046,10 @@ def apply_checkpoint(root, state, model, optimizer, *, booster=None, on_rank_sta
     return state
 
 
-def restore_checkpoint(directory, model, optimizer, *, expected_config=None, booster=None, on_rank_state=None):
-    root, state = validate_checkpoint(directory, expected_config=expected_config)
+def restore_checkpoint(
+    directory, model, optimizer, *, expected_config=None, optional_config_paths=(), booster=None, on_rank_state=None
+):
+    root, state = validate_checkpoint(
+        directory, expected_config=expected_config, optional_config_paths=optional_config_paths
+    )
     return apply_checkpoint(root, state, model, optimizer, booster=booster, on_rank_state=on_rank_state)

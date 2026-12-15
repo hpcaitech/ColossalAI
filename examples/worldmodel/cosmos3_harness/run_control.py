@@ -103,6 +103,7 @@ class RunControl:
         run_started_at: The manifest's ``started_at``; requests stamped with a different value
             come from an earlier attempt in the same directory and are ignored.
         run_id: Copied into ``status.json`` for the dashboard.
+        ignore_preexisting_untimestamped: Ignore an unstamped request present at startup.
     """
 
     def __init__(
@@ -117,10 +118,12 @@ class RunControl:
         every: int = 1,
         run_started_at: Optional[float] = None,
         run_id: Optional[str] = None,
+        ignore_preexisting_untimestamped: bool = False,
     ) -> None:
         self.directory = control_directory(run_dir)
         self.request_path = self.directory / "request.json"
         self.status_path = self.directory / "status.json"
+        self.handled_path = self.directory / "handled.json"
         self.rank = int(rank)
         self.world_size = max(1, int(world_size))
         self.device = device
@@ -129,11 +132,13 @@ class RunControl:
         self.every = max(1, int(every))
         self.run_started_at = run_started_at
         self.run_id = run_id
+        self.ignore_preexisting_untimestamped = bool(ignore_preexisting_untimestamped)
         self.started_at = time.time()
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._seen: set = set()
+        self._retired_keys: set = set()
         self._request: Optional[ControlRequest] = None
         self._agreed = False
         self._agree_step: Optional[int] = None
@@ -141,7 +146,6 @@ class RunControl:
         self._step = 0
         self._last_published: Any = None
         self._flag = None
-        self._warn_about_an_unstamped_request()
         self.error: Optional[str] = None
 
     # -- lifecycle ----------------------------------------------------------------------------------------
@@ -156,6 +160,20 @@ class RunControl:
             self.error = f"{type(exc).__name__}: {exc}"
             self.enabled = False
             return self
+        self._load_retired()
+        request = read_request(self.request_path)
+        if request is not None and request.run_started_at is None:
+            key = self._request_key(request.action, request.request_id, request.requested_at)
+            if self.ignore_preexisting_untimestamped or key in self._retired_keys:
+                self._retired_keys.add(key)
+                self._record_handled(request)
+            elif self.rank == 0 and request.action == "stop":
+                print(
+                    "[run-control] Found a preexisting stop request without run_started_at. "
+                    "It will be honoured by this run; include run_started_at from the run manifest "
+                    "to target a specific attempt.",
+                    flush=True,
+                )
         self._publish(force=True)
         self._thread = threading.Thread(target=self._run, name=f"run-control-{self.rank}", daemon=True)
         self._thread.start()
@@ -166,28 +184,6 @@ class RunControl:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=self.poll_seconds + 5)
         self._publish(force=True)
-        self._remove_handled_request()
-
-    def _remove_handled_request(self) -> None:
-        """Take away the request this run acted on, so it cannot also stop the next one.
-
-        The file surviving a stop is what makes an in-place resume stop again, and the request that caused
-        the stop has served its purpose: ``status.json`` records what happened, including the id. Only rank
-        zero removes it, only when the file on disk is still the same request, and a failure to remove it is
-        not worth failing a run that has otherwise stopped cleanly.
-        """
-        with self._lock:
-            handled = self._request
-        if handled is None or self.rank != 0:
-            return
-        current = read_request(self.request_path)
-        if current is None or current.request_id != handled.request_id:
-            return
-        try:
-            self.request_path.unlink()
-            print(f"[control] removed the {handled.action!r} request this run acted on", flush=True)
-        except OSError:
-            pass
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
@@ -200,43 +196,86 @@ class RunControl:
 
     # -- request handling ---------------------------------------------------------------------------------
 
-    def _warn_about_an_unstamped_request(self) -> None:
-        """Say so when a request that names no run is already on disk at startup.
-
-        ``request.json`` is left behind when a run stops, and ``_matches_this_run`` accepts a request with no
-        ``run_started_at`` because it cannot tell whose it is: ``_seen`` is per-watcher, so a resume reusing
-        this directory reads the previous attempt's file and stops again on its first boundary.
-
-        Refusing such a request at startup was tried and is wrong. Writing the request and *then* launching is
-        a supported way to stop a run at its first boundary -- the entry's own tests do it -- and nothing in
-        the file distinguishes that from a leftover: both are unstamped and both predate the process. So this
-        only warns, the stop still happens, and the run removes the request it acted on (see ``close``) so that
-        the file cannot reach the next run. An upgrade across a run that did not exit cleanly still needs the
-        directory cleaned by hand; README.md says so.
-        """
-        request = read_request(self.request_path)
-        if request is None or request.run_started_at is not None:
-            return
-        print(
-            f"[control] a {request.action!r} request with no run_started_at is already in {self.directory}. "
-            "It will be honoured by this run. If it belongs to a previous attempt, remove it now; a request "
-            "carrying run_started_at is checked against the run it names.",
-            flush=True,
-        )
-
     def _matches_this_run(self, request: ControlRequest) -> bool:
         if request.run_started_at is None or self.run_started_at is None:
             return True
         return abs(request.run_started_at - self.run_started_at) <= _CLOCK_TOLERANCE
 
+    @staticmethod
+    def _request_key(action, request_id, requested_at):
+        return (str(action), str(request_id or ""), round(float(requested_at or 0), 6))
+
+    @classmethod
+    def _request_signature(cls, request: ControlRequest):
+        stamp = None if request.run_started_at is None else round(request.run_started_at, 6)
+        return (*cls._request_key(request.action, request.request_id, request.requested_at), stamp)
+
+    def _read_handled(self):
+        try:
+            payload = json.loads(self.handled_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(payload, dict) or not isinstance(payload.get("handled"), list):
+            return []
+        entries = []
+        for entry in payload["handled"]:
+            if not isinstance(entry, list) or len(entry) != 3:
+                continue
+            try:
+                key = self._request_key(*entry)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if key not in entries:
+                entries.append(key)
+        return entries[-64:]
+
+    def _load_retired(self) -> None:
+        self._retired_keys.update(self._read_handled())
+        try:
+            status = json.loads(self.status_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(status, dict) or not isinstance(status.get("request"), dict):
+            return
+        request = status["request"]
+        if request.get("action") not in ("stop", "resume") or request.get("run_started_at") is not None:
+            return
+        try:
+            self._retired_keys.add(
+                self._request_key(request["action"], request.get("request_id"), request.get("requested_at"))
+            )
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    def _record_handled(self, request: Optional[ControlRequest]) -> None:
+        if self.rank != 0 or request is None or request.run_started_at is not None:
+            return
+        key = self._request_key(request.action, request.request_id, request.requested_at)
+        entries = self._read_handled()
+        if key in entries:
+            entries.remove(key)
+        entries.append(key)
+        try:
+            atomic_json(self.handled_path, {"schema": 1, "handled": entries[-64:]})
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+
     def _poll(self) -> None:
         request = read_request(self.request_path)
-        if request is None or request.request_id in self._seen:
+        if request is None:
             return
-        self._seen.add(request.request_id)
+        signature = self._request_signature(request)
+        if signature in self._seen:
+            return
+        self._seen.add(signature)
         if request.action != "stop" or not self._matches_this_run(request):
             return
         with self._lock:
+            if (
+                request.run_started_at is None
+                and self._request_key(request.action, request.request_id, request.requested_at) in self._retired_keys
+            ):
+                return
             if self._request is None or request.requested_at >= self._request.requested_at:
                 self._request = request
 
@@ -297,6 +336,18 @@ class RunControl:
                 self._agreed = True
                 self._agree_step = int(step)
                 self._phase = "stopping"
+                request = self._request
+                if request is not None and request.run_started_at is None:
+                    self._retired_keys.add(self._request_key(request.action, request.request_id, request.requested_at))
+            if request is None and self.rank == 0:
+                current = read_request(self.request_path)
+                if current is not None and current.action == "stop" and current.run_started_at is None:
+                    request = current
+                    with self._lock:
+                        self._retired_keys.add(
+                            self._request_key(request.action, request.request_id, request.requested_at)
+                        )
+            self._record_handled(request)
             self._publish(force=True)
         return self._agreed
 
@@ -328,6 +379,7 @@ class RunControl:
                         "action": request.action,
                         "request_id": request.request_id,
                         "requested_at": request.requested_at,
+                        "run_started_at": request.run_started_at,
                     }
                 ),
                 "updated_at": time.time(),
