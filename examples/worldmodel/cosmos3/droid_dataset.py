@@ -45,7 +45,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
 
-from examples.worldmodel.cosmos3.runtime import VisitRandomness
+from examples.worldmodel.cosmos3.runtime import VisitRandomness, split_visit_index, visit_seed
 
 # The augmentation is torchvision's, as upstream's is. The import stays guarded because a torchvision that does
 # not match the torch/torch_npu build is a real failure mode here: it imports, registers no operators, and dies
@@ -834,15 +834,21 @@ class DroidActionPolicyDataset(Dataset):
         if self._visit is not None:
             self._visit.set_epoch(epoch)
 
-    def visit_seed_for(self, index: int) -> int | None:
-        """This visit's augmentation seed, or ``None`` when per-visit seeding is off."""
-        return None if self._visit is None else self._visit.seed_for(index)
+    def visit_seed_for(self, index: int, epoch: int | None = None) -> int | None:
+        """This visit's augmentation seed, or ``None`` when per-visit seeding is off.
 
-    def __getitem__(self, idx: int) -> dict:
+        ``epoch`` is the one the sampler emitted with the index; without it the shared value is used.
+        """
+        if self._visit is None:
+            return None
+        return self._visit.seed_for(index) if epoch is None else visit_seed(self._visit.seed, epoch, int(index))
+
+    def __getitem__(self, idx: int | tuple[int, int]) -> dict:
+        idx, visit_epoch = split_visit_index(idx)
         win = self.windows[idx]
         # One seed per visit, so a resumed run draws the same augmentation and the same caption for the same
         # window instead of whatever the worker's RNG happened to hold.
-        visit = self.visit_seed_for(idx)
+        visit = self.visit_seed_for(idx, visit_epoch)
         # [0, 1], not [0, 255], because that is the range upstream composes in: LeRobotDataset hands out float
         # frames already divided by 255, and the composition and augmentation run on those values. The range
         # matters at the end of this method, where the round trip back to uint8 is what upstream quantises.
@@ -867,10 +873,15 @@ class DroidActionPolicyDataset(Dataset):
         comp = (comp * 255.0).clamp(0.0, 255.0).to(torch.uint8)
         if self.video_uint8:
             # The pixels stay uint8 (the upstream quantisation); the canvas pad and x/127.5-1 run on the device in
-            # video_uint8.py. content_hw is the composite's own size, the target is the canvas height plus the
-            # content width and the requested pad: exactly what resize_and_reflect_pad would have produced.
+            # video_uint8.py. content_hw is the composite's own size; the target is the canvas height plus the
+            # content width and the pad: exactly what resize_and_reflect_pad would have produced.
+            #
+            # None has to mean the recipe's full canvas, i.e. the width padding resize_and_reflect_pad itself
+            # would have added, not "no padding". The latent is cropped to the content region afterwards
+            # (packing.pack_batch), so an unpadded canvas width is invisible in the tensor's shape and only shows
+            # up in what the right-edge convolutions see -- it is the same deviation as --vae-content-pad 0.
             content_hw = (int(comp.shape[-2]), int(comp.shape[-1]))
-            pad_columns = int(self.video_content_pad or 0)
+            pad_columns = int(tw) - content_hw[1] if self.video_content_pad is None else int(self.video_content_pad)
             target_h = int(th)
             target_w = content_hw[1] + pad_columns
             if target_h < content_hw[0] or target_w > int(tw):

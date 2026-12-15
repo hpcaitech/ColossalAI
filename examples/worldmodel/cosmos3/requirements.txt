@@ -49,3 +49,10 @@ safetensors>=0.4.0
 # stored values rather than resampling them, so our 26.0.0 against upstream's 26.0.1 is a patch release with no
 # path into the arithmetic.
 pyarrow>=14.0.0
+
+# loguru is the one of the four hand-picked packages in vendor/README.md that can be declared normally:
+# it has no dependency closure worth avoiding, unlike lerobot, torchcodec and datasets, which are installed
+# individually there for reasons that file gives. Undeclared it is a missing import rather than a version
+# skew -- `cosmos_framework.utils.log` imports it, and both the vendored reader (--dataset upstream) and the
+# vendored prompt formatter reach that module, so neither path starts without it.
+loguru
