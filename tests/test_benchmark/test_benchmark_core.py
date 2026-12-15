@@ -1,13 +1,16 @@
 """Self-tests of the benchmark framework that need no device: the config, the metrics from hand-made raw records,
 FLOPs, the peak table, the report, and one full run of a tiny model on the CPU."""
 
+import ast
 import json
 import math
 from dataclasses import asdict
+from pathlib import Path
 
 import pytest
 import torch
 import transformers
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from colossalai.testing import rerun_if_address_is_in_use
 from tests.kit.benchmark import BenchmarkSpec, decoder_flops_per_token
@@ -15,6 +18,7 @@ from tests.kit.benchmark.config.data import LatentTokens, LatentVideo, flow_matc
 from tests.kit.benchmark.config.model import DEFAULT_IMPLEMENTATION, PRETRAINED, RANDOM, HFModel, enable_checkpointing
 from tests.kit.benchmark.config.plugins import CONFIGS
 from tests.kit.benchmark.config.setup import Setup, parse_field
+from tests.kit.benchmark.entries import ENTRIES, use_colossalai_moe
 from tests.kit.benchmark.metrics.compute import (
     COUNTED,
     DEVICE,
@@ -30,9 +34,10 @@ from tests.kit.benchmark.metrics.compute import (
 from tests.kit.benchmark.metrics.memory import GiB
 from tests.kit.benchmark.metrics.summary import summarize
 from tests.kit.benchmark.metrics.time import percentile, slowest_rank_steps, time_metrics
-from tests.kit.benchmark.runner.counting import AttentionCounter, attended_pairs
+from tests.kit.benchmark.runner.counting import AttentionCounter, attended_pairs, count_on_device
 from tests.kit.benchmark.runner.measure import COMPLETED
 from tests.kit.benchmark.scenarios import report as report_module
+from tests.kit.benchmark.scenarios.compare import run_compare
 from tests.kit.benchmark.scenarios.report import build_report, render_markdown
 from tests.kit.benchmark.scenarios.single import run_single
 
@@ -498,7 +503,8 @@ def test_video_latents_and_the_flow_matching_loss():
     assert flow_matching_loss(Zero(), batch) == pytest.approx(float((batch["target"] ** 2).mean()))
 
 
-def tiny_qwen3_moe():
+def tiny_qwen3_moe(experts_implementation=None):
+    extra = {"experts_implementation": experts_implementation} if experts_implementation is not None else {}
     config = transformers.Qwen3MoeConfig(
         vocab_size=256,
         hidden_size=32,
@@ -512,6 +518,7 @@ def tiny_qwen3_moe():
         num_experts_per_tok=2,
         attn_implementation="sdpa",
         use_cache=False,
+        **extra,
     )
     return transformers.Qwen3MoeForCausalLM(config)
 
@@ -521,6 +528,7 @@ TINY_MOE = BenchmarkSpec(
     seq_len=16,
     micro_batch=2,
     flops_fn=moe_decoder_flops_per_token,
+    implementations={"colossalai_moe": use_colossalai_moe},
     count_on_device=True,
 )
 
@@ -546,3 +554,150 @@ def test_moe_is_counted_on_the_device_and_matches_its_formula(monkeypatch):
     assert abs(flops["difference"]) < ROTARY_SHARE * 10
     # the counting step is not timed
     assert all(len(rank["step_s"]) == 2 for rank in measurement["runs"][0]["ranks"])
+
+
+def test_qwen3_moe_entry_declares_grouped_mm_and_colossalai_moe():
+    spec = ENTRIES["qwen3_moe"]
+    expected_experts = "grouped_mm" if hasattr(torch, "_grouped_mm") else None
+    assert spec.models["30b-a3b"].config_overrides.get("experts_implementation") == expected_experts
+    assert spec.models["30b-a3b"].config_overrides["attn_implementation"] == "sdpa"
+    assert spec.reference_implementation == DEFAULT_IMPLEMENTATION
+    assert spec.implementation_names == (DEFAULT_IMPLEMENTATION, "colossalai_moe")
+    assert spec.implementations["colossalai_moe"] is use_colossalai_moe
+    assert spec.count_on_device is True
+
+    # entries.py is imported via model_zoo lookup and must not import colossalai at module import time
+    entries_path = Path(report_module.__file__).resolve().parents[1] / "entries.py"
+    tree = ast.parse(entries_path.read_text(encoding="utf-8"))
+    top_level_imports = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            top_level_imports.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top_level_imports.append(node.module)
+    assert not any(name == "colossalai" or name.startswith("colossalai.") for name in top_level_imports)
+
+
+def test_use_colossalai_moe_binds_parameters_without_copy_and_matches_hf():
+    from colossalai.moe import EPMoELayer
+    from colossalai.tensor.moe_tensor.api import (
+        ExpertGradScale,
+        get_expert_grad_scale,
+        is_moe_tensor,
+        is_moe_tensor_ep_fused,
+    )
+
+    torch.manual_seed(0)
+    model = tiny_qwen3_moe()
+    model.eval()
+    input_ids = torch.randint(model.config.vocab_size, (2, 8))
+    ref_out = model(input_ids=input_ids, labels=input_ids)
+    ref_logits = ref_out.logits.detach().clone()
+    ref_out.loss.backward()
+    ref_grads = [
+        (layer.mlp.experts.gate_up_proj.grad.detach().clone(), layer.mlp.experts.down_proj.grad.detach().clone())
+        for layer in model.model.layers
+    ]
+    model.zero_grad(set_to_none=True)
+
+    orig_experts = [layer.mlp.experts for layer in model.model.layers]
+    orig_params = [(e.gate_up_proj, e.down_proj) for e in orig_experts]
+    orig_ptrs = [(g.data_ptr(), d.data_ptr()) for g, d in orig_params]
+    orig_numel = sum(p.numel() for p in model.parameters())
+
+    replaced = use_colossalai_moe(model)
+    assert replaced is model
+    assert sum(p.numel() for p in model.parameters()) == orig_numel
+
+    for layer, (orig_g, orig_d), (g_ptr, d_ptr) in zip(model.model.layers, orig_params, orig_ptrs):
+        moe = layer.mlp.experts
+        assert isinstance(moe, EPMoELayer)
+        assert moe.ep_size == 1 and moe.num_local_experts == model.config.num_experts
+        assert moe.training is False
+        assert moe.gate_up_proj is orig_g and moe.gate_up_proj.data_ptr() == g_ptr
+        assert moe.down_proj is orig_d and moe.down_proj.data_ptr() == d_ptr
+        for param in (moe.gate_up_proj, moe.down_proj):
+            assert is_moe_tensor(param) and is_moe_tensor_ep_fused(param)
+            assert get_expert_grad_scale(param) == ExpertGradScale.IN_FORWARD
+
+    new_out = model(input_ids=input_ids, labels=input_ids)
+    assert torch.allclose(new_out.logits, ref_logits, atol=1e-5, rtol=1e-5)
+    new_out.loss.backward()
+    for (orig_g, orig_d), (ref_gg, ref_dg) in zip(orig_params, ref_grads):
+        assert orig_g.grad is not None and orig_d.grad is not None
+        assert torch.allclose(orig_g.grad, ref_gg, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(orig_d.grad, ref_dg, atol=1e-5, rtol=1e-5)
+
+    with pytest.raises(ValueError, match="Qwen3MoeExperts"):
+        use_colossalai_moe(tiny_llama())
+
+
+@rerun_if_address_is_in_use()
+def test_qwen3_moe_colossalai_implementation_compares_on_cpu(monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    setup = Setup(
+        entry="moe",
+        size="tiny",
+        config="ddp_fp32",
+        seq_len=16,
+        micro_batch=2,
+        devices=2,
+        implementation="colossalai_moe",
+        warmup_steps=1,
+        timed_steps=2,
+        weights=RANDOM,
+    )
+    ours = run_single(setup, repeats=1, spec=TINY_MOE)
+    compared = run_compare(ours, "implementation", DEFAULT_IMPLEMENTATION, repeats=1, spec=TINY_MOE)
+    for measurement in (ours, compared["measurement"]):
+        assert measurement["summary"]["repeats"][0]["loss_finite"]
+        assert measurement["flops"]["counted_on"] == DEVICE
+        assert measurement["flops"]["unseen_masks"] == 0
+        assert abs(measurement["flops"]["difference"]) < ROTARY_SHARE * 10
+    assert compared["ratios"]["throughput_ratio"] > 0
+    markdown = render_markdown(build_report(ours, {}, [], comparison=compared))
+    assert "differ only in `implementation`" in markdown and "| colossalai_moe |" in markdown
+
+
+def test_count_on_device_avoids_math_sdpa_double_count_and_counts_moe_backends():
+    torch.manual_seed(0)
+    q_ref = torch.randn(2, 4, 16, 8, requires_grad=True)
+    k_ref = torch.randn(2, 2, 16, 8, requires_grad=True)
+    v_ref = torch.randn(2, 2, 16, 8, requires_grad=True)
+    with sdpa_kernel(SDPBackend.MATH):
+        out_ref = torch.nn.functional.scaled_dot_product_attention(q_ref, k_ref, v_ref, is_causal=True, enable_gqa=True)
+        out_ref.pow(2).sum().backward()
+
+    q = q_ref.detach().clone().requires_grad_(True)
+    k = k_ref.detach().clone().requires_grad_(True)
+    v = v_ref.detach().clone().requires_grad_(True)
+    out_holder = {}
+
+    def run_math_sdpa():
+        with sdpa_kernel(SDPBackend.MATH):
+            out = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+            out_holder["out"] = out.detach()
+            out.pow(2).sum().backward()
+
+    flops, unseen = count_on_device(run_math_sdpa, {})
+    # Causal GQA over (2, 4, 16, 8): 3 * 2 * 2 * 4 * (16 * 16 // 2) * (8 + 8) = 98,304 FLOPs
+    assert unseen == 0 and flops == 3 * 2 * 2 * 4 * (16 * 16 // 2) * (8 + 8)
+    assert torch.allclose(out_holder["out"], out_ref.detach())
+    assert torch.allclose(q.grad, q_ref.grad)
+    assert torch.allclose(k.grad, k_ref.grad)
+    assert torch.allclose(v.grad, v_ref.grad)
+
+    input_ids = torch.randint(256, (2, 16))
+    for experts_impl in (None, "eager"):
+        torch.manual_seed(0)
+        model = tiny_qwen3_moe(experts_implementation=experts_impl)
+        model.train()
+        formula = moe_decoder_flops_per_token(model, 16)
+
+        def run_moe(mod=model):
+            with sdpa_kernel(SDPBackend.MATH):
+                mod(input_ids=input_ids, labels=input_ids).loss.backward()
+
+        moe_flops, moe_unseen = count_on_device(run_moe, {})
+        assert moe_unseen == 0
+        assert abs((moe_flops / input_ids.numel() - formula) / formula) < ROTARY_SHARE * 10
