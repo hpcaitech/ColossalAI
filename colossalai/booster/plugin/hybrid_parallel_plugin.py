@@ -750,6 +750,8 @@ class HybridParallelZeroOptimizer(LowLevelZeroOptimizer):
         self.shared_params = model.shared_params
         self.tp_pg = tp_process_group
         self.pp_pg = pp_process_group
+        if use_pipeline and gradient_order is not None:
+            raise ValueError("gradient_order is not supported with pipeline parallelism")
         if use_pipeline:
             reinitialize_optimizer(optimizer, model)
         super().__init__(

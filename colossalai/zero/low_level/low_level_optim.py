@@ -386,7 +386,7 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
             param_group["params"] = masters
 
     def __del__(self):
-        for hook in self.grad_handles:
+        for hook in getattr(self, "grad_handles", ()):
             hook.remove()
 
     @property
@@ -506,33 +506,40 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
             self._add_to_single_bucket_store(param, group_id, queue.bucket_store)
             queue.cursor += 1
 
+    def _missing_grad_consensus_groups(self) -> List[ProcessGroup]:
+        """Return deduplicated groups across which backward missing-gradient errors must agree."""
+        groups: List[ProcessGroup] = []
+        for grp in self._grad_norm_process_groups():
+            if not any(grp is existing for existing in groups):
+                groups.append(grp)
+        if self._replica_size > 1 and self._replica_group is not None:
+            if not any(self._replica_group is existing for existing in groups):
+                groups.append(self._replica_group)
+        return groups
+
     def _finish_ordered_gradients(self):
         # Advance every slot per PG queue so peers parked at a reduction reach the epilogue cleanly.
-        missing_groups = []
+        any_missing = False
         for queue in self._ordered_pg_queues.values():
-            pg_missing = False
             while queue.cursor < len(queue.items):
                 param, _ = queue.items[queue.cursor]
                 param.grad = torch.zeros_like(param)
-                pg_missing = True
+                any_missing = True
                 queue.ready.add(queue.cursor)
                 queue.pending_bytes += param.numel() * param.element_size()
                 self._drain_ordered_queue(queue)
             self._run_single_bucket_reduction(queue.bucket_store)
             queue.cursor = 0
             queue.pending_bytes = 0
-            missing_groups.append((queue, pg_missing))
 
         if self._ordered_config.missing_grad_policy == "error":
-            any_missing = False
-            for queue, pg_missing in missing_groups:
-                flag = torch.tensor(int(pg_missing), device=queue.items[0][0].device, dtype=torch.int32)
-                groups = queue.pg if isinstance(queue.pg, tuple) else (queue.pg,)
-                for grp in groups:
+            flag = torch.tensor(int(any_missing), device=self._ordered_gradients[0][0].device, dtype=torch.int32)
+            for grp in self._missing_grad_consensus_groups():
+                if dist.get_world_size(grp) > 1:
                     dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=grp)
-                if flag.item():
-                    any_missing = True
-            if any_missing:
+            if flag.item():
+                if self._overlap_communication:
+                    get_accelerator().synchronize()
                 self.zero_grad()
                 raise RuntimeError("An ordered trainable parameter did not participate in backward on every DP rank")
 

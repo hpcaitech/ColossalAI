@@ -135,3 +135,130 @@ def test_zero2_handles_rank_dependent_autograd_order(tmp_path):
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo is required for multi-group ordered reduction test")
 def test_zero2_gradient_order_config_composes_with_moe_grad_sync_and_missing_zero(tmp_path):
     mp.spawn(_check_multigroup_moe_and_missing_zero_policy, args=((tmp_path / "store").as_uri(),), nprocs=4)
+
+
+def _check_multigroup_missing_error(rank, store):
+    torch.set_num_threads(1)
+    set_accelerator("cpu")
+    try:
+        dist.init_process_group("gloo", init_method=store, rank=rank, world_size=4, timeout=timedelta(seconds=30))
+        moe_dp_0 = dist.new_group([0, 2])
+        moe_dp_1 = dist.new_group([1, 3])
+        moe_dp = moe_dp_0 if rank in (0, 2) else moe_dp_1
+        accelerator = get_accelerator()
+        with (
+            patch.object(accelerator, "Stream", return_value=None),
+            patch.object(accelerator, "current_stream", return_value=None),
+            patch.object(accelerator, "stream", return_value=nullcontext()),
+            patch.object(LowLevelZeroOptimizer, "_sanity_checks"),
+        ):
+            d1, d2, c_opt, e_loc = [nn.Parameter(torch.ones(4, dtype=torch.bfloat16)) for _ in range(4)]
+            zero = LowLevelZeroOptimizer(
+                torch.optim.SGD([d1, d2, c_opt, e_loc], lr=0.5),
+                pg_to_param_list={dist.group.WORLD: [d1, d2, c_opt], moe_dp: [e_loc]},
+                grad_norm_process_group=dist.group.WORLD,
+                grad_sync_plan={e_loc: GradSyncSpec(replica_group=moe_dp, sum_divisor=4)},
+                partition_grad=True,
+                gradient_order=GradientOrderConfig(mode="reverse"),
+                reduce_bucket_size=4,
+                communication_dtype=torch.float32,
+            )
+            loss = (d1 * 2).sum() + (d2 * 2).sum() + (c_opt * 2).sum()
+            if rank != 1:
+                loss = loss + (e_loc * 4).sum()
+            with pytest.raises(RuntimeError, match="did not participate"):
+                zero.backward(loss)
+            dist.barrier()
+            loss = (d1 * 2).sum() + (d2 * 2).sum() + (c_opt * 2).sum() + (e_loc * 4).sum()
+            zero.backward(loss)
+            zero.step()
+            for param in (d1, d2, c_opt, e_loc):
+                torch.testing.assert_close(param, torch.zeros_like(param))
+            zero.zero_grad()
+        dist.barrier()
+    finally:
+        destroy_worker_process_group()
+
+
+def _check_hsdp_and_tp_missing_error(rank, store):
+    torch.set_num_threads(1)
+    set_accelerator("cpu")
+    try:
+        dist.init_process_group("gloo", init_method=store, rank=rank, world_size=4, timeout=timedelta(seconds=30))
+        shard_0 = dist.new_group([0, 1])
+        shard_1 = dist.new_group([2, 3])
+        rep_0 = dist.new_group([0, 2])
+        rep_1 = dist.new_group([1, 3])
+        shard = shard_0 if rank in (0, 1) else shard_1
+        rep = rep_0 if rank in (0, 2) else rep_1
+        accelerator = get_accelerator()
+        with (
+            patch.object(accelerator, "Stream", return_value=None),
+            patch.object(accelerator, "current_stream", return_value=None),
+            patch.object(accelerator, "stream", return_value=nullcontext()),
+            patch.object(LowLevelZeroOptimizer, "_sanity_checks"),
+        ):
+            a, b = [nn.Parameter(torch.ones(4, dtype=torch.bfloat16)) for _ in range(2)]
+            zero = LowLevelZeroOptimizer(
+                torch.optim.SGD([a, b], lr=0.5),
+                dp_process_group=shard,
+                replica_group=rep,
+                partition_grad=True,
+                gradient_order=GradientOrderConfig(mode="reverse"),
+                reduce_bucket_size=4,
+                communication_dtype=torch.float32,
+            )
+            loss = (a * 2).sum() + ((b * 2).sum() if rank != 0 else 0)
+            with pytest.raises(RuntimeError, match="did not participate"):
+                zero.backward(loss)
+            dist.barrier()
+            zero.backward((a * 2).sum() + (b * 2).sum())
+            zero.step()
+            torch.testing.assert_close(a, torch.zeros_like(a))
+            torch.testing.assert_close(b, torch.zeros_like(b))
+            zero.zero_grad()
+            dist.barrier()
+
+            a, b = [nn.Parameter(torch.ones(4, dtype=torch.bfloat16)) for _ in range(2)]
+            zero = LowLevelZeroOptimizer(
+                torch.optim.SGD([a, b], lr=0.5),
+                dp_process_group=rep,
+                grad_norm_process_group=(rep, shard),
+                partition_grad=True,
+                gradient_order=GradientOrderConfig(mode="reverse"),
+                reduce_bucket_size=4,
+                communication_dtype=torch.float32,
+            )
+            loss = (a * 2).sum() + ((b * 2).sum() if rank != 1 else 0)
+            with pytest.raises(RuntimeError, match="did not participate"):
+                zero.backward(loss)
+            dist.barrier()
+    finally:
+        destroy_worker_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo is required for multi-group ordered reduction test")
+def test_zero2_multigroup_missing_error_raises_on_all_ranks(tmp_path):
+    mp.spawn(_check_multigroup_missing_error, args=((tmp_path / "store").as_uri(),), nprocs=4)
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo is required for HSDP and TP ordered reduction test")
+def test_zero2_hsdp_and_tp_missing_error_raises_on_all_ranks(tmp_path):
+    mp.spawn(_check_hsdp_and_tp_missing_error, args=((tmp_path / "store").as_uri(),), nprocs=4)
+
+
+def test_hybrid_zero_optimizer_rejects_pipeline_with_gradient_order():
+    from types import SimpleNamespace
+
+    from colossalai.booster.plugin.hybrid_parallel_plugin import HybridParallelZeroOptimizer
+
+    model = SimpleNamespace(stage_manager=None, shared_params=None)
+    optimizer = torch.optim.SGD([nn.Parameter(torch.ones(2))], lr=0.1)
+    with pytest.raises(ValueError, match="pipeline parallelism"):
+        HybridParallelZeroOptimizer(
+            optimizer=optimizer,
+            model=model,
+            use_pipeline=True,
+            param_info={},
+            gradient_order=GradientOrderConfig(mode="reverse"),
+        )
