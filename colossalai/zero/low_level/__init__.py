@@ -1,3 +1,3 @@
-from .low_level_optim import LowLevelZeroOptimizer
+from .low_level_optim import GradientOrderConfig, LowLevelZeroOptimizer
 
-__all__ = ["LowLevelZeroOptimizer"]
+__all__ = ["GradientOrderConfig", "LowLevelZeroOptimizer"]

@@ -60,6 +60,7 @@ TESTS=(
     tests/test_tensor/test_shape_consistency.py
     tests/test_tensor/test_sharding_spec.py
     tests/test_zero/test_gemini/test_post_accumulate_grad.py
+    tests/test_zero/test_low_level/test_ordered_gradients.py
 )
 
 if [[ ! "${COLOSSAL_SHARD}" =~ ^[0-9]+/[0-9]+$ ]]; then
