@@ -27,13 +27,13 @@ import os
 import tempfile
 from typing import Callable, Iterable, Optional, Tuple, Union
 
-import colossalai
 from colossalai.booster.mixed_precision import MixedPrecision
 from colossalai.testing import spawn
 
 from ..capture.training import CHECKPOINT_PARTS, default_optimizer, prepare, run_steps
 from ..judge import AlignmentReport, Entry, judge_equal
 from ..trace import Trace
+from ._distributed import worker_process_group
 
 
 def traces(
@@ -159,24 +159,24 @@ def _run(
     load=None,
     save=None,
 ):
-    colossalai.launch(rank=rank, world_size=world_size, host="localhost", port=port)
-    s = prepare(entry, total, seed)
-    trace = run_steps(
-        s,
-        plugin_fn(),
-        start,
-        stop,
-        mixed_precision,
-        optimizer_fn,
-        grad_seed,
-        load=load,
-        save=save,
-        parts=parts,
-        shard_optimizer=shard_optimizer,
-        role=role,
-    )
-    if rank == 0:
-        trace.save(path)
+    with worker_process_group(rank, world_size, port):
+        s = prepare(entry, total, seed)
+        trace = run_steps(
+            s,
+            plugin_fn(),
+            start,
+            stop,
+            mixed_precision,
+            optimizer_fn,
+            grad_seed,
+            load=load,
+            save=save,
+            parts=parts,
+            shard_optimizer=shard_optimizer,
+            role=role,
+        )
+        if rank == 0:
+            trace.save(path)
 
 
 def _from_pretrained(entry, checkpoint: str):

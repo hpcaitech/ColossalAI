@@ -41,6 +41,7 @@ from .chunk import Chunk, ChunkManager, TensorState, init_chunk_manager
 from .gemini_hook import GeminiZeROHook
 from .gemini_mgr import GeminiManager
 from .memory_tracer import MemStats, OrderedParamGenerator
+from .param_op import enable_gemini_experts_implementation, restore_gemini_experts_implementation
 from .utils import get_temp_total_chunk_on_cuda
 
 try:
@@ -101,6 +102,7 @@ class GeminiDDP(ModelWrapper):
         enable_async_reduce: bool = True,
         fp8_communication: bool = False,
         use_fp8: bool = False,
+        enable_composite_param_op: bool = True,
     ) -> None:
         assert mixed_precision in (torch.float16, torch.bfloat16)
         reuse_fp16_chunk = master_weights if not enable_gradient_accumulation else False
@@ -155,6 +157,8 @@ class GeminiDDP(ModelWrapper):
 
         self.master_weights = master_weights
         self.enable_async_reduce = enable_async_reduce
+        self.enable_composite_param_op = enable_composite_param_op
+        self._wrapped_hf_experts = False
 
         if enable_async_reduce:
             self.async_reduce_stream = get_accelerator().Stream()
@@ -180,10 +184,11 @@ class GeminiDDP(ModelWrapper):
                 param_name = m_name + "." + p_name if m_name else p_name
                 self.name2param[param_name] = p_var
 
+        effective_offload_param_frac = getattr(self.gemini_manager.placement_policy, "offload_param_frac", 0.0)
         self._init_chunks(
             param_order=param_order,
             strict_ddp_mode=strict_ddp_mode,
-            cpu_offload=not (self.gemini_manager.policy_name == "static" and offload_param_frac == 0),
+            cpu_offload=not (self.gemini_manager.policy_name == "static" and effective_offload_param_frac == 0),
             pin_memory=pin_memory,
         )
         super().__init__(module)
@@ -209,12 +214,19 @@ class GeminiDDP(ModelWrapper):
                     )
                 )
 
+        if self.enable_composite_param_op:
+            self._wrapped_hf_experts = enable_gemini_experts_implementation(self.module)
+
     def remove_hooks(self):
+        if getattr(self, "_wrapped_hf_experts", False) and hasattr(self, "module"):
+            restore_gemini_experts_implementation(self.module)
+            self._wrapped_hf_experts = False
+        if not hasattr(self, "module"):
+            return
         for p in self.module.parameters():
             if is_ddp_ignored(p):
                 continue
-            if p.requires_grad:
-                assert hasattr(p, "_grad_handle")
+            if p.requires_grad and hasattr(p, "_grad_handle"):
                 p._grad_handle.remove()
                 delattr(p, "_grad_handle")
 
@@ -224,11 +236,11 @@ class GeminiDDP(ModelWrapper):
     def parameters(self, recurse: bool = True):
         return self.module.parameters(recurse)
 
-    def named_parameters(self, prefix: str = "", recurse: bool = True):
-        return self.module.named_parameters(prefix, recurse)
+    def named_parameters(self, prefix: str = "", recurse: bool = True, remove_duplicate: bool = True):
+        return self.module.named_parameters(prefix, recurse, remove_duplicate=remove_duplicate)
 
-    def named_buffers(self, prefix: str = "", recurse: bool = True):
-        return self.module.named_buffers(prefix, recurse)
+    def named_buffers(self, prefix: str = "", recurse: bool = True, remove_duplicate: bool = True):
+        return self.module.named_buffers(prefix, recurse, remove_duplicate=remove_duplicate)
 
     def named_children(self):
         return self.module.named_children()
@@ -680,7 +692,7 @@ class GeminiDDP(ModelWrapper):
             hook(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
         persistent_buffers = {k: v for k, v in self.named_buffers() if k not in self._non_persistent_buffers_set}
-        local_name_params = itertools.chain(self.named_parameters(), persistent_buffers.items())
+        local_name_params = itertools.chain(self.named_parameters(remove_duplicate=False), persistent_buffers.items())
         local_state = {k: v for k, v in local_name_params if v is not None}
 
         def load(

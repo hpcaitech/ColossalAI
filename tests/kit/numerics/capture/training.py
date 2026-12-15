@@ -72,6 +72,7 @@ class Prepared:
     token_loss: Optional[Callable] = None
     code: str = ""
     tied_params: Tuple[Tuple[str, ...], ...] = ()
+    use_model_loss: bool = False
 
 
 def prepare(entry: Union[str, tuple], steps: int = 1, seed: int = 0) -> Prepared:
@@ -107,6 +108,7 @@ def prepare(entry: Union[str, tuple], steps: int = 1, seed: int = 0) -> Prepared
         return spec.output_fn(output) if spec.output_fn is not None else output
 
     code = _code(output_transform_fn, spec.output_fn, spec.param_map)
+    code += f"\nuse_model_loss={spec.use_model_loss}"
     if spec.routers is not None:
         code += _code(spec.routers.select, spec.routers.scores_fn) + f"top_k={spec.routers.top_k}"
     return Prepared(
@@ -122,6 +124,7 @@ def prepare(entry: Union[str, tuple], steps: int = 1, seed: int = 0) -> Prepared
         spec.token_loss,
         code,
         spec.tied_params,
+        spec.use_model_loss,
     )
 
 
@@ -163,7 +166,7 @@ def run_reference(
                 raw = module(**inputs)
             routing.active = False
             outputs = flatten_tensors(s.select(raw), "out")
-            loss = _loss(outputs, grad_seed + step)
+            loss = _loss(outputs, grad_seed + step, s.use_model_loss)
             (loss * recipe.loss_scale if recipe.loss_scale else loss).backward()
             grads = {n: _unscaled(p.grad, recipe) for n, p in named}
             if step == 0:
@@ -244,7 +247,7 @@ def run_boosted(
             inputs = _leaves(batch, None)
             outputs = flatten_tensors(s.select(module(**inputs)), "out")
             routing.active = False
-            loss = _loss(outputs, grad_seed + step)
+            loss = _loss(outputs, grad_seed + step, s.use_model_loss)
             booster.backward(loss, optimizer)
             scale = loss_scale(optimizer)
             if isinstance(optimizer, TorchAMPOptimizer):
@@ -252,7 +255,10 @@ def run_boosted(
             if step == 0:
                 if gradients_after_backward:
                     named = list(inner.named_parameters())
-                    grads = {n: get_grad(p) for n, p in named}
+                    # ZeRO registers only trainable parameters in its gradient
+                    # store. Asking it for a frozen vision parameter raises a
+                    # KeyError rather than returning None.
+                    grads = {n: get_grad(p) for n, p in named if p.requires_grad}
                     missing = _missing_grads(named, get_grad, s, mapped=False)
                 else:
                     grads = {}
@@ -373,7 +379,7 @@ def run_data_parallel(
                     count = int(s.token_loss.count(batch))
                     loss = total / count if count else total
                 else:
-                    loss = _loss(flatten_tensors(s.select(raw), "out"), grad_seed + index)
+                    loss = _loss(flatten_tensors(s.select(raw), "out"), grad_seed + index, s.use_model_loss)
                     booster.backward(loss * (world_size / micro_batches), optimizer)
                 losses[f"loss/{step}/{micro}"] = loss.detach().float().cpu()
             scale = loss_scale(optimizer)
@@ -473,7 +479,7 @@ def run_steps(
     with full_precision_matmul():
         for step in range(start, stop):
             outputs = flatten_tensors(s.select(module(**_leaves(s.batches[step], None))), "out")
-            loss = _loss(outputs, grad_seed + step)
+            loss = _loss(outputs, grad_seed + step, s.use_model_loss)
             booster.backward(loss, optimizer)
             optimizer.step()
             if loss_scale(optimizer) != initial_scale:
@@ -551,7 +557,12 @@ def _check_ties_after_boost(contract: Dict[str, Any], s: Prepared, plugin: Plugi
         contract["tie_problems"].setdefault(key, f"{problem} after boost")
 
 
-def _loss(outputs: Dict[str, Tensor], grad_seed: int) -> Tensor:
+def _loss(outputs: Dict[str, Tensor], grad_seed: int, use_model_loss: bool = False) -> Tensor:
+    if use_model_loss:
+        loss = outputs.get("out/loss")
+        if loss is None or loss.ndim != 0 or not loss.is_floating_point() or not loss.requires_grad:
+            raise ValueError("use_model_loss requires a floating differentiable scalar 'loss' in the selected outputs")
+        return loss
     # upstream_loss divided by the number of output elements: mean-reduced like a real training loss, so that fp16 loss
     # scaling (2**16 by default) does not overflow. Computed in at least float32, as real losses are; otherwise the
     # loss scale itself, flowing back into a float16 loss, is already inf.
@@ -580,7 +591,10 @@ def _routing_meta(s: Prepared, routing: RoutingRecorder) -> Dict[str, Any]:
 
 
 def _meta(s: Prepared, grad_seed: int, meta: Dict[str, Any]) -> Dict[str, Any]:
-    return {**dict(model=s.name, seed=s.seed, grad_seed=grad_seed, steps=len(s.batches)), **meta}
+    return {
+        **dict(model=s.name, seed=s.seed, grad_seed=grad_seed, steps=len(s.batches), use_model_loss=s.use_model_loss),
+        **meta,
+    }
 
 
 def _describe(recipe: Recipe) -> str:
@@ -712,7 +726,12 @@ class _RecipeAudit:
         for name, p in module.named_parameters():
             name = _rename(name, param_map)
             if name is not None:
-                self.records[f"param/{name}"] = _dtypes(p)
+                # FSDP original parameters expose FP32 storage shards outside
+                # forward even when computation uses BF16 gathered views.
+                # Its per-module hooks below audit the actual forward weights;
+                # the optimizer audit separately checks FP32 master storage.
+                if weight_names is None:
+                    self.records[f"param/{name}"] = _dtypes(p)
                 if p.requires_grad:
                     self.handles.append(p.register_hook(partial(self._grad, f"grad/{name}")))
 

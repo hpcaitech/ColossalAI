@@ -6,7 +6,8 @@ from typing import Optional, Union
 
 import torch
 
-from colossalai.booster.mixed_precision import FP16TorchMixedPrecision, MixedPrecision
+from colossalai.accelerator import get_accelerator
+from colossalai.booster.mixed_precision import BF16MixedPrecision, FP16TorchMixedPrecision, MixedPrecision
 from colossalai.booster.plugin import GeminiPlugin, HybridParallelPlugin, LowLevelZeroPlugin, Plugin, TorchDDPPlugin
 from colossalai.booster.plugin.torch_fsdp_plugin import TorchFSDPPlugin
 
@@ -119,7 +120,25 @@ def recipe_for(plugin: Plugin, mixed_precision: Union[str, MixedPrecision, None]
         offloaded = (
             config["placement_policy"] != "static" or config["offload_optim_frac"] or config["offload_param_frac"]
         )
-        if offloaded or optim["max_norm"] > 0 or config["use_fp8"] or not config["master_weights"]:
+        # Static all-CPU optimizer placement has one reproducible reference
+        # recipe only when every chunk is explicitly sharded. Gathered chunks
+        # stay on the accelerator even with offload_optim_frac=1.
+        chunks = config["chunk_config_dict"]
+        cpu_offload = (
+            config["placement_policy"] == "static"
+            and config["offload_optim_frac"] == 1.0
+            and config["shard_param_frac"] == 1.0
+            and config["offload_param_frac"] in (0.0, 1.0)
+            and config["mixed_precision"] == torch.bfloat16
+            and bool(chunks)
+            and all(not c["keep_gathered"] for c in chunks.values())
+        )
+        if (
+            (offloaded and not cpu_offload)
+            or optim["max_norm"] > 0
+            or config["use_fp8"]
+            or not config["master_weights"]
+        ):
             raise UnsupportedRecipe(
                 "GeminiPlugin with offloading (placement_policy='auto', offload_*_frac), max_norm, use_fp8 or "
                 "master_weights=False is not verified"
@@ -130,7 +149,14 @@ def recipe_for(plugin: Plugin, mixed_precision: Union[str, MixedPrecision, None]
             "gemini_optimizer.py: float32 master weights in chunks"
         )
         if dtype == torch.bfloat16:
-            return Recipe(torch.bfloat16, master_weights=True, source=source + ", no loss scaling for bf16")
+            if cpu_offload:
+                source += "; StaticPlacementPolicy.setup_grads_device: fully sharded gradients/master weights on CPU"
+            return Recipe(
+                torch.bfloat16,
+                master_weights=True,
+                optimizer_device="cpu" if cpu_offload else None,
+                source=source + ", no loss scaling for bf16",
+            )
         return Recipe(
             torch.float16,
             master_weights=True,
@@ -183,8 +209,18 @@ def recipe_for(plugin: Plugin, mixed_precision: Union[str, MixedPrecision, None]
                 source="fp16_torch.py: TorchAMPModule runs forward under autocast; TorchAMPOptimizer scales the loss "
                 "with a GradScaler starting at init_scale, which stays constant over a short run without overflow",
             )
-        if mixed_precision == "bf16":
-            raise UnsupportedRecipe("TorchDDPPlugin with bf16 cannot be built: BF16MixedPrecision is not implemented")
+        if mixed_precision == "bf16" or isinstance(mixed_precision, BF16MixedPrecision):
+            if get_accelerator().name == "cpu":
+                raise UnsupportedRecipe(
+                    "TorchDDPPlugin with bf16 needs a CUDA or NPU device: CPUAccelerator.autocast does not "
+                    "implement BF16 autocast"
+                )
+            return Recipe(
+                torch.bfloat16,
+                autocast=True,
+                source="bf16.py BF16Module runs forward under accelerator BF16 autocast; parameters, gradients "
+                "and optimizer states stay float32, with no loss scaling",
+            )
         raise UnsupportedRecipe(f"TorchDDPPlugin with mixed_precision={mixed_precision!r} is not verified")
 
     raise UnsupportedRecipe(
