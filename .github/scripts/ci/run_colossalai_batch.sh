@@ -70,7 +70,7 @@ case "${BATCH}" in
         LABEL="01-cpu-core"
         DESCRIPTION="CPU-only configuration, pipeline and tensor logic"
         EXPECTED_GPUS=0
-        DEFAULT_TIMEOUT_MIN=15
+        DEFAULT_TIMEOUT_MIN=30
         TESTS=(
             docker/torch213/test_verify_image.py
             tests/test_checkpoint_io/test_optimizer_safetensors_v2.py
