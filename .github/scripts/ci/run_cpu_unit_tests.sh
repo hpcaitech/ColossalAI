@@ -79,6 +79,12 @@ TESTS=(
     tests/test_zero/test_gemini/test_composite_param_op.py::test_enable_restore_hf_experts_skips_plain_module
     tests/test_zero/test_gemini/test_composite_param_op.py::test_hf_experts_implementation_round_trip_and_config_save
     tests/test_zero/test_gemini/test_placement_policy_cpu.py
+    examples/worldmodel/cloudrobo_wm/tests/test_policy12.py
+    examples/worldmodel/cloudrobo_wm/tests/test_flat_zero2.py
+    examples/worldmodel/cloudrobo_wm/tests/test_sampling12.py
+    examples/worldmodel/cloudrobo_wm/tests/test_accumulation12.py
+    examples/worldmodel/cloudrobo_wm/tests/test_zero2_accumulation12.py
+    examples/worldmodel/cloudrobo_wm/tests/test_opt12.py
 )
 
 if [[ ! "${COLOSSAL_SHARD}" =~ ^[0-9]+/[0-9]+$ ]]; then
