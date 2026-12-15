@@ -481,6 +481,57 @@ def test_a_stop_request_ends_the_run_after_the_current_step(monkeypatch, tmp_pat
     assert status["stop_at_step"] == terminal["step"]
 
 
+def test_an_out_of_reach_save_every_publishes_nothing(monkeypatch, tmp_path):
+    """The baseline for the test below: without the flag, --save-every 50 over two steps saves nothing."""
+    _run_toy_training(monkeypatch, tmp_path, "--save-every", "50")
+    assert list((tmp_path / "checkpoints").glob("checkpoint-*")) == []
+
+
+def test_save_every_epoch_publishes_a_generation_at_the_boundary(monkeypatch, tmp_path):
+    """The toy loader is two batches and a step is three microsteps, so every step wraps the epoch.
+
+    With --save-every out of reach -- see the test above -- a generation can only have come from the
+    epoch boundary, and both steps produce one.
+    """
+    _run_toy_training(monkeypatch, tmp_path, "--save-every", "50", "--save-every-epoch")
+    assert len(list((tmp_path / "checkpoints").glob("checkpoint-*"))) == 2
+
+
+def test_a_stop_does_not_save_a_step_that_already_saved(monkeypatch, tmp_path):
+    """--save-every-epoch lets a step save without being a --save-every step.
+
+    The stop path used to ask whether the step was a --save-every step, which such a step is not, so it
+    published the same step a second time. It now asks whether this step already saved.
+    """
+    control_dir = tmp_path / "control"
+    control_dir.mkdir()
+    (control_dir / "request.json").write_text(
+        json.dumps(
+            {
+                "action": "stop",
+                "request_id": "no-double-save",
+                "requested_at": time.time(),
+                "run_started_at": None,
+            }
+        )
+    )
+    *_, exports = _run_toy_training(
+        monkeypatch,
+        tmp_path,
+        "--save-every",
+        "50",
+        "--save-every-epoch",
+        "--max-iter",
+        "20",
+        "--control-poll-seconds",
+        "0.01",
+    )
+    saved_steps = sorted({Path(path).parent.name for path, _ in exports})
+    assert saved_steps, "the run published nothing, so this test proves nothing"
+    for step_dir in saved_steps:
+        assert sum(1 for path, _ in exports if Path(path).parent.name == step_dir) == 1
+
+
 def test_cursor_advances_by_microstep_and_wraps_at_an_epoch_boundary():
     cursor, epoch, wrapped = entry.advance_cursor(0, 0, 2)
     assert (cursor, epoch, wrapped) == (1, 0, False)

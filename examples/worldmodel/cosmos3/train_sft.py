@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import importlib
 import math
 import os
@@ -62,7 +63,7 @@ from colossalai.cluster import DistCoordinator
 from colossalai.nn.optimizer import HybridAdam
 from colossalai.shardformer.modeling.cosmos3 import get_cosmos3_selective_checkpoint_stats
 from colossalai.shardformer.policies.cosmos3 import Cosmos3OmniPolicy
-from examples.worldmodel.cosmos3.droid_dataset import DroidActionPolicyDataset, collate
+from examples.worldmodel.cosmos3.droid_dataset import DROID_FILTER_SOURCE_PREFIX, DroidActionPolicyDataset, collate
 from examples.worldmodel.cosmos3.numa_affinity import apply_affinity
 from examples.worldmodel.cosmos3.packing import compute_loss, pack_batch
 from examples.worldmodel.cosmos3.resume_sampler import ResumeDistributedSampler
@@ -77,7 +78,9 @@ from examples.worldmodel.cosmos3.upstream_dataset import UpstreamDroidDataset
 from examples.worldmodel.cosmos3_harness.checkpoint import (
     apply_checkpoint,
     flush_checkpoint,
+    load_master_weights,
     load_rank_tensors,
+    master_weights_payload,
     rank_tensors_payload,
     save_checkpoint,
     validate_checkpoint,
@@ -434,6 +437,14 @@ def parse_args(argv=None):
         "the public training state; --resume continues the same trajectory.",
     )
     parser.add_argument(
+        "--save-every-epoch",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Also publish a generation at the end of every pass over the dataset. The boundary lands inside an "
+        "optimizer step (grad_accum microsteps), so the save happens at the end of that step; a step that is "
+        "already a --save-every step is not saved twice.",
+    )
+    parser.add_argument(
         "--resume",
         type=Path,
         help="Checkpoint directory or an individual checkpoint-* generation written by this script.",
@@ -548,6 +559,13 @@ def parse_args(argv=None):
         "(same pixels and affine as the host path, 4x less H2D).",
     )
     parser.add_argument("--keep-ranges", type=Path, help="Curated keep_ranges_1_0_1.json used by the released recipe.")
+    parser.add_argument(
+        "--filter-dict-source-prefix",
+        default=None,
+        help="URI prefix in front of the episode ids in --keep-ranges, e.g. gs://xembodiment_data/r2d2/r2d2-data-full. "
+        "The released file is keyed by composite gs:// URIs and the reader refuses to guess the prefix, so it is "
+        "required for that file. None reads $DROID_FILTER_SOURCE_PREFIX; the value the run used goes in the manifest.",
+    )
     parser.add_argument("--success-only", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -679,6 +697,11 @@ def parse_args(argv=None):
         "--vae-gate-relative-l2", type=float, help="Independent relative L2 budget; default is twice dtype epsilon."
     )
     args = parser.parse_args(argv)
+    # Resolved once, here, so both readers, the startup line and the manifest see one value. Left as "" when neither
+    # the flag nor the environment names a prefix: the released keep_ranges file is keyed by composite gs:// URIs,
+    # and the reader raises rather than guessing which dataset they belong to.
+    if args.filter_dict_source_prefix is None:
+        args.filter_dict_source_prefix = os.environ.get(DROID_FILTER_SOURCE_PREFIX, "")
     for name in (
         "chunk_length",
         "samples_per_rank",
@@ -916,6 +939,11 @@ def checkpoint_config(args, plugin, unique_dp, dataset_size):
             "root": str(args.data),
             "success_only": args.success_only,
             "keep_ranges": str(args.keep_ranges) if args.keep_ranges else None,
+            # Same file plus a different prefix selects different episodes, so the manifest has to carry both. It is
+            # recorded here rather than in checkpoint_config: that fingerprint is compared for equality on --resume,
+            # and a new key would reject generations written before this field existed (the window count in
+            # batching.dataset_size already moves when the selection does).
+            "filter_dict_source_prefix": (args.filter_dict_source_prefix or None) if args.keep_ranges else None,
             "latent_cache": str(args.latent_cache) if args.latent_cache else None,
             "action_cache": str(args.action_cache) if args.action_cache else None,
             "chunk_length": args.chunk_length,
@@ -1060,6 +1088,7 @@ def main():
         augment_seed=args.seed,
         max_episodes=args.max_episodes,
         keep_ranges=args.keep_ranges,
+        filter_dict_source_prefix=args.filter_dict_source_prefix,
         success_only=args.success_only,
         action_cache=args.action_cache,
         video_content_pad=args.vae_content_pad,
@@ -1069,6 +1098,10 @@ def main():
     # inferred from the flag: on a host that also has the framework installed the installed one wins, and a
     # run that quietly used the other copy would be comparing something else.
     coord.print_on_master(f"[data] {len(dataset)} window(s) from reader {args.dataset!r}")
+    if args.keep_ranges is not None:
+        coord.print_on_master(
+            f"[data] keep-ranges {args.keep_ranges} (source prefix {args.filter_dict_source_prefix!r})"
+        )
     coord.print_on_master(f"[data] pipeline from {report_pipeline_source()}")
     if args.latent_cache is not None:
         from examples.worldmodel.cosmos3.latent_cache import LatentCacheDataset
@@ -1201,6 +1234,34 @@ def main():
         # was checked in the preflight with the rest of this rank's own files.
         ema.load_state(*load_rank_tensors(Path(resume_root) / f"ema-{coord.rank:05d}.pt"))
         coord.print_on_master("[ema] shadow restored from the checkpoint")
+    if resume_root is not None and os.environ.get("COSMOS3_CHECK_ACTION_HEAD") == "1":
+        # --reinit-action-head draws a fresh action head in build_model, and the resume is supposed to
+        # overwrite it from the generation. Compare this rank's live fp32 masters for action_proj_out
+        # against the same entries in the master file the resume read, which is the only point where the
+        # two can still be told apart: a match means the checkpoint won, a mismatch means the random
+        # draw survived and the run must not continue.
+        live = master_weights_payload(model, optimizer)
+        saved = load_master_weights(Path(resume_root) / f"master-{coord.rank:05d}.pt")
+        if live is None or saved is None:
+            raise RuntimeError("action-head check: this setup exposes no fp32 master weights to compare")
+        # The two helpers do not return the same shape: master_weights_payload gives the dict that goes
+        # into the file ({"format", "keys", "tensors"}), load_master_weights gives (keys, tensors).
+        live_map = {k: t for k, t in zip(live["keys"], live["tensors"]) if "action_proj_out" in k}
+        saved_map = {k: t for k, t in zip(saved[0], saved[1]) if "action_proj_out" in k}
+        if not live_map or set(live_map) != set(saved_map):
+            raise RuntimeError(f"action-head check: live keys {sorted(live_map)} != saved keys {sorted(saved_map)}")
+        bad = [k for k in live_map if not torch.equal(live_map[k].float().cpu(), saved_map[k].float().cpu())]
+        digest = hashlib.sha256()
+        for k in sorted(live_map):
+            digest.update(k.encode())
+            digest.update(live_map[k].float().cpu().numpy().tobytes())
+        print(
+            f"[ckpt] action-head check rank {coord.rank}: {len(live_map)} tensor(s) "
+            f"{'MATCH' if not bad else 'MISMATCH ' + str(bad)} sha256={digest.hexdigest()[:16]}",
+            flush=True,
+        )
+        if bad:
+            raise RuntimeError(f"action-head check: {bad} differ from the generation; the resume did not load it")
     if ema is not None:
         held = sum(t.numel() for t in ema.shadow)
         coord.print_on_master(
@@ -1273,6 +1334,7 @@ def main():
         checkpoint_schedule={
             "resumable": {
                 "every": args.save_every,
+                "every_epoch": bool(args.save_every_epoch),
                 "root": str(checkpoint_root),
                 "pattern": "checkpoint-{generation}",
                 "async": bool(args.async_save),
@@ -1281,6 +1343,7 @@ def main():
             "save_kind": "resumable_generation",
             # Read by the monitor's checkpoint header; keep the flat keys it already understands.
             "save_every": args.save_every,
+            "save_every_epoch": bool(args.save_every_epoch),
             "async_save": bool(args.async_save),
         },
         log_path=args.log_path,
@@ -1427,6 +1490,7 @@ def main():
             window_start = time.perf_counter()
             watch.reset(enabled=record_now)
             window = AccumulationWindow(count_samples=cp_leader)
+            epoch_wrapped = False
             for microstep in range(args.grad_accum):
                 wait_start = time.perf_counter()
                 batch = None
@@ -1443,6 +1507,7 @@ def main():
                 batches_in_epoch, epoch, wrapped = advance_cursor(batches_in_epoch, epoch, batches_per_epoch)
                 if wrapped and cp_leader:
                     dataloader.sampler.set_epoch(epoch)
+                epoch_wrapped = epoch_wrapped or wrapped
                 wait_ms = (time.perf_counter() - wait_start) * 1e3
                 inputs = targets = meta = None
                 with watch.section("data"):
@@ -1556,6 +1621,11 @@ def main():
                     selective_stats=selective_stats,
                 )
                 peak_tflops = ASCEND_910B2_CUBE_PEAK_TFLOPS
+                # These fields describe this rank. ``step_flops`` is derived from ``window``, which counts this
+                # rank's own samples, so the divisor is one card's peak and not the cluster's. Passing
+                # ``coord.world_size`` made every per-rank row world_size times too small. The aggregated record
+                # was unaffected: ``aggregate_records`` overwrites mfu* from the summed FLOPs and the number of
+                # contributing ranks, so only the per-rank JSONL rows carried the wrong number.
                 flops_fields = {
                     "flops": step_flops["flops"],
                     "flops_forward": step_flops["flops_forward"],
@@ -1565,14 +1635,10 @@ def main():
                     "checkpointing_mode": args.activation_checkpointing,
                     "peak_tflops_per_npu": peak_tflops,
                     "tflops": (step_flops["flops"] / (step_ms / 1e3) / 1e12) if step_ms > 0 else None,
-                    "mfu": step_mfu(step_ms, step_flops["flops"], coord.world_size, peak_tflops),
-                    "mfu_forward": step_mfu(
-                        timings.get("forward"), step_flops["flops_forward"], coord.world_size, peak_tflops
-                    ),
-                    "mfu_backward": step_mfu(
-                        timings.get("backward"), step_flops["flops_backward"], coord.world_size, peak_tflops
-                    ),
-                    "mfu_vae": step_mfu(vae_ms, step_flops["flops_vae"], coord.world_size, peak_tflops),
+                    "mfu": step_mfu(step_ms, step_flops["flops"], 1, peak_tflops),
+                    "mfu_forward": step_mfu(timings.get("forward"), step_flops["flops_forward"], 1, peak_tflops),
+                    "mfu_backward": step_mfu(timings.get("backward"), step_flops["flops_backward"], 1, peak_tflops),
+                    "mfu_vae": step_mfu(vae_ms, step_flops["flops_vae"], 1, peak_tflops),
                     "vae_ms": vae_ms,
                 }
                 metrics.step(
@@ -1603,9 +1669,13 @@ def main():
                     },
                     mem=device_memory_gib(),
                 )
-            if step % args.save_every == 0:
-                # Publish the previous generation before staging into the pinned buffers it reads.
-                save_ms = save_generation(step)
+            periodic_save = step % args.save_every == 0
+            epoch_save = args.save_every_epoch and epoch_wrapped
+            saved_this_step = periodic_save or epoch_save
+            if saved_this_step:
+                # Publish the previous generation before staging into the pinned buffers it reads. An epoch
+                # boundary is crossed mid-step, so the epoch save lands at the end of that optimizer step.
+                save_ms = save_generation(step, reason=None if periodic_save else "epoch")
             # Collective: every rank asks the same question at the same point of every step and leaves the
             # loop on the same iteration.  A rank-local exit would desynchronise the next gradient all-reduce.
             if control.boundary(step):
@@ -1620,7 +1690,7 @@ def main():
             # unless the periodic save just wrote it.  If either the save or the flush fails, the run did not
             # stop cleanly and must be reported as failed rather than as a clean stop.
             try:
-                if step % args.save_every != 0:
+                if not saved_this_step:
                     save_ms = save_generation(step, reason="stop")
             except BaseException:
                 stopped = False
