@@ -1241,8 +1241,12 @@ def main():
             raise RuntimeError("action-head check: this setup exposes no fp32 master weights to compare")
         # The two helpers do not return the same shape: master_weights_payload gives the dict that goes
         # into the file ({"format", "keys", "tensors"}), load_master_weights gives (keys, tensors).
-        live_map = {k: t for k, t in zip(live["keys"], live["tensors"]) if "action_proj_out" in k}
-        saved_map = {k: t for k, t in zip(saved[0], saved[1]) if "action_proj_out" in k}
+        # Every tensor reinitialize_action_head() touches, not just one of them: it redraws action_proj_in
+        # and action_proj_out and action_modality_embed, so checking one leaves a resume that kept a random
+        # copy of either of the others looking like a resume that worked.
+        head_names = ("action_proj_in", "action_proj_out", "action_modality_embed")
+        live_map = {k: t for k, t in zip(live["keys"], live["tensors"]) if any(n in k for n in head_names)}
+        saved_map = {k: t for k, t in zip(saved[0], saved[1]) if any(n in k for n in head_names)}
         if not live_map or set(live_map) != set(saved_map):
             raise RuntimeError(f"action-head check: live keys {sorted(live_map)} != saved keys {sorted(saved_map)}")
         bad = [k for k in live_map if not torch.equal(live_map[k].float().cpu(), saved_map[k].float().cpu())]
@@ -1250,8 +1254,9 @@ def main():
         for k in sorted(live_map):
             digest.update(k.encode())
             digest.update(live_map[k].float().cpu().numpy().tobytes())
+        covered = sorted({n for n in head_names if any(n in k for k in live_map)})
         print(
-            f"[ckpt] action-head check rank {coord.rank}: {len(live_map)} tensor(s) "
+            f"[ckpt] action-head check rank {coord.rank}: {len(live_map)} tensor(s) over {covered} "
             f"{'MATCH' if not bad else 'MISMATCH ' + str(bad)} sha256={digest.hexdigest()[:16]}",
             flush=True,
         )
@@ -1645,7 +1650,10 @@ def main():
                     "recompute_fraction": step_flops["recompute_fraction"],
                     "checkpointing_mode": args.activation_checkpointing,
                     "peak_tflops_per_npu": peak_tflops,
-                    "tflops": (step_flops["flops"] / (step_ms / 1e3) / 1e12) if step_ms > 0 else None,
+                    # Same per-card basis as mfu below, or the two disagree inside one row: the raw flops*
+                    # fields stay group-wide because aggregate_records sums them, but a rate describing this
+                    # card has to use this card's share.
+                    "tflops": (combined_flops / (step_ms / 1e3) / 1e12) if step_ms > 0 else None,
                     "mfu": step_mfu(step_ms, combined_flops, 1, peak_tflops),
                     "mfu_forward": step_mfu(timings.get("forward"), step_flops["flops_forward"], cp_cards, peak_tflops),
                     "mfu_backward": step_mfu(

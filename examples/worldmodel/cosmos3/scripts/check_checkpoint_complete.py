@@ -115,19 +115,35 @@ def main() -> int:
     absent = [name for name in shared if not (generation / name).is_file()]
     if absent:
         print(f"[ckpt] this node is missing {len(absent)} of {len(shared)} shared files, e.g. {absent[:3]}")
-    if not absent and not args.no_hash:
+    # The rank files are this node's own copies, so they are checked whether or not the shared shards are
+    # here. Under a node-local --out every node except rank zero's is *expected* to be missing those, so
+    # gating this on their presence skipped the check on exactly the nodes that hold the only copy of their
+    # ranks' RNG, master weights and EMA shadow -- five of the six on this cluster.
+    #
+    # A rank this node holds any file for is a rank it is responsible for, so every rank-local entry the
+    # manifest has for that rank has to be present: a deleted ema-<rank>.pt is in neither ``shared`` nor
+    # ``held``, so it was reported as nothing at all, while --resume stops on it.
+    held_ranks = {rank_of(name) for name in held} - {None}
+    owned = sorted(name for name in files if is_rank_file(name) and rank_of(name) in held_ranks)
+    missing_owned = [name for name in owned if not (generation / name).is_file()]
+    if missing_owned:
+        problems.append(
+            f"{len(missing_owned)} rank file(s) for the rank(s) this node holds are missing, "
+            f"e.g. {missing_owned[:3]}"
+        )
+    unknown = [name for name in held if name not in files]
+    if unknown:
+        problems.append(f"{len(unknown)} rank file(s) are not in the manifest, e.g. {unknown[:3]}")
+
+    if not args.no_hash:
         import hashlib
 
-        # The rank files this node actually holds are checked here as well as the shared shards. Classifying
-        # "ema-" as rank-local is what a resume needs -- rank zero's node cannot serve another node's copy --
-        # but it also took those files out of ``shared``, and nothing else in this script reads them. A single
-        # corrupted local ema-<rank>.pt then reported RESUME-SAFE while the real resume still failed on its
-        # digest (cosmos3_harness/checkpoint.py verifies every rank file its own rank owns).
-        unknown = [name for name in held if name not in files]
-        if unknown:
-            problems.append(f"{len(unknown)} rank file(s) are not in the manifest, e.g. {unknown[:3]}")
+        # Shared shards only when they are all here; a node that will fetch them has nothing to verify yet.
+        to_check = [name for name in owned if name not in missing_owned]
+        if not absent:
+            to_check = shared + to_check
         bad = []
-        for name in shared + [name for name in held if name in files]:
+        for name in to_check:
             path = generation / name
             digest = hashlib.sha256()
             with path.open("rb") as stream:
