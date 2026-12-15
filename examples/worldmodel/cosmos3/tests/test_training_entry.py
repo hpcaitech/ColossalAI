@@ -539,3 +539,18 @@ def test_cursor_advances_by_microstep_and_wraps_at_an_epoch_boundary():
     assert (cursor, epoch, wrapped) == (0, 1, True)
     # Three microsteps over two-batch epochs land on epoch 1, cursor 1.
     assert entry.advance_cursor(0, 1, 2) == (1, 1, False)
+
+
+def test_the_resume_fingerprint_does_not_carry_the_filter_prefix(monkeypatch):
+    """``validate_checkpoint`` compares the whole dictionary, so a new key refuses every older generation.
+
+    Measured with --keep-ranges unset and the value None: the comparison reported
+    "data.filter_dict_source_prefix: checkpoint '<absent>', this run None" and the resume was refused. The
+    prefix belongs in the run manifest; what guards the selection on resume is batching.dataset_size, which
+    moves whenever the window count does.
+    """
+    monkeypatch.setattr(entry.dist, "get_world_size", lambda group=None: 1)
+    config = entry.checkpoint_config(
+        args("--out", "/tmp/x"), SimpleNamespace(sp_size=1), unique_dp=1, dataset_size=1000
+    )
+    assert "filter_dict_source_prefix" not in config["data"]

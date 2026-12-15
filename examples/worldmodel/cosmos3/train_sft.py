@@ -939,11 +939,6 @@ def checkpoint_config(args, plugin, unique_dp, dataset_size):
             "root": str(args.data),
             "success_only": args.success_only,
             "keep_ranges": str(args.keep_ranges) if args.keep_ranges else None,
-            # Same file plus a different prefix selects different episodes, so the manifest has to carry both. It is
-            # recorded here rather than in checkpoint_config: that fingerprint is compared for equality on --resume,
-            # and a new key would reject generations written before this field existed (the window count in
-            # batching.dataset_size already moves when the selection does).
-            "filter_dict_source_prefix": (args.filter_dict_source_prefix or None) if args.keep_ranges else None,
             "latent_cache": str(args.latent_cache) if args.latent_cache else None,
             "action_cache": str(args.action_cache) if args.action_cache else None,
             "chunk_length": args.chunk_length,
@@ -1316,6 +1311,13 @@ def main():
         "effective_global_batch": args.samples_per_rank * args.grad_accum * unique_dp,
         "save_kind": "resumable_generation",
         "curated_ranges": args.keep_ranges,
+        # The same keep_ranges file with a different prefix selects different episodes, so the run record has
+        # to carry both. It belongs here and not in checkpoint_config(): validate_checkpoint compares that
+        # dictionary for equality, so a key added there refuses every generation written before it existed --
+        # measured, with --keep-ranges unset and the value None, as
+        # "data.filter_dict_source_prefix: checkpoint '<absent>', this run None". What guards the selection on
+        # resume is batching.dataset_size, which moves whenever the window count does.
+        "filter_dict_source_prefix": (args.filter_dict_source_prefix or None) if args.keep_ranges else None,
     }
     identity = collect_run_identity(args, run_name=args.run_name, run_id=args.run_id) if coord.rank == 0 else None
     if dist.is_initialized():
@@ -1621,11 +1623,20 @@ def main():
                     selective_stats=selective_stats,
                 )
                 peak_tflops = ASCEND_910B2_CUBE_PEAK_TFLOPS
-                # These fields describe this rank. ``step_flops`` is derived from ``window``, which counts this
-                # rank's own samples, so the divisor is one card's peak and not the cluster's. Passing
-                # ``coord.world_size`` made every per-rank row world_size times too small. The aggregated record
-                # was unaffected: ``aggregate_records`` overwrites mfu* from the summed FLOPs and the number of
-                # contributing ranks, so only the per-rank JSONL rows carried the wrong number.
+                # These fields describe this rank. ``step_flops`` is derived from ``window``, so the divisor is
+                # the number of cards those FLOPs were spread over, not the cluster. Passing ``coord.world_size``
+                # made every per-rank row world_size times too small. The aggregated record was unaffected:
+                # ``aggregate_records`` overwrites mfu* from the summed FLOPs and the number of contributing
+                # ranks, so only the per-rank JSONL rows carried the wrong number.
+                #
+                # With ``--sp-size > 1`` only the CP leader pulls batches (``count_samples=cp_leader``), so its
+                # window is the whole group's and its model FLOPs belong to ``sp_size`` cards; the VAE encode ran
+                # on the leader alone, so those stay on one. At the default ``--sp-size 1`` both divisors are 1
+                # and this is the same arithmetic as before.
+                cp_cards = max(1, int(args.sp_size))
+                combined_flops = (step_flops["flops_forward"] + step_flops["flops_backward"]) / cp_cards + step_flops[
+                    "flops_vae"
+                ]
                 flops_fields = {
                     "flops": step_flops["flops"],
                     "flops_forward": step_flops["flops_forward"],
@@ -1635,9 +1646,11 @@ def main():
                     "checkpointing_mode": args.activation_checkpointing,
                     "peak_tflops_per_npu": peak_tflops,
                     "tflops": (step_flops["flops"] / (step_ms / 1e3) / 1e12) if step_ms > 0 else None,
-                    "mfu": step_mfu(step_ms, step_flops["flops"], 1, peak_tflops),
-                    "mfu_forward": step_mfu(timings.get("forward"), step_flops["flops_forward"], 1, peak_tflops),
-                    "mfu_backward": step_mfu(timings.get("backward"), step_flops["flops_backward"], 1, peak_tflops),
+                    "mfu": step_mfu(step_ms, combined_flops, 1, peak_tflops),
+                    "mfu_forward": step_mfu(timings.get("forward"), step_flops["flops_forward"], cp_cards, peak_tflops),
+                    "mfu_backward": step_mfu(
+                        timings.get("backward"), step_flops["flops_backward"], cp_cards, peak_tflops
+                    ),
                     "mfu_vae": step_mfu(vae_ms, step_flops["flops_vae"], 1, peak_tflops),
                     "vae_ms": vae_ms,
                 }

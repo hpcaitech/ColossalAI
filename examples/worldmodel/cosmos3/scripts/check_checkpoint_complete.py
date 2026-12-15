@@ -118,8 +118,16 @@ def main() -> int:
     if not absent and not args.no_hash:
         import hashlib
 
+        # The rank files this node actually holds are checked here as well as the shared shards. Classifying
+        # "ema-" as rank-local is what a resume needs -- rank zero's node cannot serve another node's copy --
+        # but it also took those files out of ``shared``, and nothing else in this script reads them. A single
+        # corrupted local ema-<rank>.pt then reported RESUME-SAFE while the real resume still failed on its
+        # digest (cosmos3_harness/checkpoint.py verifies every rank file its own rank owns).
+        unknown = [name for name in held if name not in files]
+        if unknown:
+            problems.append(f"{len(unknown)} rank file(s) are not in the manifest, e.g. {unknown[:3]}")
         bad = []
-        for name in shared:
+        for name in shared + [name for name in held if name in files]:
             path = generation / name
             digest = hashlib.sha256()
             with path.open("rb") as stream:
@@ -128,7 +136,7 @@ def main() -> int:
             if digest.hexdigest() != files[name]:
                 bad.append(name)
         if bad:
-            problems.append(f"{len(bad)} shared file(s) fail their checksum, e.g. {bad[:3]}")
+            problems.append(f"{len(bad)} file(s) fail their checksum, e.g. {bad[:3]}")
 
     if problems:
         for problem in problems:
