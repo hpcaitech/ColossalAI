@@ -161,3 +161,26 @@ def test_a_resumed_sampler_keeps_its_offset_and_still_syncs():
     sampler.set_epoch(5)
     assert sampler.start_batch == 0
     assert dataset.epochs[-1] == 5
+
+
+def test_missing_droid_optional_dependencies_fail_at_use(monkeypatch, tmp_path):
+    from examples.worldmodel.cosmos3 import droid_dataset
+
+    dataset = object.__new__(droid_dataset.DroidActionPolicyDataset)
+    missing_av = ImportError("av unavailable")
+    monkeypatch.setattr(droid_dataset, "av", None)
+    monkeypatch.setattr(droid_dataset, "AV_IMPORT_ERROR", missing_av)
+    with pytest.raises(RuntimeError, match="requires av") as exc:
+        dataset._read_frames("unused", None)
+    assert exc.value.__cause__ is missing_av
+
+    missing_arrow = ImportError("pyarrow unavailable")
+    monkeypatch.setattr(droid_dataset, "pq", None)
+    monkeypatch.setattr(droid_dataset, "PYARROW_IMPORT_ERROR", missing_arrow)
+    with pytest.raises(RuntimeError, match="metadata requires pyarrow") as exc:
+        dataset._read_episodes(tmp_path, "unused")
+    assert exc.value.__cause__ is missing_arrow
+    dataset._action_tables = {}
+    with pytest.raises(RuntimeError, match="actions requires pyarrow") as exc:
+        dataset._action_table(tmp_path / "actions.parquet")
+    assert exc.value.__cause__ is missing_arrow

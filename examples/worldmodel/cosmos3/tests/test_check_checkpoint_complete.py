@@ -253,3 +253,37 @@ def test_unverified_staging_requires_rank_files_and_owned_rng(tmp_path):
     result = run_with(target, "--local-ranks", "1")
     assert result.returncode == 2
     assert "UNVERIFIED" in result.stdout
+
+
+def test_staging_rejects_corrupt_owned_rng_and_master(tmp_path):
+    for prefix in ("rng", "master"):
+        target, staging, manifest = stage_on_other_node(tmp_path / prefix)
+        name = f"{prefix}-00001.pt"
+        (staging / name).write_bytes(b"corrupt")
+        result = run_with(target, "--local-ranks", "1", "--manifest", str(manifest))
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "fail their checksum" in result.stdout
+        assert name in result.stdout
+        assert "RESUME-SAFE" not in result.stdout
+
+
+def test_truncated_metadata_fails_cleanly(tmp_path):
+    for metadata in ("latest.json", "complete.json"):
+        root = tmp_path / metadata
+        generation = build_multi(root)
+        path = root / "checkpoints" / metadata if metadata == "latest.json" else generation / metadata
+        path.write_text('{"generation":')
+        result = run_with(root, "--local-ranks", "0-1")
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "[ckpt] FAIL" in result.stdout
+        assert "Traceback" not in result.stderr
+        assert "RESUME-SAFE" not in result.stdout
+
+
+def test_manifest_world_mismatch_fails_cleanly(tmp_path):
+    build_multi(tmp_path)
+    result = run_with(tmp_path, "--local-ranks", "0-1", world=3)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "manifest world size 2 differs from --world 3" in result.stdout
+    assert "Traceback" not in result.stderr
+    assert "RESUME-SAFE" not in result.stdout

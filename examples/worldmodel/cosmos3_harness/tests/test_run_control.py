@@ -408,3 +408,66 @@ def test_minimal_unstamped_request_is_accepted_after_stamped_restart(tmp_path):
         assert control.boundary(1)
     finally:
         control.close()
+
+
+def test_two_ranks_retire_old_stop_and_accept_new_stop_after_resume(tmp_path, monkeypatch):
+    # Poll explicitly so both ranks observe the same files without relying on thread timing.
+    monkeypatch.setattr(RunControl, "_run", lambda self: None)
+    fake = _FakeDistributed(other_rank_saw=False)
+    monkeypatch.setattr("torch.distributed.is_available", fake.is_available)
+    monkeypatch.setattr("torch.distributed.is_initialized", fake.is_initialized)
+    monkeypatch.setattr("torch.distributed.all_reduce", fake.all_reduce)
+    monkeypatch.setattr("torch.distributed.ReduceOp", fake.ReduceOp, raising=False)
+
+    write_request(tmp_path, run_started_at=None, request_id="old", requested_at=10.0)
+    first = [RunControl(tmp_path, rank=rank, world_size=2, run_started_at=100.0).start() for rank in (0, 1)]
+    try:
+        for control in first:
+            control._poll()
+        assert all(control.boundary(3) for control in first)
+    finally:
+        for control in first:
+            control.close()
+
+    resumed = [RunControl(tmp_path, rank=rank, world_size=2, run_started_at=200.0).start() for rank in (0, 1)]
+    try:
+        for control in resumed:
+            control._poll()
+            assert not control.boundary(4)
+        write_request(tmp_path, action="resume", run_started_at=None, request_id="resume", requested_at=11.0)
+        for control in resumed:
+            control._poll()
+            assert not control.boundary(5)
+        write_request(tmp_path, run_started_at=None, request_id="new", requested_at=12.0)
+        for control in resumed:
+            control._poll()
+        assert all(control.boundary(6) for control in resumed)
+        handled = json.loads((tmp_path / "control" / "handled.json").read_text())
+        assert handled["handled"] == [["stop", "old", 10.0], ["stop", "new", 12.0]]
+        assert fake.calls == 8
+    finally:
+        for control in resumed:
+            control.close()
+
+
+def test_corrupt_handled_falls_back_to_previous_status_on_both_ranks(tmp_path, monkeypatch):
+    monkeypatch.setattr(RunControl, "_run", lambda self: None)
+    request = write_request(tmp_path, run_started_at=None, request_id="old", requested_at=10.0)
+    directory = tmp_path / "control"
+    (directory / "handled.json").write_text('{"handled":')
+    (directory / "status.json").write_text(json.dumps({"request": request}))
+    controls = [RunControl(tmp_path, rank=rank, world_size=2, run_started_at=200.0).start() for rank in (0, 1)]
+    try:
+        for control in controls:
+            control._poll()
+            assert not control.stop_pending
+        handled = json.loads((directory / "handled.json").read_text())
+        assert handled["handled"] == [["stop", "old", 10.0]]
+        write_request(tmp_path, run_started_at=None, request_id="new", requested_at=11.0)
+        for control in controls:
+            control._poll()
+            assert control.stop_pending
+            assert control.request.request_id == "new"
+    finally:
+        for control in controls:
+            control.close()

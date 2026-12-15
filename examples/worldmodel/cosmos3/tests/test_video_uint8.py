@@ -108,3 +108,46 @@ def test_padding_empty_spatial_dimension_is_rejected(shape, pad_h, pad_w):
 def test_empty_spatial_dimensions_with_no_padding_are_allowed():
     x = torch.empty(0, 0)
     assert reflect_pad_last2(x, 0, 0) is x
+
+
+@pytest.mark.parametrize(
+    "height,width,pad_h,pad_w,mode",
+    [
+        (1, 1, 1, 1, "replicate"),
+        (1, 3, 0, 1, "reflect"),
+        (3, 1, 1, 0, "reflect"),
+        (361, 321, 279, 319, "reflect"),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_degenerate_and_near_canvas_padding_matches_independent_reference(height, width, pad_h, pad_w, mode, dtype):
+    # Explicit indices give an oracle independent of either padding implementation.
+    video = ((torch.arange(height * width, dtype=torch.int64) * 37 + 11) % 256).to(torch.uint8)
+    video = video.reshape(1, 1, height, width)
+    rows = torch.arange(height + pad_h)
+    cols = torch.arange(width + pad_w)
+    if mode == "replicate":
+        rows = rows.clamp(max=height - 1)
+        cols = cols.clamp(max=width - 1)
+    else:
+        rows = torch.where(rows < height, rows, 2 * height - 2 - rows)
+        cols = torch.where(cols < width, cols, 2 * width - 2 - cols)
+    expected = (video.float() / 127.5 - 1.0).index_select(-2, rows).index_select(-1, cols).to(dtype)
+    host, content_hw = host_reference(video, height + pad_h, width + pad_w)
+    actual = pad_normalize_torch(video, pad_h, pad_w, dtype)
+
+    assert content_hw == (height, width)
+    assert tuple(actual.shape) == (1, 1, height + pad_h, width + pad_w)
+    if (height + pad_h) % 2 == 0:
+        assert actual.shape[-2] % 2 == 0
+    if (width + pad_w) % 2 == 0:
+        assert actual.shape[-1] % 2 == 0
+    assert torch.equal(host.to(dtype), expected)
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
+def test_non_uint8_video_is_rejected(dtype):
+    video = torch.zeros((1, 1, 2, 2), dtype=dtype)
+    with pytest.raises(TypeError, match="expected uint8 video"):
+        pad_normalize_torch(video, 1, 1)

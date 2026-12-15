@@ -86,7 +86,7 @@ mkdir -p "$COLOSSALAI_EXTENSION_CACHE" "$TORCHINDUCTOR_CACHE_DIR" "$BENCH/runs/$
 
 cd "$REPO_DIR/examples/worldmodel/cosmos3"
 
-echo "TRAIN6 $TAG rank=$NODE_RANK nodes=$NODES samples=$SAMPLES iters=$ITERS host=$(cat /proc/sys/kernel/hostname) master=$MASTER start $(date -u +%H:%M:%S) args=$*"
+echo "TRAIN6 $TAG rank=$NODE_RANK nodes=$NODES samples=$SAMPLES iters=$ITERS host=$(cat /proc/sys/kernel/hostname 2>/dev/null || hostname 2>/dev/null || echo unknown) master=$MASTER start $(date -u +%H:%M:%S) args=$*"
 exec python -u -m torch.distributed.run \
   --nnodes="$NODES" --node_rank="$NODE_RANK" \
   --master_addr="$MASTER" --master_port="$PORT" \

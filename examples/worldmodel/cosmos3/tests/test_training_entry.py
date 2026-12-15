@@ -266,7 +266,7 @@ def test_domain_slice_leaves_other_action_domains_untouched(tmp_path):
             assert torch.equal(value[1], state[key])
 
 
-def _run_toy_training(monkeypatch, tmp_path, *extra_args):
+def _run_toy_training(monkeypatch, tmp_path, *extra_args, action_masters=False, after_resume=None):
     """Run main() against a two-batch toy loader and return what it produced.
 
     ``extra_args`` come last, so they override the defaults above (argparse keeps the last value).
@@ -357,6 +357,10 @@ def _run_toy_training(monkeypatch, tmp_path, *extra_args):
         def __init__(self):
             super().__init__()
             self.weight = torch.nn.Parameter(torch.tensor(0.0))
+            if action_masters:
+                self.action_proj_in = torch.nn.Linear(1, 1, bias=False)
+                self.action_proj_out = torch.nn.Linear(1, 1, bias=False)
+                self.action_modality_embed = torch.nn.Parameter(torch.ones(1))
 
         def enable_gradient_checkpointing(self):
             pass
@@ -371,7 +375,24 @@ def _run_toy_training(monkeypatch, tmp_path, *extra_args):
     monkeypatch.setattr(entry, "build_model", lambda *a: model)
     monkeypatch.setattr(entry, "build_tokenizer", lambda *a: None)
     monkeypatch.setattr(entry, "build_vae", lambda *a, **kw: torch.nn.Linear(1, 1))
-    monkeypatch.setattr(entry, "build_optimizer", lambda model, *a: torch.optim.SGD(model.parameters(), lr=0.01))
+
+    def build_optimizer(model, *unused):
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        if action_masters:
+            # Emulate the mixed-precision optimizer's master-to-working surface with CPU tensors.
+            optimizer.get_master_to_working_map = lambda: {id(p): p for p in model.parameters()}
+        return optimizer
+
+    monkeypatch.setattr(entry, "build_optimizer", build_optimizer)
+    if after_resume is not None:
+        apply_checkpoint = entry.apply_checkpoint
+
+        def apply_then_mutate(*a, **kw):
+            result = apply_checkpoint(*a, **kw)
+            after_resume(a[2], a[3])
+            return result
+
+        monkeypatch.setattr(entry, "apply_checkpoint", apply_then_mutate)
 
     exports = []
 
@@ -754,3 +775,142 @@ def test_resume_does_not_replay_a_previous_stop(monkeypatch, tmp_path, timestamp
     assert resumed[4][0]["stopped"] is False
     assert resumed[4][0]["steps"] == 20
     assert len(resumed[3]) == 20 - first_step
+
+
+@pytest.mark.parametrize("corrupt", [None, *entry.ACTION_HEAD_CHECK_NAMES])
+def test_main_resume_checks_restored_action_masters_before_training(monkeypatch, tmp_path, capsys, corrupt):
+    # Exercise a published generation and the real checkpoint loader. A post-load corruption simulates
+    # a faulty restoration without changing the on-disk generation or its integrity digest.
+    monkeypatch.delenv("COSMOS3_CHECK_ACTION_HEAD", raising=False)
+    _run_toy_training(monkeypatch, tmp_path, "--max-iter", "1", action_masters=True)
+    monkeypatch.setenv("COSMOS3_CHECK_ACTION_HEAD", "1")
+    calls = []
+
+    def after_resume(model, optimizer):
+        calls.append("loaded")
+        original_train = model.train
+
+        def record_train(*a, **kw):
+            calls.append("train")
+            return original_train(*a, **kw)
+
+        model.train = record_train
+        if corrupt:
+            parameter = dict(model.named_parameters())[
+                corrupt if corrupt == "action_modality_embed" else f"{corrupt}.weight"
+            ]
+            with torch.no_grad():
+                parameter.add_(1)
+
+    if corrupt:
+        with pytest.raises(RuntimeError, match=corrupt):
+            _run_toy_training(
+                monkeypatch,
+                tmp_path,
+                "--max-iter",
+                "2",
+                "--resume",
+                str(tmp_path / "checkpoints"),
+                action_masters=True,
+                after_resume=after_resume,
+            )
+        # A new generation would mean the resumed loop reached an optimizer step.
+        assert len(list((tmp_path / "checkpoints").glob("checkpoint-*"))) == 1
+        assert "MISMATCH" in capsys.readouterr().out
+    else:
+        resumed = _run_toy_training(
+            monkeypatch,
+            tmp_path,
+            "--max-iter",
+            "2",
+            "--resume",
+            str(tmp_path / "checkpoints"),
+            action_masters=True,
+            after_resume=after_resume,
+        )
+        output = capsys.readouterr().out
+        assert "MATCH" in output
+        assert all(name in output for name in entry.ACTION_HEAD_CHECK_NAMES)
+        assert resumed[4][0]["completed"] and resumed[4][0]["steps"] == 2
+        assert len(resumed[3]) == 1
+    assert calls == (["loaded"] if corrupt else ["loaded", "train"])
+
+
+def test_action_master_check_handles_noncontiguous_views_and_rejects_shape_mismatch(capsys):
+    live, saved = action_master_payloads()
+    view = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()
+    assert not view.is_contiguous()
+    live["tensors"][0] = view
+    saved[1][0] = view.clone(memory_format=torch.contiguous_format)
+    assert entry.verify_action_head_masters(live, saved) == sorted(entry.ACTION_HEAD_CHECK_NAMES)
+    assert "MATCH" in capsys.readouterr().out
+    # Same flattened bytes but a different shape must not compare equal.
+    saved[1][0] = view.contiguous().reshape(-1)
+    with pytest.raises(RuntimeError, match=entry.ACTION_HEAD_CHECK_NAMES[0]):
+        entry.verify_action_head_masters(live, saved)
+
+
+def test_filter_prefix_environment_and_explicit_overrides(monkeypatch):
+    monkeypatch.setenv(entry.DROID_FILTER_SOURCE_PREFIX, "gs://from-env")
+    assert args().filter_dict_source_prefix == "gs://from-env"
+    assert args("--filter-dict-source-prefix", "gs://explicit").filter_dict_source_prefix == "gs://explicit"
+    assert args("--filter-dict-source-prefix", "").filter_dict_source_prefix == ""
+    monkeypatch.delenv(entry.DROID_FILTER_SOURCE_PREFIX)
+    assert args().filter_dict_source_prefix == ""
+
+
+def test_flops_conservation_across_dp_groups_and_fresh_windows():
+    from examples.worldmodel.cosmos3_harness.training_metrics import aggregate_records, cosmos3_step_flops, make_record
+
+    model = entry.Cosmos3FlopsModel(2, 64, 128, 4, 2, 16, 2, 100)
+    timings = {"forward": 20.0, "backward": 30.0, "vae": 10.0}
+    records, expected_totals = [], dict.fromkeys(("flops", "flops_forward", "flops_backward", "flops_vae"), 0.0)
+    # Two DP groups with distinct loads, each replicated across four CP ranks.
+    for dp, lengths in enumerate(([2, 4], [1, 3, 5])):
+        dm_lengths = [n + 1 for n in lengths]
+        expected = cosmos3_step_flops(
+            model,
+            samples=len(lengths),
+            ar_tokens=sum(lengths),
+            dm_tokens=sum(dm_lengths),
+            checkpointing="full",
+            include_vae=True,
+        )
+        for name in expected_totals:
+            expected_totals[name] += expected[name]
+        for cp in range(4):
+            window = AccumulationWindow(count_samples=cp == 0)
+            window.add(len(lengths), TwoWayPackedMeta(lengths, dm_lengths), torch.tensor(1.0), {})
+            fields = entry.rank_flops_fields(
+                model,
+                window,
+                sp_size=4,
+                cp_leader=cp == 0,
+                step_ms=100.0,
+                timings=timings,
+                checkpointing="full",
+                peak_tflops=100.0,
+            )
+            assert fields["flops_vae"] == (expected["flops_vae"] if cp == 0 else 0)
+            assert fields["flops_forward"] == pytest.approx(expected["flops_forward"] / 4)
+            assert fields["flops_backward"] == pytest.approx(expected["flops_backward"] / 4)
+            assert fields["tflops"] == pytest.approx(fields["flops"] / 0.1 / 1e12)
+            records.append(
+                make_record(
+                    1,
+                    rank=dp * 4 + cp,
+                    data={"samples": window.samples, "ar_tokens": window.ar_tokens, "dm_tokens": window.dm_tokens},
+                    perf={**fields, "step_ms": 100.0, "forward_ms": 20.0, "backward_ms": 30.0},
+                )
+            )
+            # AccumulationWindow has no reset method: main creates a new one for each optimizer update.
+            fresh = AccumulationWindow(count_samples=cp == 0)
+            fresh.add(1, TwoWayPackedMeta([1], [2]), torch.tensor(1.0), {})
+            assert (fresh.group_samples, fresh.group_ar_tokens, fresh.group_dm_tokens) == (1, 1, 2)
+            assert fresh.samples == (1 if cp == 0 else 0)
+    aggregate = aggregate_records(records)
+    assert aggregate["data"] == {"samples": 5, "ar_tokens": 15, "dm_tokens": 20}
+    for name, total in expected_totals.items():
+        assert aggregate["perf"][name] == pytest.approx(total)
+    assert aggregate["perf"]["tflops"] == pytest.approx(expected_totals["flops"] / 0.1 / 1e12)
+    assert aggregate["perf"]["tflops"] == pytest.approx(sum(record["perf"]["tflops"] for record in records))

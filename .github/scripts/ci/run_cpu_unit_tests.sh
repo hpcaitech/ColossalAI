@@ -68,6 +68,17 @@ TESTS=(
     examples/worldmodel/cloudrobo_wm/tests/test_accumulation12.py
     examples/worldmodel/cloudrobo_wm/tests/test_zero2_accumulation12.py
     examples/worldmodel/cloudrobo_wm/tests/test_opt12.py
+    examples/worldmodel/cosmos3/tests/test_check_checkpoint_complete.py
+    examples/worldmodel/cosmos3/tests/test_launch_scripts.py
+    examples/worldmodel/cosmos3/tests/test_numa_affinity.py
+    examples/worldmodel/cosmos3/tests/test_resume_sampler.py
+    examples/worldmodel/cosmos3/tests/test_training_entry.py
+    examples/worldmodel/cosmos3/tests/test_video_uint8.py
+    examples/worldmodel/cosmos3/tests/test_visit_randomness.py
+    examples/worldmodel/cosmos3_harness/tests/test_resume.py
+    examples/worldmodel/cosmos3_harness/tests/test_run_control.py
+    examples/worldmodel/cosmos3_harness/tests/test_training_hooks.py
+    examples/worldmodel/cosmos3_harness/tests/test_training_metrics.py
 )
 
 if [[ ! "${COLOSSAL_SHARD}" =~ ^[0-9]+/[0-9]+$ ]]; then
