@@ -132,7 +132,6 @@ class TorchFSDPCheckpointIO(GeneralCheckpointIO):
         full_optimizer_state = FSDP.full_optim_state_dict(fsdp_model, optim=optimizer, rank0_only=True)
 
         if self.coordinator.is_master():
-
             # Save order indices instead of Tensors
             name2id: Dict[str, int] = {}
             start_index = 0
@@ -228,7 +227,7 @@ class TorchFSDPCheckpointIO(GeneralCheckpointIO):
         if self.coordinator.is_master():
             index_file.append_meta_data("total_size", total_size)
             index_file.write_index_file(save_index_file)
-            utils.save_config_file(model.unwrap(), checkpoint_path)
+            utils.save_config_file(model.unwrap().module, checkpoint_path)
             self.logger.info(
                 f"The model is split into checkpoint shards. "
                 f"You can find where each parameters has been saved in the "
@@ -297,7 +296,6 @@ class TorchFSDPCheckpointIO(GeneralCheckpointIO):
             )
 
         if self.coordinator.is_master():
-
             # Save order indices instead of Tensors
             name2id: Dict[str, int] = {}
             start_index = 0
@@ -542,8 +540,20 @@ class TorchFSDPPlugin(DPPluginBase):
                 f"TorchFSDPPlugin does not support {type(optimizer).__name__}: FSDP hands the optimizer flattened "
                 "parameters in one group. Use LowLevelZeroPlugin (ZeRO stage 1 or 2) or TorchDDPPlugin."
             )
-        # wrap the model with PyTorch FSDP
-        fsdp_model = TorchFSDPModel(model, device_id=torch.cuda.current_device(), **self.fsdp_kwargs)
+        # A flat FSDP unit cannot mix frozen and trainable parameters with
+        # use_orig_params=False. Preserve original parameters for this default
+        # mixed case (e.g. a frozen vision tower and trainable text backbone).
+        # Explicit wrapping/ignoring choices and an explicit override stay with
+        # the caller; fully trainable models keep their existing flat layout.
+        fsdp_kwargs = dict(self.fsdp_kwargs)
+        if (
+            version.parse(torch.__version__) >= version.parse("2.0.0")
+            and fsdp_kwargs.get("auto_wrap_policy") is None
+            and fsdp_kwargs.get("ignored_modules") is None
+            and len({p.requires_grad for p in model.parameters()}) > 1
+        ):
+            fsdp_kwargs.setdefault("use_orig_params", True)
+        fsdp_model = TorchFSDPModel(model, device_id=torch.cuda.current_device(), **fsdp_kwargs)
 
         if self.fp8_communication:
             from colossalai.quantization.utils import patch_fsdp_params_comm_hook
@@ -563,7 +573,12 @@ class TorchFSDPPlugin(DPPluginBase):
                 self.logger.warning(
                     "TorchFSDPPlugin does not support optimizer that use multi param groups. The results may not be as expected if used."
                 )
-            optimizer.__init__(fsdp_model.parameters(), **optimizer.defaults)
+            optimizer_kwargs = optimizer.defaults.copy()
+            if isinstance(optimizer, torch.optim.AdamW):
+                # AdamW records this Adam option internally in recent PyTorch,
+                # but its own constructor fixes it to True and does not accept it.
+                optimizer_kwargs.pop("decoupled_weight_decay", None)
+            optimizer.__init__(fsdp_model.parameters(), **optimizer_kwargs)
 
             if not isinstance(optimizer, FSDPOptimizerWrapper):
                 optimizer = FSDPOptimizerWrapper(optimizer, fsdp_model)

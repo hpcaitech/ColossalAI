@@ -21,13 +21,13 @@ from typing import Callable, Optional, Tuple, Union
 
 import torch
 
-import colossalai
 from colossalai.booster.mixed_precision import MixedPrecision
 from colossalai.testing import spawn
 
 from ..capture.training import default_optimizer, prepare, run_data_parallel
 from ..judge import AlignmentReport, judge_relative_bound, require_gradients
 from ..trace import Trace
+from ._distributed import worker_process_group
 
 
 def traces(
@@ -102,13 +102,13 @@ def _run(
     path,
     role,
 ):
-    colossalai.launch(rank=rank, world_size=world_size, host="localhost", port=port)
-    s = prepare(entry, micro_batches, seed)
-    trace = run_data_parallel(
-        s, plugin_fn(), micro_batches, mixed_precision, optimizer_fn, grad_seed, token_weighted, role=role
-    )
-    if rank == 0:
-        trace.save(path)
+    with worker_process_group(rank, world_size, port):
+        s = prepare(entry, micro_batches, seed)
+        trace = run_data_parallel(
+            s, plugin_fn(), micro_batches, mixed_precision, optimizer_fn, grad_seed, token_weighted, role=role
+        )
+        if rank == 0:
+            trace.save(path)
 
 
 class _keep:

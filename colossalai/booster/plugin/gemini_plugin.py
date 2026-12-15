@@ -406,7 +406,9 @@ class GeminiPlugin(DPPluginBase):
         steady_cuda_cap_ratio (float, optional): ratio of allowed cuda capacity for model data during steady state. Only for "auto" placement. Defaults to 0.9.
         precision (str, optional): precision. Support 'fp16' and 'bf16'. Defaults to 'fp16'.
         master_weights (bool, optional): Whether to keep fp32 master parameter weights in optimizer. Defaults to True.
-        pin_memory (bool, optional): use pin memory on CPU. Defaults to False.
+        pin_memory (bool, optional): use pin memory on CPU. If None, defaults to True when
+            `enable_async_reduce` is enabled together with CPU offload (`placement_policy != "static"`,
+            `offload_optim_frac > 0`, or active `offload_param_frac > 0`), and False otherwise. Defaults to None.
         force_outputs_fp32 (bool, optional): force outputs are fp32. Defaults to False.
         strict_ddp_mode (bool, optional): use strict ddp mode (only use dp without other parallelism). Defaults to False.
         search_range_m (int, optional): chunk size searching range divided by 2^20. Defaults to 32.
@@ -443,6 +445,8 @@ class GeminiPlugin(DPPluginBase):
         use_fp8 (bool, optional): Whether to enable fp8 mixed precision training. Defaults to False.
         verbose (bool, optional): verbose mode. Debug info including chunk search result will be printed. Defaults to False.
         fp8_communication (bool, optional): Whether to enable fp8 communication. Defaults to False.
+        enable_composite_param_op (bool, optional): Wrap native Transformers expert forwards as Gemini composite
+            parameter operations. Defaults to True.
     """
 
     def __init__(
@@ -459,7 +463,7 @@ class GeminiPlugin(DPPluginBase):
         steady_cuda_cap_ratio: float = 0.9,  # only for auto placement
         precision: str = "fp16",
         master_weights: bool = True,
-        pin_memory: bool = False,
+        pin_memory: Optional[bool] = None,
         force_outputs_fp32: bool = False,
         strict_ddp_mode: bool = False,
         search_range_m: int = 32,
@@ -487,6 +491,7 @@ class GeminiPlugin(DPPluginBase):
         use_fp8: bool = False,
         verbose: bool = False,
         fp8_communication: bool = False,
+        enable_composite_param_op: bool = True,
     ) -> None:
         super().__init__()
         assert precision in SUPPORTED_PRECISION, f"precision {precision} is not supported"
@@ -494,12 +499,25 @@ class GeminiPlugin(DPPluginBase):
             assert placement_policy == "static", "NPU only supports static placement policy"
 
         self.logger = get_dist_logger()
-        if enable_async_reduce and not pin_memory:
-            self.logger.warning(
-                f"enable_async_reduce sets pin_memory=True to achieve best performance, which is not implicitly set.",
-                ranks=[0],
-            )
-            pin_memory = True
+        effective_offload_param_frac = (
+            offload_param_frac if (shard_param_frac == 1.0 and offload_optim_frac == 1.0) else 0.0
+        )
+        has_cpu_offload = placement_policy != "static" or offload_optim_frac > 0.0 or effective_offload_param_frac > 0.0
+        if pin_memory is None:
+            pin_memory = bool(enable_async_reduce and has_cpu_offload)
+            if pin_memory:
+                self.logger.warning(
+                    "enable_async_reduce sets pin_memory=True to achieve best performance with CPU offload.",
+                    ranks=[0],
+                )
+        else:
+            pin_memory = bool(pin_memory)
+            if enable_async_reduce and not pin_memory and has_cpu_offload:
+                self.logger.warning(
+                    "enable_async_reduce is enabled with CPU offload while pin_memory=False; "
+                    "async D2H copies will fall back to synchronous pageable transfers.",
+                    ranks=[0],
+                )
         self.gemini_config = dict(
             chunk_config_dict=chunk_config_dict,
             chunk_init_device=(chunk_init_device or get_accelerator().get_current_device()),
@@ -523,6 +541,7 @@ class GeminiPlugin(DPPluginBase):
             enable_async_reduce=enable_async_reduce,
             fp8_communication=fp8_communication,
             use_fp8=use_fp8,
+            enable_composite_param_op=enable_composite_param_op,
         )
         self.zero_optim_config = dict(
             gpu_margin_mem_ratio=gpu_margin_mem_ratio,
