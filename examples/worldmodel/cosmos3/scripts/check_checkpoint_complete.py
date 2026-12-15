@@ -23,7 +23,12 @@ import json
 import sys
 from pathlib import Path
 
-RANK_FILE_PREFIXES = ("rng-", "master-")
+# Must match cosmos3_harness/checkpoint.py::_RANK_FILE_PREFIXES, which is ("rng-", "master-", "ema-").
+# "ema-" was missing here, so this script classified ema-<rank>.pt as a shared file that rank zero's node
+# could serve on resume. It cannot: that node holds only its own ranks' copies, and train_sft.py loads
+# ema-<rank>.pt per rank, so it is rank-local like the other two. The effect was a generation reported
+# RESUME-SAFE when the EMA shadows of the other nodes' ranks were not anywhere.
+RANK_FILE_PREFIXES = ("rng-", "master-", "ema-")
 
 
 def is_rank_file(name: str) -> bool:
@@ -110,11 +115,35 @@ def main() -> int:
     absent = [name for name in shared if not (generation / name).is_file()]
     if absent:
         print(f"[ckpt] this node is missing {len(absent)} of {len(shared)} shared files, e.g. {absent[:3]}")
-    if not absent and not args.no_hash:
+    # The rank files are this node's own copies, so they are checked whether or not the shared shards are
+    # here. Under a node-local --out every node except rank zero's is *expected* to be missing those, so
+    # gating this on their presence skipped the check on exactly the nodes that hold the only copy of their
+    # ranks' RNG, master weights and EMA shadow -- five of the six on this cluster.
+    #
+    # A rank this node holds any file for is a rank it is responsible for, so every rank-local entry the
+    # manifest has for that rank has to be present: a deleted ema-<rank>.pt is in neither ``shared`` nor
+    # ``held``, so it was reported as nothing at all, while --resume stops on it.
+    held_ranks = {rank_of(name) for name in held} - {None}
+    owned = sorted(name for name in files if is_rank_file(name) and rank_of(name) in held_ranks)
+    missing_owned = [name for name in owned if not (generation / name).is_file()]
+    if missing_owned:
+        problems.append(
+            f"{len(missing_owned)} rank file(s) for the rank(s) this node holds are missing, "
+            f"e.g. {missing_owned[:3]}"
+        )
+    unknown = [name for name in held if name not in files]
+    if unknown:
+        problems.append(f"{len(unknown)} rank file(s) are not in the manifest, e.g. {unknown[:3]}")
+
+    if not args.no_hash:
         import hashlib
 
+        # Shared shards only when they are all here; a node that will fetch them has nothing to verify yet.
+        to_check = [name for name in owned if name not in missing_owned]
+        if not absent:
+            to_check = shared + to_check
         bad = []
-        for name in shared:
+        for name in to_check:
             path = generation / name
             digest = hashlib.sha256()
             with path.open("rb") as stream:
@@ -123,7 +152,7 @@ def main() -> int:
             if digest.hexdigest() != files[name]:
                 bad.append(name)
         if bad:
-            problems.append(f"{len(bad)} shared file(s) fail their checksum, e.g. {bad[:3]}")
+            problems.append(f"{len(bad)} file(s) fail their checksum, e.g. {bad[:3]}")
 
     if problems:
         for problem in problems:
