@@ -727,3 +727,74 @@ def test_specialized_options_are_not_public_optimizer_arguments():
     assert {"zero_gradient_order", "zero_allgather_bucket_size_in_m", "zero_reuse_fp32_grad"} <= set(
         inspect.signature(HybridParallelPlugin).parameters
     )
+
+
+def test_nonflat_cloudrobo_mixin_delegates_to_base_optimizer():
+    from unittest.mock import Mock
+
+    from colossalai.zero.low_level import LowLevelZeroOptimizer
+    from examples.worldmodel.cloudrobo_wm import flat_zero12
+
+    zero = flat_zero12.CloudRoboLowLevelZeroOptimizer.__new__(flat_zero12.CloudRoboLowLevelZeroOptimizer)
+    zero._flat_param = False
+    zero._flat_ds_exact = False
+    zero._ds_grad_clip = False
+    zero._ds_norm_tensors = []
+    zero._master_weights = True
+    zero._dtype = torch.bfloat16
+    zero._clip_grad_norm = 1.0
+    zero.mixed_precision_mixin = None
+    grad = torch.ones(2)
+    cases = [
+        ("_drain_ordered_queue", ("queue",), {}, ("queue",), {}),
+        ("zero_grad", (), {"set_to_none": False}, (), {"set_to_none": False}),
+        ("step", (), {}, (None,), {}),
+        ("_compute_grad_norm", ([grad],), {}, ([grad], 2.0, None), {}),
+        ("_unscale_and_clip_grads", ([grad], 1.0), {}, ([grad], 1.0), {}),
+        ("state_dict", (), {}, (), {"pinned_state_dicts": None, "only_on_master": False}),
+        ("load_state_dict", ({},), {}, ({},), {}),
+        (
+            "state_dict_shard",
+            (),
+            {},
+            (),
+            {"max_shard_size": 1024, "pinned_state_dicts": None, "only_on_master": False},
+        ),
+        ("update_master_params", ("model",), {}, ("model",), {}),
+        ("get_param_grad", (grad,), {}, (grad,), {}),
+        ("get_working_grads_by_group_id", (0,), {}, (0,), {}),
+        ("get_param_id_for_grad", (grad,), {}, (grad,), {}),
+        ("get_working_grad_by_param_id", (42,), {}, (42,), {}),
+        ("get_partitioned_gradients_by_param_id", (0, 42), {}, (0, 42), {}),
+    ]
+    for name, args, kwargs, expected_args, expected_kwargs in cases:
+        with patch.object(LowLevelZeroOptimizer, name, return_value="delegated") as base_method:
+            expected_result = None if name == "zero_grad" else "delegated"
+            assert getattr(zero, name)(*args, **kwargs) == expected_result
+            base_method.assert_called_once_with(*expected_args, **expected_kwargs)
+
+    zero._ds_grad_clip = True
+    zero._ds_norm_tensors = ["stale"]
+    with patch.object(LowLevelZeroOptimizer, "step", side_effect=lambda closure: list(zero._ds_norm_tensors)):
+        assert zero.step() == []
+    with (
+        patch.object(LowLevelZeroOptimizer, "_compute_grad_norm", return_value=3.0) as base_norm,
+        patch.object(flat_zero12, "compute_ds_style_grad_norm", return_value=(None, None)) as ds_norm,
+    ):
+        assert zero._compute_grad_norm([grad], norm_type=float("inf")) == 3.0
+        ds_norm.assert_not_called()
+        base_norm.assert_called_once_with([grad], float("inf"), None)
+        base_norm.reset_mock()
+        with (
+            patch.object(zero, "_grad_norm_weight", return_value=1.0),
+            patch.object(zero, "_grad_norm_process_groups", return_value=[]),
+        ):
+            assert zero._compute_grad_norm([grad], norm_type="2") == 3.0
+        ds_norm.assert_called_once()
+        base_norm.assert_called_once_with([grad], 2.0, [1.0])
+        assert zero._ds_norm_tensors == [None]
+    zero.mixed_precision_mixin = Mock()
+    with patch.object(LowLevelZeroOptimizer, "_unscale_and_clip_grads") as base_clip:
+        zero._unscale_and_clip_grads([grad], float("inf"))
+        base_clip.assert_called_once_with([grad], float("inf"))
+        zero.mixed_precision_mixin.get_grad_div_scale.assert_not_called()

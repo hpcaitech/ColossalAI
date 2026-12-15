@@ -108,7 +108,6 @@ class CloudRoboHybridParallelPlugin(HybridParallelPlugin):
 
 
 # The flat optimizer is deliberately kept local to this experiment.
-import copy
 import math
 from collections import deque
 from typing import Dict, Iterator, List, Optional, Tuple
@@ -116,24 +115,11 @@ from typing import Dict, Iterator, List, Optional, Tuple
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from torch import Tensor, inf
+from torch import Tensor
 
 from colossalai.accelerator import get_accelerator
 from colossalai.booster.plugin.hybrid_parallel_plugin import HybridParallelZeroOptimizer
-from colossalai.checkpoint_io.utils import calculate_tensor_size
-from colossalai.quantization.fp8 import all_gather_fp8
-from colossalai.zero.low_level.bookkeeping import TensorBucket
-from colossalai.zero.low_level.low_level_optim import (
-    _MASTER_PARAM_STATE_KEY,
-    LowLevelZeroOptimizer,
-    _OrderedPGQueue,
-    all_gather_into_flat_tensor_nd,
-    calculate_global_norm_from_list,
-    get_nd_rank,
-    get_nd_world_size,
-    release_param_grad,
-    set_all_gather_handle,
-)
+from colossalai.zero.low_level.low_level_optim import LowLevelZeroOptimizer, _OrderedPGQueue
 from examples.worldmodel.cloudrobo_wm.flat_param12 import (
     assign_balanced_rank_owners,
     build_ds_contiguous_partition_plan,
@@ -432,14 +418,13 @@ class CloudRoboFlatZeroMixin:
         self._flat_all_gather()
 
     def _drain_ordered_queue(self, queue: _OrderedPGQueue):
+        if not self._flat_param:
+            return super()._drain_ordered_queue(queue)
         while queue.cursor in queue.ready:
             queue.ready.remove(queue.cursor)
-            param, group_id = queue.items[queue.cursor]
+            param, _ = queue.items[queue.cursor]
             queue.pending_bytes -= param.numel() * param.element_size()
-            if self._flat_param:
-                self._flat_enqueue(param)
-            else:
-                self._add_to_single_bucket_store(param, group_id, queue.bucket_store)
+            self._flat_enqueue(param)
             queue.cursor += 1
 
     def _flat_enqueue(self, param):
@@ -522,25 +507,7 @@ class CloudRoboFlatZeroMixin:
         return super()._finish_ordered_gradients()
 
     def zero_grad(self, set_to_none=True):
-        """
-        Set parameter gradients to zero. If set_to_none = True, gradient
-        will be set to None to save memory.
-
-        :param set_to_none: Whether set the gradient to None. Default value is True.
-        :type set_to_none: bool
-        """
-        if self.mixed_precision_mixin is not None:
-            self.mixed_precision_mixin.pre_zero_grad()
-        for _, param_group in self._working_param_groups.items():
-            for param in param_group:
-                if set_to_none:
-                    param.grad = None
-                else:
-                    if param.grad is not None:
-                        param.grad.detach()
-                        param.grad.zero_()
-        self.zero_grad_stores()
-        self.zero_bucket_stores()
+        super().zero_grad(set_to_none=set_to_none)
         if self._flat_param:
             self._flat_grad = None
             self._flat_has_grad = False
@@ -560,154 +527,19 @@ class CloudRoboFlatZeroMixin:
                 self._flat_ds_bucket_idx = 0
 
     def step(self, closure=None):
-        if not self._flat_param and not self._ds_grad_clip:
-            return super().step(closure)
-        assert closure is None, "closure is not supported by step()"
-        if not self.require_grad_sync:
-            return
-
-        if self.mixed_precision_mixin is not None and self.mixed_precision_mixin.should_skip_step():
-            if self._verbose:
-                self._logger.info(f"Found overflow. Skip step")
-            self.zero_grad()
-            return
-
         if self._flat_param:
+            assert closure is None, "closure is not supported by step()"
+            if not self.require_grad_sync:
+                return
+            if self.mixed_precision_mixin is not None and self.mixed_precision_mixin.should_skip_step():
+                if self._verbose:
+                    self._logger.info("Found overflow. Skip step")
+                self.zero_grad()
+                return
             return self._flat_step()
-        self._ds_norm_tensors = []
-        # record all grads for unscale and clip
-        grad_partition_groups = []
-        norm_groups = []
-
-        # sometimes not all params are 'really' working
-        # for instance, when layer drop, the dropped layer has no grad
-        # and should not be updated
-        real_working_params = dict()
-        real_master_params = dict()
-        group_grads = [[] for _ in range(self.num_param_groups)]
-        group_grad_weights = [[] for _ in range(self.num_param_groups)]
-        grad_casts = []
-
-        for group_id in range(self.num_param_groups):
-            master_params = self._master_param_groups_of_current_rank[group_id]
-            working_params = self._working_param_groups[group_id]
-            real_working_params[group_id] = []
-            real_master_params[group_id] = []
-            for working_param, master_param in zip(working_params, master_params):
-                # if a working param requires grad and has no grad
-                # it is not 'really' working, e.g. the droped layer
-                # else the splited grad should be attached to the splited param
-                grad_store = self.pid_to_grad_store[id(working_param)]
-                grads = grad_store.get_partitioned_gradients_by_param_id(group_id, id(working_param))
-                grad_index = 0 if self._partition_grads else grad_store.local_rank
-                if len(grads) > 0:
-                    real_working_params[group_id].append(working_param)
-                    grad = grads[grad_index]
-                    # no need to copy fp32 grad if master_weights is False
-                    if self._master_weights:
-                        if (
-                            self._reuse_fp32_grad
-                            and grad.dtype == master_param.dtype
-                            and grad.device == master_param.device
-                            and grad.shape == master_param.shape
-                            and grad.is_contiguous()
-                        ):
-                            grad = grad.detach()
-                        else:
-                            master_grad = self._master_grad_buffer(master_param)
-                            grad_casts.append((master_grad, grad))
-                            grad = master_grad
-                    master_param.grad = grad
-                    grad_partition_groups.append(grad)
-                    group_grads[group_id].append(grad)
-                    # The weight is read from the working grad: that is the tensor the grad store can map back to
-                    # its parameter, while the master grad above is a fresh cast with no such entry.
-                    group_grad_weights[group_id].append(self._grad_norm_weight(grads[grad_index]))
-                    real_master_params[group_id].append(master_param)
-
-            # update the params in the optimizer
-            self.optim.param_groups[group_id]["params"] = real_master_params[group_id]
-
-        # All grad shards go to fp32 in one multi-tensor copy; the norm below then reads the master grads, which are
-        # already in the dtype it wants.
-        self._multi_tensor_copy([buffer for buffer, _ in grad_casts], [grad for _, grad in grad_casts])
-        for group_id in range(self.num_param_groups):
-            # One norm over the group's grads, so that experts and dense params are combined correctly.
-            norm_groups.append(self._compute_grad_norm(group_grads[group_id], weights=group_grad_weights[group_id]))
-
-        # unscale and clip grads
-        global_norm = calculate_global_norm_from_list(norm_list=norm_groups)
-        if (
-            self._ordered_config is not None
-            and self._ordered_config.raise_on_nonfinite
-            and not math.isfinite(global_norm)
-        ):
-            for group_id, master_params in self._master_param_groups_of_current_rank.items():
-                self.optim.param_groups[group_id]["params"] = master_params
-                release_param_grad(master_params)
-            self.zero_grad()
-            raise FloatingPointError("Nonfinite ordered ZeRO-2 gradient norm")
-        self._current_grad_norm = global_norm
-        self._unscale_and_clip_grads(grad_partition_groups, global_norm)
-
-        # update the parameters
-        self.optim.step()
-
-        # release the grad
-        grad_partition_groups = []
-        for group_id in range(self.num_param_groups):
-            release_param_grad(self._master_param_groups_of_current_rank[group_id])
-
-        self.pg_to_tensor_bucket = {
-            pg: TensorBucket(self._allgather_bucket_size or self.pg_to_bucket_store[pg].reduce_bucket_size)
-            for pg in self.pg_to_param_list
-        }
-
-        # update working partition updated by the current rank: the master shards go back to the working dtype in
-        # one multi-tensor copy, into buffers that are reused across steps
-        writeback = []
-        for group_id in range(self.num_param_groups):
-            for master_param, working_param in zip(
-                self.optim.param_groups[group_id]["params"], real_working_params[group_id]
-            ):
-                writeback.append((self._working_cast_buffer(master_param, working_param), master_param))
-        self._multi_tensor_copy([buffer for buffer, _ in writeback], [master_param for _, master_param in writeback])
-
-        for group_id in range(self.num_param_groups):
-            master_working_param = self.optim.param_groups[group_id]["params"]
-            for idx, master_param in enumerate(master_working_param):
-                working_param = real_working_params[group_id][idx]
-                param_to_gather = self._working_cast_buffer(master_param, working_param)
-                pg = self.param_to_pg[working_param]
-                padded_working_param = self._working_param_to_padded_working_param[working_param]
-                if self._overlap_allgather:
-                    # handle = dist.all_gather_into_tensor(padded_working_param, param_to_gather, pg, async_op=True)
-                    handle = all_gather_into_flat_tensor_nd(padded_working_param, param_to_gather, pg, async_op=True)
-                    set_all_gather_handle(working_param, handle)
-                else:
-                    if param_to_gather.numel() > self.pg_to_tensor_bucket[pg].max_size:
-                        if self._fp8_communication:
-                            # TODO: fit fp8 communication
-                            all_gather_fp8(
-                                list(padded_working_param.chunk(dist.get_world_size(pg))),
-                                param_to_gather,
-                                pg,
-                                fp8_format="e4m3",
-                            )
-                        else:
-                            # dist.all_gather_into_tensor(padded_working_param, param_to_gather, pg)
-                            all_gather_into_flat_tensor_nd(padded_working_param, param_to_gather, pg)
-                        continue
-                    try:
-                        self.pg_to_tensor_bucket[pg].add_to_bucket(param_to_gather, write_back_tensor=working_param)
-                    except RuntimeError:
-                        self.pg_to_tensor_bucket[pg].all_gather(pg, fp8_communication=self._fp8_communication)
-                        self.pg_to_tensor_bucket[pg].add_to_bucket(param_to_gather, write_back_tensor=working_param)
-            self.optim.param_groups[group_id]["params"] = self._master_param_groups_of_current_rank[group_id]
-        if not self._overlap_allgather:
-            for pg, tensor_bucket in self.pg_to_tensor_bucket.items():
-                if not tensor_bucket.is_empty():
-                    tensor_bucket.all_gather(pg, fp8_communication=self._fp8_communication)
+        if self._ds_grad_clip:
+            self._ds_norm_tensors = []
+        return super().step(closure)
 
     def _flat_step(self):
         if self._flat_ds_exact:
@@ -750,43 +582,13 @@ class CloudRoboFlatZeroMixin:
     def _compute_grad_norm(
         self, gradients: List[Tensor], norm_type: int = 2, weights: Optional[List[float]] = None
     ) -> float:
-        r"""
-        Compute the norm of the whole gradient, viewed as a single vector, for gradient clipping.
-
-        Each rank passes the gradient shards it owns, from all gradient stores. Their p-th power sum (or max for the
-        infinity norm) is reduced over the groups of ``_grad_norm_process_groups`` and the root is taken once, so
-        every element is counted once and all ranks get the same value. Copies of the same element held by several
-        ranks are weighted by ``weights`` (``_grad_norm_weight`` per shard when omitted). Every rank must call this,
-        even without gradients.
-
-        The shards are normed by one ``torch._foreach_norm`` call instead of a float64 cast and a norm kernel per
-        shard; a shard above ``_GRAD_NORM_CHUNK`` elements is cut into pieces, whose results are raised and summed in
-        float64. A non-fp32 shard (no fp32 master weights) keeps the per-shard path. The multi-tensor norm runs in
-        the shard's own dtype, so an fp32 shard can overflow to infinity or (when the whole gradient is tiny)
-        underflow to zero where the norm itself is representable; a later float64 cast cannot recover either. Those
-        chunks are recomputed before the p-th powers are summed: in float64 where the device has it, otherwise
-        max-scaled in the shard dtype, because torch_npu casts float64 back to float32 (and its float32 ``norm``
-        still returns inf for the same magnitudes).
-
-        The cross-rank scalar is float32, not float64: HCCL has no float64 all-reduce. To keep the float32 reduce
-        from overflowing, the local p-th powers are scaled by the global maximum chunk norm first, so every term is
-        at most one and the root can be taken after unscaling.
-
-        Args:
-            gradients (List[Tensor]): The gradient shards owned by this rank
-            norm_type (int, optional): type of the used p-norm, Can be ``'inf'`` for infinity norm. Defaults to 2.
-            weights (List[float], optional): How much each shard counts; ``_grad_norm_weight`` per shard when None.
-
-        Returns:
-            float: The total norm of the gradients
-        """
         norm_type = float(norm_type)
-        device = get_accelerator().get_current_device()
         if (
             self._ds_grad_clip
             and norm_type == 2
             and (self._master_weights or self._dtype in (torch.float32, torch.float64))
         ):
+            device = get_accelerator().get_current_device()
             if weights is None:
                 weights = [self._grad_norm_weight(grad) for grad in gradients]
             value, tensor = compute_ds_style_grad_norm(
@@ -795,122 +597,13 @@ class CloudRoboFlatZeroMixin:
             self._ds_norm_tensors.append(tensor)
             if value is not None:
                 return value
-        local_norms = None
-        local_weights = None
-        if norm_type == inf:
-            local = max((float(grad.data.abs().max()) for grad in gradients), default=0.0)
-            scale_tensor = torch.tensor([float(local)], dtype=torch.float32, device=device)
-        elif not gradients:
-            local = 0.0
-            scale_tensor = torch.zeros(1, dtype=torch.float32, device=device)
-        elif gradients[0].data.dtype not in (torch.float32, torch.float64):
-            if weights is None:
-                weights = [self._grad_norm_weight(grad) for grad in gradients]
-            norms = [LowLevelZeroOptimizer._shard_norm(grad.data, norm_type) for grad in gradients]
-            local_norms = torch.tensor(norms, dtype=torch.float64, device=device)
-            local_weights = torch.tensor(weights, dtype=torch.float64, device=device)
-            local = sum(weight * norm**norm_type for weight, norm in zip(weights, norms))
-            scale_tensor = torch.tensor([max(norms, default=0.0)], dtype=torch.float32, device=device)
-        else:
-            chunks = []
-            part_weights = []
-            for index, grad in enumerate(gradients):
-                data = grad.data
-                # A shard that fits in one chunk is passed as it is: building view and split objects for hundreds of
-                # shards costs more than the norm itself at this size.
-                if data.is_contiguous() and data.numel() > self._GRAD_NORM_CHUNK:
-                    pieces = list(data.view(-1).split(self._GRAD_NORM_CHUNK))
-                else:
-                    pieces = [data]
-                chunks.extend(pieces)
-                weight = weights[index] if weights is not None else self._grad_norm_weight(grad)
-                part_weights.extend([weight] * len(pieces))
-            parts = torch._foreach_norm(chunks, norm_type)
-            values = torch.stack(parts).double()
-            weights_tensor = None
-            if any(weight != 1.0 for weight in part_weights):
-                weights_tensor = torch.tensor(part_weights, dtype=torch.float64, device=values.device)
-
-            def _local_power_sum() -> float:
-                powers = values.pow(norm_type)
-                if weights_tensor is not None:
-                    powers = powers * weights_tensor
-                return float(powers.sum())
-
-            local = _local_power_sum()
-            if not math.isfinite(local) or local == 0.0:
-                # The norm above ran in the shard dtype: a large shard can overflow to inf, and a wholly tiny
-                # gradient can underflow to 0 (squared values of order 1e-45 for the 2-norm), neither of which the
-                # float64 cast recovers. Recompute the affected chunks with the max-scaled norm and redo the sum. A
-                # zero part next to normal-sized shards is left alone: its contribution is below float64 resolution
-                # of the total.
-                for index, value in enumerate(values.tolist()):
-                    if not math.isfinite(value) or (value == 0.0 and torch.count_nonzero(chunks[index]) > 0):
-                        values[index] = LowLevelZeroOptimizer._shard_norm(chunks[index].data, norm_type)
-                local = _local_power_sum()
-            local_norms = values
-            local_weights = weights_tensor
-            scale_tensor = (
-                values.max().to(torch.float32).reshape(1)
-                if values.numel()
-                else torch.zeros(1, dtype=torch.float32, device=device)
-            )
-
-        groups = self._grad_norm_process_groups()
-        if not groups:
-            if norm_type == inf:
-                return float(local)
-            if math.isfinite(local) and local > 0.0:
-                return float(local) ** (1.0 / norm_type)
-            # The unscaled p-th powers can overflow (or underflow) the shard dtype even though every shard norm is
-            # finite; fall back to the same max-scaled sum the collective uses.
-            scale = float(local_norms.max()) if local_norms is not None and local_norms.numel() else 0.0
-            if scale == 0.0:
-                return 0.0
-            if not math.isfinite(scale):
-                return scale
-            powers = (local_norms / scale).pow(norm_type)
-            if local_weights is not None:
-                powers = powers * local_weights
-            return scale * float(powers.sum()) ** (1.0 / norm_type)
-
-        scale_tensor = scale_tensor.to(device)
-        if norm_type == inf:
-            for group in groups:
-                dist.all_reduce(scale_tensor, op=dist.ReduceOp.MAX, group=group)
-            return float(scale_tensor.item())
-
-        # float32 collective: HCCL has no float64 all-reduce, so a float64 scalar would fail on Ascend. Reducing
-        # the p-th powers directly in float32 could overflow (a norm above ~1e19 squares past the float32 range),
-        # which would turn a finite global norm into inf and clip every gradient to zero. Scaling by the global
-        # maximum chunk norm first bounds every term by one, so the sum is safe; the root is taken after unscaling.
-        scale_tensor = scale_tensor.clamp(max=float(torch.finfo(torch.float32).max))
-        for group in groups:
-            dist.all_reduce(scale_tensor, op=dist.ReduceOp.MAX, group=group)
-        global_scale = float(scale_tensor.item())
-        if not math.isfinite(global_scale):
-            return global_scale
-        if global_scale == 0.0:
-            return 0.0
-        if local_norms is None:
-            scaled_local = 0.0
-        else:
-            powers = (local_norms / global_scale).pow(norm_type)
-            if local_weights is not None:
-                powers = powers * local_weights
-            scaled_local = float(powers.sum())
-        total = torch.tensor([scaled_local], dtype=torch.float32, device=device)
-        for group in groups:
-            dist.all_reduce(total, op=dist.ReduceOp.SUM, group=group)
-        return global_scale * float(total.item()) ** (1.0 / norm_type)
+        return super()._compute_grad_norm(gradients, norm_type, weights)
 
     def _unscale_and_clip_grads(self, grad_groups_flat, total_norm):
-        # compute combined scale factor for this group
-        div_scale = 1.0
-        if self.mixed_precision_mixin is not None:
-            div_scale = self.mixed_precision_mixin.get_grad_div_scale()
-
         if self._ds_grad_clip and self._clip_grad_norm > 0.0 and math.isfinite(total_norm):
+            div_scale = (
+                self.mixed_precision_mixin.get_grad_div_scale() if self.mixed_precision_mixin is not None else 1.0
+            )
             tensors = self._ds_norm_tensors
             limit = torch.finfo(torch.float32)
             factor = max(((total_norm / div_scale) + 1e-6) / self._clip_grad_norm, 1.0) * div_scale
@@ -930,120 +623,19 @@ class CloudRoboFlatZeroMixin:
                 norm = float(total_norm)
             clip_grads_ds_style(grad_groups_flat, norm, self._clip_grad_norm, div_scale)
             return
-        if self._clip_grad_norm > 0.0:
-            # norm is in fact norm*scale
-            clip = ((total_norm / div_scale) + 1e-6) / self._clip_grad_norm
-            if clip > 1:
-                div_scale = clip * div_scale
-
-        if not grad_groups_flat:
-            return
-        scale = 1.0 / div_scale
-        # A per-tensor loop issues one launch per shard (hundreds per step under ZeRO-2);
-        # the foreach form folds them into a single multi-tensor kernel. The math is unchanged.
-        if len(grad_groups_flat) == 1:
-            grad_groups_flat[0].data.mul_(scale)
-            return
-        same_placement = all(
-            grad.dtype == grad_groups_flat[0].dtype and grad.device == grad_groups_flat[0].device
-            for grad in grad_groups_flat
-        )
-        if same_placement:
-            try:
-                torch._foreach_mul_([grad.data for grad in grad_groups_flat], scale)
-                return
-            except (RuntimeError, NotImplementedError, TypeError):
-                # Dispatch fails before any kernel runs, so no tensor is half-scaled; the loop below covers
-                # backends without a foreach kernel.
-                pass
-        for grad in grad_groups_flat:
-            grad.data.mul_(scale)
+        return super()._unscale_and_clip_grads(grad_groups_flat, total_norm)
 
     def state_dict(
         self, pinned_state_dicts: Optional[Dict[str, Dict[str, torch.Tensor]]] = None, only_on_master: bool = False
     ) -> Dict:
-        """Return PyTorch-style optimizer state, including FP32 masters for exact resume.
-
-        Master tensors are stored under a private key inside each parameter state.
-        ``load_state_dict`` removes this metadata before passing states to the optimizer.
-
-        Returns:
-            Dict: the pytorch form state_dict
-        """
         if self._flat_param:
             raise NotImplementedError("flat_param optimizer checkpointing is not supported")
-        zero_state = dict()
-        device = get_accelerator().get_current_device()
-        for param_group in self.optim.param_groups:
-            for param in param_group["params"]:
-                if param not in self.optim.state and not self._master_weights:
-                    continue
-                state = dict(self.optim.state.get(param, {}))
-                if self._master_weights:
-                    # FP16/BF16 working weights cannot reconstruct sub-precision master updates.
-                    state[_MASTER_PARAM_STATE_KEY] = param.detach()
-                working_param = self.master_to_working_param[id(param)]
-                pg = self.param_to_pg[working_param]
-                if not only_on_master or get_nd_rank(pg) == 0:
-                    zero_state[param] = copy.deepcopy(state)
-                else:
-                    zero_state[param] = {}
-
-                if pinned_state_dicts is not None and param not in pinned_state_dicts:
-                    pinned_state_dicts[param] = {}
-
-                for k, v in state.items():
-                    if isinstance(v, torch.Tensor) and k != "step":
-                        gathered_tensor = torch.empty(v.numel() * get_nd_world_size(pg), device=device, dtype=v.dtype)
-                        all_gather_into_flat_tensor_nd(gathered_tensor, v.to(device).flatten(), pg)
-                        param_state = gathered_tensor[: working_param.numel()].reshape_as(working_param)
-                        if not only_on_master or get_nd_rank(pg) == 0:
-                            if pinned_state_dicts is not None and k not in pinned_state_dicts[param]:
-                                pinned_state_dicts[param][k] = torch.empty_like(
-                                    param_state, pin_memory=True, device="cpu"
-                                )
-                            if pinned_state_dicts is not None:
-                                pinned_state_dicts[param][k].copy_(param_state)
-                                zero_state[param][k] = pinned_state_dicts[param][k]
-                            else:
-                                zero_state[param][k] = param_state.cpu()
-
-        states_dict = self._pack_state(zero_state)
-
-        return states_dict
+        return super().state_dict(pinned_state_dicts=pinned_state_dicts, only_on_master=only_on_master)
 
     def load_state_dict(self, state_dict: Dict):
-        """Load state dict, requires the state_dict be the pytorch form
-
-        Args:
-            state_dict (dict): A pytorch form state_dict
-        """
         if self._flat_param:
             raise NotImplementedError("flat_param optimizer checkpointing is not supported")
-        zero_state_dict = copy.deepcopy(state_dict)
-        idx2master = {}
-        cnt = 0
-        for param_group in self.optim.param_groups:
-            for param in param_group["params"]:
-                idx2master[cnt] = param
-                cnt += 1
-        for param_idx, state in zero_state_dict["state"].items():
-            pg = self.param_to_pg[self.master_to_working_param[id(idx2master[param_idx])]]
-            world_size = get_nd_world_size(pg)
-            rank = get_nd_rank(pg)
-            for k, v in state.items():
-                if isinstance(v, torch.Tensor) and k != "step":
-                    padding_size = (world_size - v.numel() % world_size) % world_size
-                    with torch.no_grad():
-                        v = v.flatten()
-                        if padding_size > 0:
-                            v = torch.nn.functional.pad(v, [0, padding_size])
-                        v_list = v.split(v.numel() // world_size)
-                        zero_state_dict["state"][param_idx][k] = v_list[rank].detach().clone()
-
-            self.load_master_param_from_state(idx2master[param_idx], state)
-
-        self.optim.load_state_dict(zero_state_dict)
+        return super().load_state_dict(state_dict)
 
     def state_dict_shard(
         self,
@@ -1051,73 +643,11 @@ class CloudRoboFlatZeroMixin:
         pinned_state_dicts: Optional[Dict[str, Dict[str, torch.Tensor]]] = None,
         only_on_master: bool = False,
     ) -> Iterator[Tuple[Dict, int]]:
-        """Returns dictionaries containing a whole state of the module one by one. The max size of dictionary shard is specified by ``max_shard_size``.
-           Only include the 'state' in state_dict.
-
-        Args:
-            max_shard_size (int, optional): max size of state shard (in MB). Defaults to 1024.
-
-        Yields:
-            Iterator[OrderedDict]: A generator of state dict shard
-        """
         if self._flat_param:
             raise NotImplementedError("flat_param optimizer checkpointing is not supported")
-        ret_block = dict()
-        ret_block_size = 0
-
-        device = get_accelerator().get_current_device()
-        local_states = self.optim.state_dict()["state"]
-
-        master2idx = {}
-        cnt = 0
-        for param_group in self.optim.param_groups:
-            for param in param_group["params"]:
-                master2idx[param] = cnt
-                cnt += 1
-
-        for param_group in self.optim.param_groups:
-            for master_param in param_group["params"]:
-                param_idx = master2idx[master_param]
-                states = dict(local_states.get(param_idx, {}))
-                if self._master_weights:
-                    states[_MASTER_PARAM_STATE_KEY] = master_param.detach()
-
-                current_block_size = 0
-                if pinned_state_dicts is not None and param_idx not in pinned_state_dicts:
-                    pinned_state_dicts[param_idx] = {}
-                working_param = self.master_to_working_param[id(master_param)]
-                pg = self.param_to_pg[working_param]
-                if not only_on_master or get_nd_rank(pg) == 0:
-                    current_block = copy.deepcopy(states)
-                else:
-                    current_block = {}
-
-                for k, v in states.items():
-                    if isinstance(v, torch.Tensor) and k != "step":
-                        state_tensor = torch.empty(v.numel() * get_nd_world_size(pg), device=device, dtype=v.dtype)
-                        all_gather_into_flat_tensor_nd(state_tensor, v.to(device).flatten(), pg)
-                        state_tensor = state_tensor[: working_param.numel()].reshape_as(working_param)
-                        if not only_on_master or get_nd_rank(pg) == 0:
-                            if pinned_state_dicts is not None and k not in pinned_state_dicts[param_idx]:
-                                pinned_state_dicts[param_idx][k] = torch.empty_like(
-                                    state_tensor, pin_memory=True, device="cpu"
-                                )
-                            if pinned_state_dicts is not None:
-                                pinned_state_dicts[param_idx][k].copy_(state_tensor)
-                                current_block[k] = pinned_state_dicts[param_idx][k]
-                            else:
-                                current_block[k] = state_tensor.cpu()
-                        current_block_size += calculate_tensor_size(state_tensor)
-
-                if ret_block_size + current_block_size > max_shard_size and len(ret_block) > 0:
-                    yield ret_block, ret_block_size
-                    ret_block = dict()
-                    ret_block_size = 0
-
-                ret_block[param_idx] = current_block
-                ret_block_size += current_block_size
-
-        yield ret_block, ret_block_size
+        return super().state_dict_shard(
+            max_shard_size=max_shard_size, pinned_state_dicts=pinned_state_dicts, only_on_master=only_on_master
+        )
 
     def update_master_params(self, model: nn.Module) -> None:
         """Update master params from working params
@@ -1145,18 +675,7 @@ class CloudRoboFlatZeroMixin:
                             param.data = view
                 self._flat_master.copy_(self._flat_working[self._flat_rank, : self._flat_master.numel()])
             return
-        for p in model.parameters():
-            p_id = id(p)
-            if p_id in self.working_to_master_param:
-                pg = self.param_to_pg[p]
-                world_size = get_nd_world_size(pg)
-                rank = get_nd_rank(pg)
-                master_param = self.working_to_master_param[p_id]
-                padding_size = self.get_param_padding_size(p)
-                working_param = p.data.view(-1)
-                if padding_size > 0:
-                    working_param = torch.nn.functional.pad(working_param, [0, padding_size])
-                master_param.copy_(working_param.chunk(world_size)[rank])
+        return super().update_master_params(model)
 
     def get_param_grad(self, working_param: nn.Parameter) -> Tensor:
         if self._flat_ds_exact:
@@ -1180,16 +699,7 @@ class CloudRoboFlatZeroMixin:
                 grad.copy_(self._flat_grad[start:end].view_as(working_param))
             dist.broadcast(grad, src=dist.get_global_rank(self._flat_pg, owner), group=self._flat_pg)
             return grad
-        grad_store = self.pid_to_grad_store[id(working_param)]
-        grad = grad_store.get_working_grad_by_param_id(id(working_param))
-        if grad is None:
-            return None
-        grad_flat = grad.flatten()
-        output_grad = torch.empty(
-            grad_flat.numel() * grad_store.world_size, device=grad_flat.device, dtype=grad_flat.dtype
-        )
-        all_gather_into_flat_tensor_nd(output_grad, grad_flat, grad_store.torch_pg)
-        return output_grad.view(-1)[: working_param.numel()].view_as(working_param)
+        return super().get_param_grad(working_param)
 
     def get_working_grads_by_group_id(self, group_id: int) -> List[Tensor]:
         if self._flat_ds_exact:
@@ -1207,10 +717,7 @@ class CloudRoboFlatZeroMixin:
                 for p in self._flat_plan.rank_params[self._flat_rank]
                 for start, end in [self._flat_plan.rank_spans[self._flat_rank][id(p)]]
             ]
-        working_grads = []
-        for grad_store in self.pg_to_grad_store.values():
-            working_grads.extend(grad_store.get_working_grads_by_group_id(group_id))
-        return working_grads
+        return super().get_working_grads_by_group_id(group_id)
 
     def get_param_id_for_grad(self, grad: Tensor) -> int:
         if self._flat_ds_exact:
@@ -1229,14 +736,7 @@ class CloudRoboFlatZeroMixin:
                 if grad.data_ptr() == self._flat_grad[start:end].data_ptr() and grad.numel() == p.numel():
                     return id(p)
             return None
-        param_id = None
-        for grad_store in self.pg_to_grad_store.values():
-            id_maybe_none = grad_store.get_param_id_for_grad(grad)
-            if id_maybe_none is not None:
-                if param_id is not None:
-                    raise ValueError("The grad mapping is not unique")
-                param_id = id_maybe_none
-        return param_id
+        return super().get_param_id_for_grad(grad)
 
     def get_working_grad_by_param_id(self, param_id: int) -> Tensor:
         if self._flat_ds_exact:
@@ -1253,15 +753,13 @@ class CloudRoboFlatZeroMixin:
             start, end = self._flat_plan.rank_spans[self._flat_rank][param_id]
             param = next(p for p in self._flat_plan.rank_params[self._flat_rank] if id(p) == param_id)
             return self._flat_grad[start:end].view_as(param)
-        grad_store = self.pid_to_grad_store[param_id]
-        return grad_store.get_working_grad_by_param_id(param_id)
+        return super().get_working_grad_by_param_id(param_id)
 
     def get_partitioned_gradients_by_param_id(self, group_id: int, param_id: int) -> List:
         if self._flat_param:
             grad = self.get_working_grad_by_param_id(param_id) if group_id == 0 else None
             return [] if grad is None else [grad]
-        grad_store = self.pid_to_grad_store[param_id]
-        return grad_store.get_partitioned_gradients_by_param_id(group_id, param_id)
+        return super().get_partitioned_gradients_by_param_id(group_id, param_id)
 
 
 class CloudRoboLowLevelZeroOptimizer(CloudRoboFlatZeroMixin, LowLevelZeroOptimizer):
