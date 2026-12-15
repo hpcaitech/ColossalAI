@@ -55,7 +55,20 @@ def test_a_pad_as_wide_as_the_side_replicates_the_edge_like_the_host_path():
 def test_the_mode_choice_is_joint_across_both_dimensions():
     """One dimension needing replication puts both on it, which is what the host path does."""
     video = torch.randint(0, 256, (3, 1, 100, 100), dtype=torch.uint8)
-    for pad_h, pad_w in ((0, 100), (100, 0), (99, 100), (100, 99), (99, 99)):
+    # At the side and beyond it, in both dimensions and in each one alone. Reflection tops out at side - 1,
+    # so everything from `pad == side` upwards has to come from the replication branch.
+    for pad_h, pad_w in (
+        (0, 100),
+        (100, 0),
+        (99, 100),
+        (100, 99),
+        (99, 99),
+        (0, 150),
+        (150, 0),
+        (150, 150),
+        (99, 250),
+        (250, 99),
+    ):
         expected, _ = host_reference(video, 100 + pad_h, 100 + pad_w)
         actual = pad_normalize_torch(video, pad_h, pad_w, torch.float32)
         assert tuple(actual.shape[-2:]) == (100 + pad_h, 100 + pad_w), (pad_h, pad_w)
