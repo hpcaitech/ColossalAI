@@ -16,15 +16,86 @@ run below, and the tests under `tests/` run on CPU.
 
 ### Install
 
-1. ColossalAI in the accelerator's supported PyTorch environment (`torch_npu` on Ascend).
-2. This directory's [requirements.txt](requirements.txt) -- the value-transforming dependencies are pinned
-   exactly, diffusers 0.40.0 and PyAV 18.1.0 among them, because a version skew on this path does not announce
-   itself. See the comments in that file for which pins are load-bearing and why.
-3. The packages [vendor/README.md](vendor/README.md) installs by hand rather than by resolution, `lerobot`
-   among them. Resolving `lerobot`'s own closure would pull diffusers and PyAV back down over the pins above,
-   so that file lists each one with the version it is pinned to and why.
+To reproduce the environment the published training ran in, rather than to assemble a working one, start from
+the Ascend base image **by digest** and install
+[requirements-training-env.txt](requirements-training-env.txt):
 
-The repository pins the same diffusers 0.40.0, so installing this directory reports no conflict.
+```bash
+docker run -it --privileged --network host --shm-size 32g \
+    -v /your/work:/work \
+    -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+    -v /usr/local/dcmi:/usr/local/dcmi:ro \
+    -v /usr/local/sbin/npu-smi:/usr/local/bin/npu-smi:ro \
+    -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
+    m.daocloud.io/docker.io/ascendai/torch-npu@sha256:b0ebb6df588886dfd9cebd175d45681408fe03bd260bc0ee8c334f0fb578a004 \
+    bash
+# inside the container, and not through a login shell -- see below
+python3.12 -m venv --system-site-packages /work/cai-npu
+. /work/cai-npu/bin/activate
+pip install -r /work/ColossalAI/examples/worldmodel/cosmos3/requirements-training-env.txt
+pip install loguru        # needed by this tree, not by the run the file above froze; see below
+pip install --no-deps -e /work/ColossalAI
+```
+
+The four read-only mounts are not optional. The image does not ship the driver, and `torch` auto-loads
+`torch_npu` on import, so without them the first `import torch` raises
+`Failed to load the backend extension: torch_npu` -- before anything about this example is reached. Mounting
+them grants access; it does not occupy a card. `--privileged` is required for the same reason: `dcmi`
+initialisation fails without it and reports a device as in use even when every card is free.
+
+Run commands with `bash -c`, not `bash -lc`: the image's `/etc/profile` rewrites `LD_LIBRARY_PATH` and drops
+the driver directory, so a login shell breaks the same import the mounts above fix.
+
+The digest matters more than the tag: `2.13.0rc1-cann9.1.0-910b-openeuler24.03-py3.12` can be re-pushed, and
+torch and torch_npu come from the image rather than from an index, so a moved tag silently changes the two
+packages nothing else pins. The digest above is the one that image was pulled through -- a mirror of Docker
+Hub, because these hosts cannot reach `registry-1.docker.io`. That digest was checked against Docker Hub on
+2026-12-16 from a host that can reach it: `registry-1.docker.io` returns the same
+`docker-content-digest` for the tag, so pulling `ascendai/torch-npu@sha256:b0ebb6df...` directly gives the same
+image and either registry can be used. `--system-site-packages` is required -- the CANN toolchain lives in the image's
+own interpreter, and 34 of the environment's packages are installed from `file:///` paths by that installer
+and cannot be fetched from any index. Those 34, and the 27 the image already carries that the recipe relies
+on, are listed in
+[requirements-training-env-image.txt](requirements-training-env-image.txt)
+together with the `pip freeze` commands that regenerate them, so the whole environment can be checked against
+the recorded run and not just the part this directory installs.
+
+`requirements-training-env.txt` is `pip freeze` from the run's own virtual environment minus what the image
+provides: 72 pinned packages, and the file says which two it upgrades over the image. Read it rather than
+[requirements.txt](requirements.txt) when the question is "what did the published numbers run on".
+`requirements.txt` states the intended pins for this example and two of them did not take effect in that
+environment -- numpy is satisfied by the image at 2.5.1 and pillow was installed at 13.0.0. Neither difference
+has been measured.
+
+`loguru` is the one package this tree needs that the frozen environment does not have, and the reason is worth
+knowing: that run built its prompts with a reimplementation of upstream's formatter, which imports nothing. The
+reimplementation had drifted -- it emitted a JSON shell where upstream returns an empty caption, for 21.3 % of
+the frames in the success split -- so this tree calls the vendored formatter instead, and that reaches
+`cosmos_framework.utils.log`. Without `loguru`, 25 of the tests under `tests/` fail or error; with it, 351 pass
+and 3 skip. The version resolved and tested here is `loguru==0.8.0`; it is left unpinned above because nothing
+in this tree depends on its version. So "the environment the numbers were measured in" and "an environment that
+runs this tree" differ by exactly this one package, and the difference is the fix, not an omission.
+
+One package in the published environment cannot be installed from an index: `tilelang`, which
+`--vae-norm-kernel` imports. That run used a locally built wheel,
+`tilelang-0.1.4+ubuntu.24.3.cann910-cp312-cp312-linux_aarch64.whl`
+(`sha256:6545d48550959eef4208c934d09c5a529ce720ff8a8bcd3e0f9e5a7687138922`), built against this CANN. PyPI
+carries `tilelang` only from 0.1.6.post2 upward and not for this platform, so the versions there are not that
+build. Everything else in the recipe reproduces without it; run with `--no-vae-norm-kernel` until you have a
+wheel, and the fused channel-first RMSNorm is the only thing you lose (it is bit-identical to the path that
+replaces it, so the numbers do not move).
+
+The published run used `--dataset example`, so `lerobot`, `torchcodec` and `datasets` are **not** in its
+environment and are not installed here -- they are reached only through the vendored upstream reader, which
+`--dataset upstream` selects. (`loguru` is the exception and is installed above: the ordinary action-prompt path
+reaches the vendored formatter's logging module too, not only `--dataset upstream`.) Install those three only if
+you want that path, with the `--no-deps` rule
+[vendor/README.md](vendor/README.md) explains: resolving `lerobot`'s own closure pulls diffusers and PyAV back
+down over the versions above.
+
+On a machine that is not this one -- CUDA, or an Ascend host with a different CANN -- install ColossalAI in
+that accelerator's supported PyTorch environment and then this directory's
+[requirements.txt](requirements.txt) instead. That path is not pinned to the published run.
 
 ### What has to be on disk
 

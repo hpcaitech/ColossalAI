@@ -133,9 +133,17 @@ packages below were installed individually instead:
 | package | version | why |
 | --- | --- | --- |
 | `lerobot` | 0.4.4 | `LeRobotDataset`, the base of upstream's reader. Installed with `--no-deps`; 0.4.4 is the version upstream builds against |
-| `torchcodec` | 0.14.0+cpu | upstream decodes video with it (`cosmos3_action_lerobot.py:135-138` raises if it is absent) |
+| `torchcodec` | 0.14.0+cpu | upstream decodes video with it (`cosmos3_action_lerobot.py:135-138` raises if it is absent); the `+cpu` build comes from PyTorch's index, see below |
 | `datasets` | 4.8.5 | required by `lerobot`; pinned to the version `lerobot` 0.4.4 was built against rather than the newest |
 | `loguru` | latest | required by `cosmos_framework.utils.log` |
+
+`torchcodec` is the one package above that PyPI does not carry at this version: the `+cpu` builds live on
+PyTorch's own index, so install it with `--extra-index-url https://download.pytorch.org/whl/cpu`, the same
+index `torchvision` comes from. The wheel for this platform is
+`torchcodec-0.14.0+cpu-cp312-cp312-manylinux_2_28_aarch64.whl`
+(`sha256:1d7c0cae0baf2447bffcbe0cfababad70dffc090b29cda782fd6f3d04db6cb75`), confirmed present on that index
+on 2026-12-16; it has not been installed from there and run here, because the published run did not use this
+path.
 
 `torchcodec` loads FFmpeg by SONAME and finds no system FFmpeg in this image. It ships a variant for
 FFmpeg 8 (`libtorchcodec_core8.so`, needing `libavutil.so.60`), which is the version PyAV already bundles
