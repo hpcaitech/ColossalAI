@@ -701,3 +701,107 @@ def test_count_on_device_avoids_math_sdpa_double_count_and_counts_moe_backends()
         moe_flops, moe_unseen = count_on_device(run_moe, {})
         assert moe_unseen == 0
         assert abs((moe_flops / input_ids.numel() - formula) / formula) < ROTARY_SHARE * 10
+
+
+def test_count_on_device_does_not_double_recompute_checkpointed_moe():
+    # Non-reentrant checkpointing on a MoE model under Math SDPA must recompute each layer once (not twice)
+    # and match the gradients of an uncounted backward pass.
+    torch.manual_seed(0)
+    ref_model = tiny_qwen3_moe(experts_implementation="eager")
+    enable_checkpointing(ref_model, True)
+    ref_model.train()
+    input_ids = torch.randint(256, (2, 16))
+    with sdpa_kernel(SDPBackend.MATH):
+        ref_model(input_ids=input_ids, labels=input_ids).loss.backward()
+    ref_grads = [p.grad.detach().clone() for p in ref_model.parameters() if p.grad is not None]
+
+    torch.manual_seed(0)
+    model = tiny_qwen3_moe(experts_implementation="eager")
+    enable_checkpointing(model, True)
+    model.train()
+    formula = moe_decoder_flops_per_token(model, 16)
+    forward_calls = [0] * len(model.model.layers)
+    handles = [
+        layer.register_forward_pre_hook(lambda _m, _inp, i=idx: forward_calls.__setitem__(i, forward_calls[i] + 1))
+        for idx, layer in enumerate(model.model.layers)
+    ]
+
+    def run_gc_moe():
+        with sdpa_kernel(SDPBackend.MATH):
+            model(input_ids=input_ids, labels=input_ids).loss.backward()
+
+    try:
+        gc_flops, gc_unseen = count_on_device(run_gc_moe, {})
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    assert gc_unseen == 0
+    assert forward_calls == [2] * len(model.model.layers)
+    assert gc_flops / input_ids.numel() > formula
+    got_grads = [p.grad.detach().clone() for p in model.parameters() if p.grad is not None]
+    assert len(got_grads) == len(ref_grads)
+    for got, ref in zip(got_grads, ref_grads):
+        assert torch.allclose(got, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_count_on_device_preserves_colo_parameter_hooks_under_checkpoint():
+    from torch.utils.checkpoint import checkpoint
+
+    from colossalai.tensor.colo_parameter import ColoParameter
+    from colossalai.tensor.param_op_hook import ColoParamOpHook, ColoParamOpHookManager
+
+    # Simulate Gemini sharding releasing parameter storage to size 0 after forward: non-reentrant checkpoint
+    # recomputation during count_on_device must still execute with ColoParameter hooks enabled (never inside
+    # ColoTensor.__torch_function__'s DisableTorchFunction around a nested torch.autograd.grad).
+    class _ReleasingHook(ColoParamOpHook):
+        def __init__(self, payloads):
+            self.payloads = payloads
+            self.pre_fwd = 0
+
+        def _restore(self, params):
+            for param in params:
+                param.data = self.payloads[id(param)].clone()
+
+        def _release(self, params):
+            for param in params:
+                param.data = torch.empty(0, dtype=param.dtype, device=param.device)
+
+        def pre_forward(self, params):
+            self.pre_fwd += 1
+            self._restore(params)
+
+        def post_forward(self, params):
+            self._release(params)
+
+        def pre_backward(self, params):
+            self._restore(params)
+
+        def post_backward(self, params):
+            pass
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 8, 8, requires_grad=True)
+    wq = ColoParameter(torch.randn(8, 8), requires_grad=True)
+    w_mlp = ColoParameter(torch.randn(8, 8), requires_grad=True)
+    payloads = {id(wq): wq.data.clone(), id(w_mlp): w_mlp.data.clone()}
+    hook = _ReleasingHook(payloads)
+    block_calls = 0
+
+    def block(inp):
+        nonlocal block_calls
+        block_calls += 1
+        q = (inp @ wq).view(2, 2, 8, 4)
+        attn = torch.nn.functional.scaled_dot_product_attention(q, q, q, is_causal=True)
+        return attn.reshape(2, 8, 8) @ w_mlp
+
+    def run_sharded_block():
+        with ColoParamOpHookManager.use_hooks(hook), sdpa_kernel(SDPBackend.MATH):
+            out = checkpoint(block, x, use_reentrant=False)
+            out.pow(2).sum().backward()
+
+    block_flops, block_unseen = count_on_device(run_sharded_block, {})
+    assert block_unseen == 0 and block_flops > 0
+    assert block_calls == 2
+    assert hook.pre_fwd >= 4
+    assert x.grad is not None and wq.grad is not None and w_mlp.grad is not None
