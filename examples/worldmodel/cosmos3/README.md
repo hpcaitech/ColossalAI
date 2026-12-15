@@ -108,45 +108,13 @@ AOT uses private runner/rank/process package paths, negative-caches compile/gate
 
 Historical speed figures measured before the alignment fixes or with the old loose AOT gate do not establish the speed or correctness of this version. No new GPU/NPU performance claim is made here.
 
-## Monitoring
+## What a run writes
 
-`train_sft.py` writes per-rank JSONL metrics, a run manifest, and (on rank 0) one aggregated record per log step. The optional [`cosmos3_monitor`](../cosmos3_monitor/README.md) package turns a directory of those run folders into a dashboard with live charts, the full launch/config record, node × card topology, a checkpoint ledger, dashboard-only alerts, and stop/resume buttons.
+`train_sft.py` writes per-rank JSONL metrics, a run manifest, and (on rank 0) one aggregated record per log step, all under `<out>/metrics/`. On the way out each rank writes a terminal record there as well, with the final phase and whether the run completed, stopped or failed; that file is how a reader tells a failure from a run that silently disappeared, so it is written even when the shutdown itself raises.
 
-Enable the lightweight hooks explicitly when you want the extra files:
+`--no-aggregate-metrics` turns off the rank-0 aggregation for a benchmark that must be free of it. `--run-name` and `--log-path` are recorded in the manifest and change nothing else.
 
-```bash
-bash examples/worldmodel/cosmos3/scripts/train_with_monitor.sh \
-    --run-dir /path/to/run --interval 5 -- \
-    python -m torch.distributed.run --nproc_per_node=8 train_sft.py \
-        --data /path/to/Cosmos3-DROID --checkpoint /path/to/Cosmos3-Edge \
-        --out /path/to/run --log-path /path/to/train.log
-```
-
-Then serve the dashboard from the node or a workstation:
-
-```bash
-python -m examples.worldmodel.cosmos3_monitor serve --roots /path/to/runs --port 18790
-```
-
-When every node keeps `--out` on its own local disk, rank 0 can read only its own rank files. Start the
-dashboard on a host that can SSH to all nodes and mirror them instead:
-
-```bash
-python -m examples.worldmodel.cosmos3_monitor mirror \
-    --cache-root ~/.cache/cosmos3_monitor/mirror \
-    --nodes node1,node5,node6,node7,node8,node9 \
-    --run-id <run> --out <out> --metrics-dir <out>/metrics \
-    --agent-path <shared-path>/remote_agent.py \
-    --remote-prefix 'docker exec <container-name>' --interval 5
-python -m examples.worldmodel.cosmos3_monitor serve --roots ~/.cache/cosmos3_monitor/mirror --port 18790
-```
-
-The mirror merges every node's rank, heartbeat, terminal and system files; the dashboard then reports all 48
-ranks, per-node coverage and a node with no heartbeat. See the monitor README for the full option list.
-
-The hooks do not add work on non-log steps, except the stop agreement described next. Use `--no-heartbeat`, `--no-checkpoint-ledger` and `--no-aggregate-metrics` for a benchmark that must be free of them, and `COSMOS3_MONITOR_COLLECT=0` to skip the per-node system collector.
-
-`--graceful-stop` (default on) lets the dashboard stop the run after its current step and resume it later. A watcher thread reads `<out>/control/request.json`; when the loop agrees, it writes one more generation for exactly that step and exits as `stopped` (not `failed`), so `--resume` continues from there. The agreement is one four-byte all-reduce per step — the only per-step collective this entry adds — because every rank must leave on the same iteration. `--no-graceful-stop` removes it and the dashboard then reports the run as not stoppable; `--stop-poll-every N` trades a later stop for fewer collectives and `--control-poll-seconds` tunes the watcher. To resume from the dashboard, start the server with `--launch-template` (see the monitor README); otherwise it shows the exact `--resume` argument to add by hand.
+`--graceful-stop` (default on) stops the run after its current step so it can be resumed later. Write `{"action": "stop", "request_id": "<anything>"}` to `<out>/control/request.json`; a watcher thread reads it, and when the loop agrees it writes one more generation for exactly that step and exits as `stopped` (not `failed`), so `--resume` continues from there. The agreement is one four-byte all-reduce per step — the only per-step collective this entry adds — because every rank must leave on the same iteration. `--no-graceful-stop` removes it; `--stop-poll-every N` trades a later stop for fewer collectives and `--control-poll-seconds` tunes the watcher.
 
 ## Validation
 
