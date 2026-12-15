@@ -3,7 +3,7 @@
 The cluster has no CPU or memory pinning by default: every rank and every dataloader worker runs with
 ``Cpus_allowed_list: 0-191``, so decoded frames, augmentation temporaries and packed tensors are first-touched on
 whichever socket happened to be free.  ``numa_maps`` of a single rank shows its 16 GiB spread over 2-5 domains.
-Two machines in the six-node set (node5, node9) expose 4 NUMA domains instead of 8, and their ranks are exactly the
+Some machines in a multi-node cluster expose 4 NUMA domains instead of 8, and their ranks are exactly the
 ones that arrive late at the end-of-backward collective, so the whole world waits for them.
 
 The map is a semicolon-separated cpuset per *device index* (the order ``npu-smi`` lists them, which is also the order
@@ -18,8 +18,8 @@ Usage (from a node, with the container's environment)::
     COSMOS3_NUMA_PIN=$(python -m examples.worldmodel.cosmos3.numa_affinity --print-map)
 
 or export ``COSMOS3_NUMA_PIN=auto`` on every node, and each rank derives its own node's map in-process.  ``auto``
-is the safe form for a heterogeneous job: node5 and node9 expose 4 domains, so a map exported job-wide from an
-8-domain node pins their ranks to a socket that is not their NPU's.  A failed derivation (no ``npu-smi``, timeout,
+is the safe form for a heterogeneous job: some nodes expose 4 domains while others expose 8, so a map exported job-wide
+from an 8-domain node pins ranks on 4-domain nodes to a socket that is not their NPU's.  A failed derivation (no ``npu-smi``, timeout,
 unreadable sysfs) is a no-op with a note, because pinning is an optimization and must not fail training.
 
 When the variable is unset nothing happens, which keeps every existing recipe and benchmark bit-for-bit unchanged.

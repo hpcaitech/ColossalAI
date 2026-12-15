@@ -54,7 +54,7 @@ from examples.worldmodel.cosmos3.runtime import VisitRandomness, split_visit_ind
 #
 # Verified working on the 910B2 nodes against torch 2.13.0+cpu / torch_npu 2.13.0rc1 with torchvision 0.28.0+cpu:
 # `_augment` on the 99x3x360x640 window costs 226-487 ms of CPU (the spread is ColorJitter drawing different
-# factors, see /mnt/disk0/<user>/share/bench_augmentation.py), and at 32 samples/rank with 4 workers it stays
+# factors), and at 32 samples/rank with 4 workers it stays
 # inside the dataloader's prefetch and does not move the step time.
 try:
     import torchvision.transforms.v2 as T
@@ -740,8 +740,8 @@ class DroidActionPolicyDataset(Dataset):
 
         ``_read_actions`` used to call ``pq.read_table`` and then ``to_pylist()`` on whole columns for **every**
         sample: that converts every row of the file to Python objects in order to keep 32 of them. Measured per
-        sample on node6, it cost 774 ms of a 1339 ms ``__getitem__`` -- more than decoding all three camera streams
-        (482 ms) and the single largest item in the data path. It is also what stalled a whole rank for ~170 s: the
+        sample on a 910B2 node, it cost 774 ms of a 1339 ms ``__getitem__`` -- more than decoding all three
+        camera streams (482 ms) and the single largest item in the data path. It is also what stalled a whole rank for ~170 s: the
         first sample past a file boundary paid a cold full-column read while the other ranks waited at the next
         collective.
 

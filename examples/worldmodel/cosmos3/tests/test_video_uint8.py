@@ -1,9 +1,10 @@
 """The device uint8 path must reproduce the host pad/normalise path it replaces."""
 
+import pytest
 import torch
 
 from examples.worldmodel.cosmos3.droid_dataset import resize_and_reflect_pad
-from examples.worldmodel.cosmos3.video_uint8 import pad_normalize_torch
+from examples.worldmodel.cosmos3.video_uint8 import pad_normalize_torch, reflect_pad_last2
 
 
 def host_reference(video, target_h, target_w, pad_columns=None):
@@ -55,8 +56,6 @@ def test_a_pad_as_wide_as_the_side_replicates_the_edge_like_the_host_path():
 def test_the_mode_choice_is_joint_across_both_dimensions():
     """One dimension needing replication puts both on it, which is what the host path does."""
     video = torch.randint(0, 256, (3, 1, 100, 100), dtype=torch.uint8)
-    # At the side and beyond it, in both dimensions and in each one alone. Reflection tops out at side - 1,
-    # so everything from `pad == side` upwards has to come from the replication branch.
     for pad_h, pad_w in (
         (0, 100),
         (100, 0),
@@ -84,3 +83,28 @@ def test_a_content_pad_keeps_the_full_canvas_geometry():
     assert narrow_content_hw == content_hw
     assert narrow.shape[-1] < full.shape[-1]
     torch.testing.assert_close(narrow, full[..., : narrow.shape[-1]], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("pad_h,pad_w", [(6, 1), (1, 8), (6, 8)])
+def test_padding_larger_than_a_side_matches_host(pad_h, pad_w):
+    video = torch.arange(5 * 7, dtype=torch.uint8).reshape(1, 1, 5, 7)
+    expected, _ = host_reference(video, 5 + pad_h, 7 + pad_w)
+    actual = pad_normalize_torch(video, pad_h, pad_w, torch.float32)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("pad_h,pad_w", [(-1, 0), (0, -1), (-1, 2), (2, -1)])
+def test_negative_padding_is_rejected(pad_h, pad_w):
+    with pytest.raises(ValueError, match="non-negative"):
+        reflect_pad_last2(torch.zeros(2, 3), pad_h, pad_w)
+
+
+@pytest.mark.parametrize("shape,pad_h,pad_w", [((0, 3), 1, 0), ((2, 0), 0, 1), ((0, 0), 1, 1)])
+def test_padding_empty_spatial_dimension_is_rejected(shape, pad_h, pad_w):
+    with pytest.raises(ValueError, match="empty spatial dimension"):
+        reflect_pad_last2(torch.empty(shape), pad_h, pad_w)
+
+
+def test_empty_spatial_dimensions_with_no_padding_are_allowed():
+    x = torch.empty(0, 0)
+    assert reflect_pad_last2(x, 0, 0) is x

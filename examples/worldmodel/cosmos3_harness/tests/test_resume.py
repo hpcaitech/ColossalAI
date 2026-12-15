@@ -926,3 +926,124 @@ def test_a_payload_is_checked_before_the_caller_sees_it(tmp_path):
 def test_mismatched_keys_and_tensors_are_refused():
     with pytest.raises(ValueError, match="differ in length"):
         rank_tensors_payload(["a#0", "b#0"], [torch.zeros(2)])
+
+
+@pytest.mark.parametrize(
+    "stored_data,expected_data,optional_paths,error",
+    [
+        (
+            {"order": "sequential"},
+            {"order": "sequential", "filter_dict_source_prefix": "new"},
+            (),
+            "data.filter_dict_source_prefix: checkpoint '<absent>', this run 'new'",
+        ),
+        (
+            {"order": "sequential", "filter_dict_source_prefix": "old"},
+            {"order": "sequential", "filter_dict_source_prefix": "new"},
+            ("data.filter_dict_source_prefix",),
+            "data.filter_dict_source_prefix: checkpoint 'old', this run 'new'",
+        ),
+        (
+            {},
+            {"order": "sequential", "filter_dict_source_prefix": "new"},
+            ("data.filter_dict_source_prefix",),
+            "data.order: checkpoint '<absent>', this run 'sequential'",
+        ),
+        (
+            {"order": "sequential", "filter_dict_source_prefix": "old"},
+            {"order": "sequential"},
+            ("data.filter_dict_source_prefix",),
+            "data.filter_dict_source_prefix: checkpoint 'old', this run '<absent>'",
+        ),
+        (
+            {"order": "sequential"},
+            {"order": "sequential", "filter_dict_source_prefix": "<absent>"},
+            (),
+            "data.filter_dict_source_prefix: checkpoint '<absent>', this run '<absent>'",
+        ),
+    ],
+)
+def test_resume_optional_fingerprint_paths_still_reject_differences(
+    tmp_path, stored_data, expected_data, optional_paths, error
+):
+    model, booster = Toy(), CPUBooster()
+    optimizer = torch.optim.AdamW(model.parameters())
+    save_checkpoint(
+        tmp_path,
+        model,
+        optimizer,
+        {"step": 1, "epoch": 0, "sampler_cursor": 2, "config": {"data": stored_data}},
+        booster=booster,
+    )
+    with pytest.raises(ValueError) as exc:
+        restore_checkpoint(
+            tmp_path,
+            model,
+            optimizer,
+            booster=booster,
+            expected_config={"data": expected_data},
+            optional_config_paths=optional_paths,
+        )
+    assert error in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "stored_data",
+    [
+        {"order": "sequential"},
+        {"order": "sequential", "filter_dict_source_prefix": "new"},
+    ],
+)
+def test_resume_checkpoint_with_optional_fingerprint_path(tmp_path, stored_data):
+    model, booster = Toy(), CPUBooster()
+    optimizer = torch.optim.AdamW(model.parameters())
+    stored_config = {"data": stored_data}
+    save_checkpoint(
+        tmp_path,
+        model,
+        optimizer,
+        {"step": 1, "epoch": 0, "sampler_cursor": 2, "config": stored_config},
+        booster=booster,
+    )
+    with torch.no_grad():
+        model.weight.fill_(99)
+    restored = restore_checkpoint(
+        tmp_path,
+        model,
+        optimizer,
+        booster=booster,
+        expected_config={"data": {"order": "sequential", "filter_dict_source_prefix": "new"}},
+        optional_config_paths=("data.filter_dict_source_prefix",),
+    )
+    assert restored["config"] == stored_config
+    assert model.weight.item() == pytest.approx(0.75)
+
+
+def test_optional_fingerprint_path_generator_is_not_consumed_by_recursive_comparison(tmp_path):
+    stored_config = {"data": {"order": "sequential"}}
+    expected_config = {"data": {"a": 1, "b": 2, "order": "sequential"}}
+
+    def paths():
+        # The first lookup scans past b to find a; both still need to be optional.
+        yield "data.b"
+        yield "data.a"
+
+    assert _describe_config_difference(stored_config, expected_config, optional_config_paths=paths()) == ""
+    model, booster = Toy(), CPUBooster()
+    optimizer = torch.optim.AdamW(model.parameters())
+    save_checkpoint(
+        tmp_path,
+        model,
+        optimizer,
+        {"step": 1, "epoch": 0, "sampler_cursor": 2, "config": stored_config},
+        booster=booster,
+    )
+    restored = restore_checkpoint(
+        tmp_path,
+        model,
+        optimizer,
+        booster=booster,
+        expected_config=expected_config,
+        optional_config_paths=paths(),
+    )
+    assert restored["config"] == stored_config

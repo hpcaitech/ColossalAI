@@ -1,10 +1,10 @@
 #!/bin/bash
-# Push this checkout's training/monitor code to the nodes, from the workstation.
+# Push this checkout's training code to the nodes, from the workstation.
 #
-#   bash scripts/sync_nodes.sh node1 node6
+#   DEST=/path/to/remote/ColossalAI bash scripts/sync_nodes.sh host0 host1
 #
-# The nodes run the code from /mnt/disk0/<user>/nzf/ColossalAI (node-local disk, not NFS: see
-# docs/../draft_cosmos3_online_opt_zh.md F27).  Everything the trainer imports must go together --
+# DEST identifies the checkout on each node; node-local storage can reduce shared filesystem load.
+# Everything the trainer imports must go together --
 # examples/worldmodel/cosmos3 and .../cosmos3_harness -- plus colossalai/ for the
 # plugin changes; syncing one directory alone produces an ImportError on the node (or, worse, a mixed
 # pair of files that runs).
@@ -14,7 +14,10 @@
 # make rsync fail with EPERM.
 set -uo pipefail
 
-DEST=${DEST:-/mnt/disk0/<user>/nzf/ColossalAI}
+if [ -z "${DEST:-}" ] || [ $# -eq 0 ]; then
+  echo "usage: DEST=/path/to/remote/ColossalAI bash $0 <host> [host...]" >&2
+  exit 2
+fi
 REPO=$(cd "$(dirname "$0")/../../../.." && pwd)
 TRIES=${TRIES:-6}
 

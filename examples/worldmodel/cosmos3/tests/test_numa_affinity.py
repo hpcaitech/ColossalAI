@@ -65,7 +65,7 @@ def test_device_buses_follow_npu_smi_order():
 
 
 def test_socket_map_nine_domains(tmp_path):
-    # node1/6/7/8: 8 domains of 24 cores, two domains per socket, devices on the even domains.
+    # 8-domain topology: 8 domains of 24 cores, two domains per socket, devices on the even domains.
     make_sysfs(tmp_path, [(f"{24 * i}-{24 * i + 23}", i // 2) for i in range(8)])
     buses = ["0000:C1:00.0", "0000:C2:00.0", "0000:81:00.0", "0000:82:00.0"]
     for bus, domain in zip(buses, (6, 6, 4, 4)):
@@ -74,7 +74,7 @@ def test_socket_map_nine_domains(tmp_path):
 
 
 def test_socket_map_four_domains(tmp_path):
-    # node5/node9: 4 domains of 48 cores, one per socket.
+    # 4-domain topology: 4 domains of 48 cores, one per socket.
     make_sysfs(tmp_path, [(f"{48 * i}-{48 * i + 47}", i) for i in range(4)])
     buses = ["0000:C1:00.0", "0000:01:00.0"]
     add_device(tmp_path, buses[0], 3)

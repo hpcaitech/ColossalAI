@@ -79,45 +79,8 @@ def test_a_legacy_request_without_a_stamp_is_honoured(tmp_path):
         control.close()
 
 
-def test_the_request_a_run_acted_on_does_not_reach_the_next_run(tmp_path):
-    """The upgrade hazard, closed where it starts: the file is taken away by the run that used it.
-
-    Refusing an unstamped request at startup is not an option -- writing one and then launching is a
-    supported way to stop a run at its first boundary, and this entry's own tests do it -- and nothing in the
-    file tells that apart from a leftover. So the run that honours a request removes it on the way out, and a
-    resume reusing this directory finds nothing to act on.
-    """
-    write_request(tmp_path, run_started_at=None, request_id="legacy")
-    first = RunControl(tmp_path, rank=0, world_size=1, poll_seconds=0.02, run_started_at=300.0).start()
-    try:
-        assert wait_for(lambda: first.stop_pending)
-        assert first.boundary(1) is True
-    finally:
-        first.close()
-    assert not (tmp_path / "control" / "request.json").exists()
-
-    second = RunControl(tmp_path, rank=0, world_size=1, poll_seconds=0.02, run_started_at=301.0).start()
-    try:
-        time.sleep(0.15)
-        assert second.stop_pending is False, "the second start acted on the first start's request"
-        assert second.boundary(1) is False
-    finally:
-        second.close()
-
-
-def test_only_rank_zero_takes_the_request_away(tmp_path):
-    """Every rank reads the request; one of them removing it mid-poll would hide it from the others."""
-    follower = RunControl(tmp_path, rank=1, world_size=2, poll_seconds=0.02, run_started_at=400.0).start()
-    try:
-        write_request(tmp_path, run_started_at=400.0, request_id="shared")
-        assert wait_for(lambda: follower.stop_pending)
-    finally:
-        follower.close()
-    assert (tmp_path / "control" / "request.json").is_file()
-
-
 def test_a_stamped_request_already_on_disk_is_still_honoured(tmp_path):
-    """Nothing is refused at startup; a stamped request is matched against the run it names, as before."""
+    """A stamped request at startup is matched against the run it names."""
     write_request(tmp_path, run_started_at=400.0, request_id="stamped")
     control = RunControl(tmp_path, rank=0, world_size=1, poll_seconds=0.02, run_started_at=400.0).start()
     try:
@@ -254,3 +217,194 @@ def test_an_unwritable_run_directory_disables_controls_without_failing(tmp_path,
     assert control.enabled is False
     assert "PermissionError" in (control.error or "")
     assert control.boundary(1) is False
+
+
+def test_stamped_request_does_not_stop_next_attempt(tmp_path):
+    first = RunControl(tmp_path, run_started_at=100.0).start()
+    try:
+        write_request(tmp_path, run_started_at=100.0, requested_at=10.0)
+        first._poll()
+        assert first.boundary(1)
+    finally:
+        first.close()
+    second = RunControl(tmp_path, run_started_at=200.0).start()
+    try:
+        second._poll()
+        assert not second.boundary(1)
+    finally:
+        second.close()
+
+
+def test_unstamped_request_is_remembered_across_multiple_restarts(tmp_path):
+    payload = write_request(tmp_path, run_started_at=None, requested_at=10.0)
+    request_path = tmp_path / "control" / "request.json"
+    original = request_path.read_bytes()
+    first = RunControl(tmp_path, run_started_at=100.0).start()
+    try:
+        first._poll()
+        assert first.boundary(1)
+        assert request_path.read_bytes() == original
+        handled = json.loads((tmp_path / "control" / "handled.json").read_text())
+        assert handled == {"schema": 1, "handled": [["stop", payload["request_id"], 10.0]]}
+    finally:
+        first.close()
+    for stamp in (200.0, 300.0):
+        control = RunControl(tmp_path, run_started_at=stamp).start()
+        try:
+            control._poll()
+            assert not control.boundary(1)
+            assert request_path.read_bytes() == original
+        finally:
+            control.close()
+
+
+def test_old_status_request_is_retired_on_upgrade(tmp_path):
+    request = write_request(tmp_path, run_started_at=None, requested_at=12.0)
+    (tmp_path / "control" / "status.json").write_text(json.dumps({"request": request}))
+    for stamp in (200.0, 300.0):
+        control = RunControl(tmp_path, run_started_at=stamp).start()
+        try:
+            control._poll()
+            assert not control.boundary(1)
+        finally:
+            control.close()
+    handled = json.loads((tmp_path / "control" / "handled.json").read_text())
+    assert handled["handled"] == [["stop", "req-1", 12.0]]
+
+
+def test_ignore_preexisting_unstamped_but_accept_new_request(tmp_path):
+    write_request(tmp_path, run_started_at=None, requested_at=10.0)
+    control = RunControl(tmp_path, ignore_preexisting_untimestamped=True).start()
+    try:
+        control._poll()
+        assert not control.boundary(1)
+        write_request(tmp_path, run_started_at=None, requested_at=11.0)
+        control._poll()
+        assert control.boundary(2)
+    finally:
+        control.close()
+
+
+def test_seen_signature_includes_run_stamp(tmp_path):
+    control = RunControl(tmp_path, run_started_at=200.0).start()
+    try:
+        write_request(tmp_path, request_id="same", requested_at=10.0, run_started_at=100.0)
+        control._poll()
+        assert not control.stop_pending
+        write_request(tmp_path, request_id="same", requested_at=10.0, run_started_at=200.0)
+        control._poll()
+        assert control.boundary(1)
+    finally:
+        control.close()
+
+
+def test_preexisting_unstamped_stop_startup_notice(tmp_path, capsys):
+    for name, kwargs, expected in (
+        ("enabled", {"rank": 0}, True),
+        ("disabled", {"enabled": False}, False),
+        ("other-rank", {"rank": 1}, False),
+        ("ignored", {"ignore_preexisting_untimestamped": True}, False),
+    ):
+        run_dir = tmp_path / name
+        write_request(run_dir, run_started_at=None, requested_at=10.0)
+        request_path = run_dir / "control" / "request.json"
+        original = request_path.read_bytes()
+        control = RunControl(run_dir, **kwargs).start()
+        try:
+            output = capsys.readouterr().out
+            assert ("It will be honoured by this run" in output) is expected
+            if expected:
+                assert "run_started_at" in output
+            assert request_path.read_bytes() == original
+        finally:
+            control.close()
+
+
+def test_preexisting_unstamped_is_honoured_by_default(tmp_path):
+    write_request(tmp_path, run_started_at=None, requested_at=10.0)
+    control = RunControl(tmp_path).start()
+    try:
+        control._poll()
+        assert control.boundary(1)
+    finally:
+        control.close()
+
+
+def test_collective_stop_records_request_not_yet_seen_by_rank_zero(tmp_path, monkeypatch):
+    payload = write_request(tmp_path, run_started_at=None, requested_at=15.0)
+    request_path = tmp_path / "control" / "request.json"
+    original = request_path.read_bytes()
+    fake = _FakeDistributed(other_rank_saw=True)
+    monkeypatch.setattr("torch.distributed.is_available", fake.is_available)
+    monkeypatch.setattr("torch.distributed.is_initialized", fake.is_initialized)
+    monkeypatch.setattr("torch.distributed.all_reduce", fake.all_reduce)
+    monkeypatch.setattr("torch.distributed.ReduceOp", fake.ReduceOp, raising=False)
+    control = RunControl(tmp_path, rank=0, world_size=2)
+    # Keep rank 0 from polling, as if another rank observed the file first.
+    monkeypatch.setattr(control, "_run", lambda: None)
+    control.start()
+    try:
+        assert control.request is None
+        assert control.boundary(1)
+        assert request_path.read_bytes() == original
+        handled = json.loads((tmp_path / "control" / "handled.json").read_text())
+        assert handled["handled"] == [["stop", payload["request_id"], 15.0]]
+    finally:
+        control.close()
+    restarted = RunControl(tmp_path).start()
+    try:
+        restarted._poll()
+        assert not restarted.boundary(1)
+    finally:
+        restarted.close()
+
+
+def test_ignore_preexisting_persists_across_restart(tmp_path):
+    write_request(tmp_path, run_started_at=None, requested_at=16.0)
+    control = RunControl(tmp_path, ignore_preexisting_untimestamped=True).start()
+    control.close()
+    restarted = RunControl(tmp_path).start()
+    try:
+        restarted._poll()
+        assert not restarted.boundary(1)
+    finally:
+        restarted.close()
+
+
+def _restart_after_minimal_stamped_stop(tmp_path):
+    directory = tmp_path / "control"
+    directory.mkdir(parents=True)
+    request_path = directory / "request.json"
+    request_path.write_text(json.dumps({"action": "stop", "run_started_at": 100.0}))
+    first = RunControl(tmp_path, run_started_at=100.0).start()
+    try:
+        first._poll()
+        assert first.boundary(1)
+        status = json.loads((directory / "status.json").read_text())
+        assert status["request"]["run_started_at"] == 100.0
+    finally:
+        first.close()
+    second = RunControl(tmp_path, run_started_at=200.0).start()
+    second._poll()
+    assert not second.stop_pending
+    return second, request_path
+
+
+def test_minimal_stamped_request_is_accepted_after_stamped_restart(tmp_path):
+    control, request_path = _restart_after_minimal_stamped_stop(tmp_path)
+    try:
+        request_path.write_text(json.dumps({"action": "stop", "run_started_at": 200.0}))
+        control._poll()
+        assert control.boundary(1)
+    finally:
+        control.close()
+
+
+def test_minimal_unstamped_request_is_accepted_after_stamped_restart(tmp_path):
+    control, request_path = _restart_after_minimal_stamped_stop(tmp_path)
+    try:
+        request_path.write_text(json.dumps({"action": "stop"}))
+        control._poll()
+        assert control.boundary(1)
+    finally:
+        control.close()

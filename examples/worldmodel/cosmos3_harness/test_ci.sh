@@ -51,6 +51,9 @@ CUDA_VISIBLE_DEVICES="" FAST_TEST=1 "${PYTHON}" -m pytest -q \
     examples/worldmodel/cosmos3_harness/tests/test_training_metrics.py \
     examples/worldmodel/cosmos3_harness/tests/test_training_hooks.py \
     examples/worldmodel/cosmos3_harness/tests/test_resume.py \
+    examples/worldmodel/cosmos3_harness/tests/test_run_control.py \
+    examples/worldmodel/cosmos3/tests/test_check_checkpoint_complete.py \
+    examples/worldmodel/cosmos3/tests/test_resume_sampler.py \
     tests/test_shardformer/test_layer/test_two_way_attn.py \
     tests/test_shardformer/test_model/test_cosmos_mot_packing.py \
     tests/test_shardformer/test_model/test_cosmos3_policy.py

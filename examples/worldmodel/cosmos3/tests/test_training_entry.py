@@ -13,9 +13,11 @@ from colossalai.shardformer.layer.two_way_attn import TwoWayPackedMeta
 from examples.worldmodel.cosmos3 import train_sft as entry
 from examples.worldmodel.cosmos3.runtime import AccumulationWindow, resolve_attention_backend, resolve_compile_backend
 
+_parse_args = entry.parse_args
+
 
 def args(*extra):
-    return entry.parse_args(["--data", "/data", "--checkpoint", "/checkpoint", *extra])
+    return _parse_args(["--data", "/data", "--checkpoint", "/checkpoint", *extra])
 
 
 def test_aligned_defaults_and_legacy_aliases():
@@ -36,8 +38,7 @@ def test_aligned_defaults_and_legacy_aliases():
 def test_the_resume_fingerprint_records_the_data_order(monkeypatch):
     """A generation written before shuffling was turned on must be refused, not resumed inexactly.
 
-    ``validate_checkpoint`` compares the whole configuration dictionary for equality, so recording the
-    order here is what makes the pre-shuffle cursor a rejection rather than a silent mis-replay.
+    The data order is mandatory in the fingerprint, so a pre-shuffle cursor cannot silently replay.
     """
     monkeypatch.setattr(entry.dist, "get_world_size", lambda group=None: 1)
     config = entry.checkpoint_config(
@@ -155,6 +156,48 @@ def test_a_package_without_metadata_is_recorded_as_missing(monkeypatch):
 
     monkeypatch.setattr(entry, "version", broken)
     assert entry.resolve_version("diffusers").startswith("error: RuntimeError")
+
+
+def action_master_payloads():
+    keys = [f"model.{name}.weight#0" for name in entry.ACTION_HEAD_CHECK_NAMES] + ["model.other.weight#0"]
+    tensors = [torch.tensor([float(i)]) for i in range(len(keys))]
+    return {"keys": keys, "tensors": tensors}, (keys.copy(), [t.clone() for t in tensors])
+
+
+def test_action_head_master_check_compares_all_modules_and_ignores_other_keys(capsys):
+    live, saved = action_master_payloads()
+    saved[1][-1].add_(100)
+    assert entry.verify_action_head_masters(live, saved, rank=3) == sorted(entry.ACTION_HEAD_CHECK_NAMES)
+    output = capsys.readouterr().out
+    assert "rank 3" in output and "MATCH" in output and "sha256=" in output
+    assert all(name in output for name in entry.ACTION_HEAD_CHECK_NAMES)
+
+
+def test_action_head_master_check_reports_only_covered_modules():
+    live, saved = action_master_payloads()
+    live = {"keys": live["keys"][:1], "tensors": live["tensors"][:1]}
+    saved = (saved[0][:1], saved[1][:1])
+    assert entry.verify_action_head_masters(live, saved) == ["action_proj_in"]
+
+
+@pytest.mark.parametrize("name", entry.ACTION_HEAD_CHECK_NAMES)
+def test_action_head_master_check_rejects_each_tampered_module(name):
+    live, saved = action_master_payloads()
+    index = entry.ACTION_HEAD_CHECK_NAMES.index(name)
+    saved[1][index].add_(1)
+    with pytest.raises(RuntimeError, match=name):
+        entry.verify_action_head_masters(live, saved)
+
+
+def test_action_head_master_check_rejects_missing_payloads_and_keys():
+    live, saved = action_master_payloads()
+    for left, right in ((None, saved), (live, None)):
+        with pytest.raises(RuntimeError, match="no fp32 master"):
+            entry.verify_action_head_masters(left, right)
+    with pytest.raises(RuntimeError, match="live keys.*saved keys"):
+        entry.verify_action_head_masters({"keys": [], "tensors": []}, ([], []))
+    with pytest.raises(RuntimeError, match="action_proj_in"):
+        entry.verify_action_head_masters(live, (saved[0][1:], saved[1][1:]))
 
 
 class ActionHead(torch.nn.Module):
@@ -558,16 +601,156 @@ def test_cursor_advances_by_microstep_and_wraps_at_an_epoch_boundary():
     assert entry.advance_cursor(0, 1, 2) == (1, 1, False)
 
 
-def test_the_resume_fingerprint_does_not_carry_the_filter_prefix(monkeypatch):
-    """``validate_checkpoint`` compares the whole dictionary, so a new key refuses every older generation.
-
-    Measured with --keep-ranges unset and the value None: the comparison reported
-    "data.filter_dict_source_prefix: checkpoint '<absent>', this run None" and the resume was refused. The
-    prefix belongs in the run manifest; what guards the selection on resume is batching.dataset_size, which
-    moves whenever the window count does.
-    """
+def test_resume_fingerprint_contains_effective_filter_prefix(monkeypatch):
     monkeypatch.setattr(entry.dist, "get_world_size", lambda group=None: 1)
-    config = entry.checkpoint_config(
-        args("--out", "/tmp/x"), SimpleNamespace(sp_size=1), unique_dp=1, dataset_size=1000
-    )
-    assert "filter_dict_source_prefix" not in config["data"]
+
+    def config(*extra):
+        return entry.checkpoint_config(args(*extra), SimpleNamespace(sp_size=1), unique_dp=1, dataset_size=1000)
+
+    assert config("--filter-dict-source-prefix", "gs://ignored")["data"]["filter_dict_source_prefix"] is None
+    data = config("--keep-ranges", "/ranges.json", "--filter-dict-source-prefix", "gs://dataset")["data"]
+    assert data["filter_dict_source_prefix"] == "gs://dataset"
+    assert data["order"] == "shuffled"
+
+
+def test_checkpoint_prefix_compatibility_and_shuffle_requirement(monkeypatch, tmp_path):
+    # Generate a complete checkpoint and update its digest after each simulated historical fingerprint.
+    import copy
+    import hashlib
+
+    _run_toy_training(monkeypatch, tmp_path, "--save-every", "1")
+    root = tmp_path / "checkpoints"
+    generation = root / json.loads((root / "latest.json").read_text())["generation"]
+    state_path = generation / "training_state.pt"
+    manifest_path = generation / "complete.json"
+    state = torch.load(state_path, map_location="cpu", weights_only=False)
+    expected = copy.deepcopy(state["config"])
+    assert expected["data"]["filter_dict_source_prefix"] is None
+    assert expected["data"]["order"] == "shuffled"
+
+    def set_config(config):
+        state["config"] = config
+        torch.save(state, state_path)
+        manifest = json.loads(manifest_path.read_text())
+        manifest["files"]["training_state.pt"] = hashlib.sha256(state_path.read_bytes()).hexdigest()
+        manifest_path.write_text(json.dumps(manifest))
+
+    def validate():
+        return entry.validate_checkpoint(
+            generation, expected_config=expected, optional_config_paths=entry.OPTIONAL_CHECKPOINT_CONFIG_PATHS
+        )
+
+    old = copy.deepcopy(expected)
+    del old["data"]["filter_dict_source_prefix"]
+    set_config(old)
+    validate()
+    resumed = _run_toy_training(monkeypatch, tmp_path, "--max-iter", "3", "--resume", str(generation))
+    assert resumed[4][0]["completed"] is True and resumed[4][0]["steps"] == 3
+
+    changed = copy.deepcopy(expected)
+    changed["data"]["filter_dict_source_prefix"] = "gs://different"
+    set_config(changed)
+    with pytest.raises(ValueError, match="filter_dict_source_prefix"):
+        validate()
+
+    old_unshuffled = copy.deepcopy(old)
+    del old_unshuffled["data"]["order"]
+    set_config(old_unshuffled)
+    with pytest.raises(ValueError, match="order"):
+        validate()
+
+
+def test_cp_rank_flops_aggregate_without_duplicate_samples():
+    from examples.worldmodel.cosmos3_harness.training_metrics import aggregate_records, cosmos3_step_flops, make_record
+
+    model = entry.Cosmos3FlopsModel(2, 64, 128, 4, 2, 16, 2, 100)
+    windows = [AccumulationWindow(), AccumulationWindow(count_samples=False)]
+    for window in windows:
+        window.add(2, TwoWayPackedMeta([2, 4], [3, 5]), torch.tensor(1.0), {})
+    full = cosmos3_step_flops(model, samples=2, ar_tokens=6, dm_tokens=8, checkpointing="full", include_vae=True)
+    timings = {"forward": 20.0, "backward": 30.0, "vae": 10.0}
+    fields = [
+        entry.rank_flops_fields(
+            model,
+            w,
+            sp_size=2,
+            cp_leader=(rank == 0),
+            step_ms=100.0,
+            timings=timings,
+            checkpointing="full",
+            peak_tflops=100.0,
+        )
+        for rank, w in enumerate(windows)
+    ]
+    for field in ("flops_forward", "flops_backward"):
+        assert fields[0][field] == pytest.approx(full[field] / 2)
+        assert fields[1][field] == pytest.approx(full[field] / 2)
+    assert fields[0]["flops_vae"] == full["flops_vae"] > 0
+    assert fields[1]["flops_vae"] == 0
+    assert fields[1]["mfu_vae"] is None
+    assert fields[0]["mfu"] == pytest.approx(fields[0]["flops"] / 0.1 / 1e14)
+    assert fields[1]["mfu"] == pytest.approx(fields[1]["flops"] / 0.1 / 1e14)
+
+    records = [
+        make_record(
+            1,
+            rank=rank,
+            data={"samples": w.samples, "ar_tokens": w.ar_tokens, "dm_tokens": w.dm_tokens},
+            perf={**fields[rank], "step_ms": 100.0, "forward_ms": 20.0, "backward_ms": 30.0},
+        )
+        for rank, w in enumerate(windows)
+    ]
+    aggregate = aggregate_records(records)
+    assert aggregate["data"] == {"samples": 2, "ar_tokens": 6, "dm_tokens": 8}
+    for field in ("flops", "flops_forward", "flops_backward", "flops_vae"):
+        assert aggregate["perf"][field] == pytest.approx(full[field])
+    assert aggregate["perf"]["mfu"] == pytest.approx(full["flops"] / 0.1 / (2 * 1e14))
+    assert aggregate["perf"]["mfu_forward"] == pytest.approx(full["flops_forward"] / 0.02 / (2 * 1e14))
+    assert aggregate["perf"]["mfu_vae"] == pytest.approx(full["flops_vae"] / 0.01 / (2 * 1e14))
+
+
+@pytest.mark.parametrize("timestamped", [False, True], ids=["legacy", "timestamped"])
+def test_resume_does_not_replay_a_previous_stop(monkeypatch, tmp_path, timestamped):
+    # Publish a stop after the first control receives its actual manifest timestamp. Leave that request
+    # in place across the second run, which must finish instead of consuming it again.
+    original_control = entry.RunControl
+
+    class StopFirstRun(original_control):
+        def start(self):
+            self.directory.mkdir(parents=True, exist_ok=True)
+            self.request_path.write_text(
+                json.dumps(
+                    {
+                        "action": "stop",
+                        "request_id": "first-attempt",
+                        "requested_at": time.time(),
+                        "run_started_at": self.run_started_at if timestamped else None,
+                    }
+                )
+            )
+            super().start()
+            self._poll()
+            return self
+
+    class PollOnStart(original_control):
+        def start(self):
+            super().start()
+            self._poll()
+            return self
+
+    monkeypatch.setattr(entry, "RunControl", StopFirstRun)
+    common = ("--max-iter", "20", "--save-every", "50", "--control-poll-seconds", "0.01")
+    first = _run_toy_training(monkeypatch, tmp_path, *common)
+    assert first[4][0]["stopped"] is True
+    first_step = first[4][0]["steps"]
+    assert 0 < first_step < 20
+    request_path = tmp_path / "control" / "request.json"
+    request = request_path.read_text()
+
+    monkeypatch.setattr(entry, "RunControl", PollOnStart)
+    resumed = _run_toy_training(monkeypatch, tmp_path, *common, "--resume", str(tmp_path / "checkpoints"))
+    assert request_path.read_text() == request
+    assert resumed[4][0]["completed"] is True
+    assert resumed[4][0]["stopped"] is False
+    assert resumed[4][0]["steps"] == 20
+    assert len(resumed[3]) == 20 - first_step
