@@ -61,6 +61,7 @@ TESTS=(
     tests/test_tensor/test_sharding_spec.py
     tests/test_zero/test_gemini/test_post_accumulate_grad.py
     tests/test_zero/test_low_level/test_ordered_gradients.py
+    tests/test_multimodal/test_attention_plan_and_mot_cp.py
 )
 
 if [[ ! "${COLOSSAL_SHARD}" =~ ^[0-9]+/[0-9]+$ ]]; then
