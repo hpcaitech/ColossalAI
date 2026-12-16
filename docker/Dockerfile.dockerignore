@@ -1,0 +1,25 @@
+# Build context allowlist for the GPU release image (docker/Dockerfile).
+**
+!setup.py
+!version.txt
+!README.md
+!MANIFEST.in
+!LICENSE
+!THIRD_PARTY_NOTICES.md
+!requirements/
+!requirements/**
+!colossalai/
+!colossalai/**
+!extensions/
+!extensions/**
+!docker/
+!docker/verify_release_image.py
+!docker/torch213/
+!docker/torch213/requirements-torch.lock
+!docker/torch213/requirements.lock
+
+# Never copy local Python/C++ build artifacts into the image context.
+**/__pycache__/
+**/*.py[cod]
+**/*.so
+colossalai/version.py
