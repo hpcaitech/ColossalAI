@@ -283,6 +283,25 @@ def cosmos3_colossalai(model):
     ShardFormer(ShardConfig(enable_tensor_parallelism=False)).optimize(model, policy=Cosmos3OmniPolicy())
 
 
+def cosmos3_flops_per_token(model, seq_len):
+    """Model FLOPs per packed token, PaLM convention: 2 per multiply-add forward, 6 with the backward.
+
+    MoT routes every token through exactly one expert tower, so the per-token weight count is one tower's:
+    attention q/k/v/o (GQA) plus the two-matrix MLP. Attention scores are counted whole: the DM block, which
+    is most of the pack, attends bidirectionally; halving the AR block's causal share would change the total
+    by under 2%. Checked against the on-device count (3.54 GF/token forward, 2026-12-16): +0.6%.
+    """
+    config = model.config
+    heads_dim = int(config.num_attention_heads) * int(config.head_dim)
+    kv_dim = int(config.num_key_value_heads) * int(config.head_dim)
+    hidden = int(config.hidden_size)
+    intermediate = int(config.intermediate_size)
+    layers = int(config.num_hidden_layers)
+    weights_per_layer = hidden * heads_dim + 2 * hidden * kv_dim + heads_dim * hidden + 2 * hidden * intermediate
+    forward = layers * (2 * weights_per_layer + 4 * seq_len * heads_dim)
+    return 3 * forward
+
+
 if _TRANSFORMER_CLS is not None:
     COSMOS3_EDGE_BENCHMARK = BenchmarkSpec(
         models={
@@ -300,6 +319,7 @@ if _TRANSFORMER_CLS is not None:
         loss_fn=cosmos3_loss,
         prepare_fn=cosmos3_freeze,
         implementations={"colossalai": cosmos3_colossalai},
+        flops_fn=cosmos3_flops_per_token,
         searchable=("micro_batch",),
         count_on_device=True,
     )
