@@ -168,7 +168,7 @@ The team directory is on the shared filesystem, one file per entry per run, name
 `NPU` is this hardware's line number, as `benchmark/README.md` lists it:
 
 ```text
-/mnt/beegfs/ColossalAI/shared-results/numerics/NPU/<entry>/<YYYYMMDD>-<commit8>.json
+<shared-results-dir>/numerics/NPU/<entry>/<YYYYMMDD>-<commit8>.json
 ```
 
 Run from a clean, pushed commit; the report records the commit and whether the tree was dirty. Create a new path
