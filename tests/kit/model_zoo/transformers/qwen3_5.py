@@ -3,6 +3,7 @@
 from functools import partial
 
 import torch
+import torch.nn.functional as F
 
 from ..registry import ModelAttribute, model_zoo
 
@@ -81,6 +82,17 @@ def qwen3_5_data():
     return {"input_ids": ids, "attention_mask": mask, "labels": ids.masked_fill(mask == 0, -100)}
 
 
+def qwen3_5_summed_token_loss(output, batch):
+    # the model's own causal-LM loss, summed: each token is predicted from the preceding position
+    logits = output.logits[:, :-1].float()
+    labels = batch["labels"][:, 1:]
+    return F.cross_entropy(logits.reshape(-1, logits.shape[-1]), labels.reshape(-1), ignore_index=-100, reduction="sum")
+
+
+def qwen3_5_valid_tokens(batch):
+    return batch["labels"][:, 1:].ne(-100).sum()
+
+
 output_transform_fn = lambda x: x
 loss_fn_for_causal_lm = lambda output: output["loss"]
 
@@ -141,10 +153,11 @@ if Qwen3_5ForCausalLM is not None:
         _tied = (("model.embed_tokens.weight", "lm_head.weight"),) if SHAPES[_shape]["tie"] else ()
         _attributes = ModelAttribute(has_control_flow=True)
         if hasattr(_attributes, "numerics"):
-            from tests.kit.numerics.spec import NumericsSpec
+            from tests.kit.numerics.spec import NumericsSpec, TokenLoss
 
             _attributes.numerics = NumericsSpec(
                 tied_params=_tied,
+                token_loss=TokenLoss(loss=qwen3_5_summed_token_loss, count=qwen3_5_valid_tokens),
                 # Observed on Ascend 910B2: at the default 65536 the FP16 Gemini recipe produces no gradient at
                 # all for data_parallel, and resume reports a changed loss scale. Applied equally to both sides.
                 fp16_loss_scale=1024.0,

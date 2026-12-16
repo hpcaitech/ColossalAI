@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 import transformers
 
 from ..registry import ModelAttribute, model_zoo
@@ -55,14 +56,30 @@ if HAS_QWEN3_MOE:
     def is_router(name, module):
         return name.endswith("mlp.gate")
 
-    attributes = ModelAttribute(has_control_flow=True)
-    if hasattr(attributes, "numerics"):
-        from tests.kit.numerics.spec import NumericsSpec, Routers
+    def summed_token_loss(output, batch):
+        # the model's own causal-LM loss, summed: each token is predicted from the preceding position
+        logits = output.logits[:, :-1].float()
+        labels = batch["labels"][:, 1:]
+        return F.cross_entropy(
+            logits.reshape(-1, logits.shape[-1]), labels.reshape(-1), ignore_index=-100, reduction="sum"
+        )
 
-        attributes.numerics = NumericsSpec(
-            routers=Routers(select=is_router, top_k=config.num_experts_per_tok),
-            # Observed on Ascend 910B2: at the default 65536 the FP16 Gemini recipe produces no gradient at all
-            # for data_parallel. Applied equally to reference and plugin; skipped updates remain failures.
+    def valid_tokens(batch):
+        return batch["labels"][:, 1:].ne(-100).sum()
+
+    attributes = ModelAttribute(has_control_flow=True)
+    # the bare model has neither labels nor logits, so only the causal-LM entry can weight by token
+    causal_lm_attributes = ModelAttribute(has_control_flow=True)
+    if hasattr(attributes, "numerics"):
+        from tests.kit.numerics.spec import NumericsSpec, Routers, TokenLoss
+
+        # Observed on Ascend 910B2: at the default 65536 the FP16 Gemini recipe produces no gradient at all
+        # for data_parallel. Applied equally to reference and plugin; skipped updates remain failures.
+        routers = Routers(select=is_router, top_k=config.num_experts_per_tok)
+        attributes.numerics = NumericsSpec(routers=routers, fp16_loss_scale=1024.0)
+        causal_lm_attributes.numerics = NumericsSpec(
+            routers=routers,
+            token_loss=TokenLoss(loss=summed_token_loss, count=valid_tokens),
             fp16_loss_scale=1024.0,
         )
 
@@ -80,5 +97,5 @@ if HAS_QWEN3_MOE:
         data_gen_fn=data_gen_for_causal_lm,
         output_transform_fn=output_transform_fn,
         loss_fn=loss_fn_for_causal_lm,
-        model_attribute=attributes,
+        model_attribute=causal_lm_attributes,
     )
