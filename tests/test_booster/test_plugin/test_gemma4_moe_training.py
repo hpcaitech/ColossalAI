@@ -6,8 +6,11 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from colossalai.booster.plugin import GeminiPlugin
 from colossalai.shardformer.modeling.gemma4 import Gemma4GroupedExperts
+from colossalai.testing import rerun_if_address_is_in_use
 from tests.kit.model_zoo.transformers.gemma4 import tiny_gemma4
+from tests.kit.numerics.scenarios import resume
 from tests.kit.numerics.scenarios.independent_impl import check_fwd_bwd
 
 
@@ -61,3 +64,44 @@ def test_gemma4_grouped_model_checkpointed():
         "mlp.",
     ):
         assert any(pattern in n and not torch.equal(p, before[n]) for n, p in model.named_parameters()), pattern
+
+
+class ShardedExpertGemini(GeminiPlugin):
+    """Require real expert shards in each worker of the resume scenario."""
+
+    def __init__(self):
+        super().__init__(
+            precision="bf16",
+            placement_policy="static",
+            shard_param_frac=1.0,
+            chunk_config_dict={2: dict(chunk_size=16384, keep_gathered=False)},
+        )
+
+    def configure(self, model, *args, **kwargs):
+        expert_weights = [
+            weight
+            for module in model.modules()
+            if isinstance(module, Gemma4GroupedExperts)
+            for weight in (module.gate_up_proj, module.down_proj)
+        ]
+        assert expert_weights, "The Gemma model must use the shared grouped experts"
+        configured = super().configure(model, *args, **kwargs)
+        manager = configured[0].chunk_manager
+        for chunk in manager.get_chunks(expert_weights):
+            assert not chunk.keep_gathered and not chunk.is_gathered
+            assert chunk.pg_size == 2 and chunk.payload.numel() * 2 == chunk.chunk_size
+            master = chunk.paired_chunk
+            assert master.dtype == torch.float32 and master.payload.numel() == chunk.payload.numel()
+        return configured
+
+
+@rerun_if_address_is_in_use()
+def test_gemma4_grouped_experts_sharded_resume():
+    assert torch.cuda.device_count() >= 2, "requires two allocated CUDA devices"
+    resume.check(
+        "transformers_gemma4_26b_a4b_for_causal_lm",
+        ShardedExpertGemini,
+        world_size=2,
+        steps_before=3,
+        steps_after=1,
+    ).assert_pass()
