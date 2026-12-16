@@ -195,7 +195,7 @@ printf 'CI image ID: %s\n' "$COLOSSAL_CI_IMAGE"
 
 Optionally save an image archive in an approved personal directory. Set
 `CI_IMAGE_ARCHIVE_ROOT`, for example, to
-`/mnt/beegfs/ColossalAI/wangzhijian/images`. Each export below gets a new directory
+`/path/to/your/ci-image-archives`. Each export below gets a new directory
 so it does not overwrite an existing archive. Do not commit large image tars to Git.
 
 ```bash

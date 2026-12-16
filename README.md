@@ -74,15 +74,10 @@ To see how these performance gains translate to real-world applications, we cond
 The results from the Colossal-AI benchmark provide the most practical insight. For the 7B model on 8 cards, the **B200 achieved a 50% higher throughput** and a significant increase in TFLOPS per GPU. For the 70B model on 16 cards, the B200 again demonstrated a clear advantage, with **over 70% higher throughput and TFLOPS per GPU**. These numbers show that the B200's performance gains translate directly to faster training times for large-scale models.
 
 ## Latest News
+* [2026/12] **Colossal-AI v0.6.0 Released**: Native **Ascend NPU & Cosmos3 World Model Training**, upgraded **PyTorch 2.5–2.13 (CUDA 13.0) & Transformers 5.17.0** stack, plus **Qwen3-MoE, Gemma 4, DiffusionGemma, Ouro, LLaDA, Muon & OrScale**! [[Release Notes]](https://github.com/hpcaitech/ColossalAI/releases/tag/v0.6.0) [[Roadmap & Triage]](https://github.com/hpcaitech/ColossalAI/issues/6620)
+* [2026/12] **World Model Training on Ascend NPU**: End-to-end **Cosmos3** Vision+Action SFT recipe validated on **48 Ascend 910B2 NPUs**, with Ulysses CP, HSDP, selective checkpointing, and fused NPU kernels. [[Code]](https://github.com/hpcaitech/ColossalAI/tree/main/examples/worldmodel/cosmos3) [[NPU Docker]](https://github.com/hpcaitech/ColossalAI/tree/main/docker/torch213-npu)
 * [2025/02] [DeepSeek 671B Fine-Tuning Guide Revealed—Unlock the Upgraded DeepSeek Suite with One Click, AI Players Ecstatic!](https://company.hpc-ai.com/blog/shocking-release-deepseek-671b-fine-tuning-guide-revealed-unlock-the-upgraded-deepseek-suite-with-one-click-ai-players-ecstatic)
 * [2024/12] [The development cost of video generation models has saved by 50%! Open-source solutions are now available with H200 GPU vouchers](https://company.hpc-ai.com/blog/the-development-cost-of-video-generation-models-has-saved-by-50-open-source-solutions-are-now-available-with-h200-gpu-vouchers) [[code]](https://github.com/hpcaitech/Open-Sora/blob/main/scripts/train.py) [[vouchers]](https://colossalai.org/zh-Hans/docs/get_started/bonus/)
-* [2024/10] [How to build a low-cost Sora-like app? Solutions for you](https://company.hpc-ai.com/blog/how-to-build-a-low-cost-sora-like-app-solutions-for-you)
-* [2024/09] [Singapore Startup HPC-AI Tech Secures 50 Million USD in Series A Funding to Build the Video Generation AI Model and GPU Platform](https://company.hpc-ai.com/blog/singapore-startup-hpc-ai-tech-secures-50-million-usd-in-series-a-funding-to-build-the-video-generation-ai-model-and-gpu-platform)
-* [2024/09] [Reducing AI Large Model Training Costs by 30% Requires Just a Single Line of Code From FP8 Mixed Precision Training Upgrades](https://company.hpc-ai.com/blog/reducing-ai-large-model-training-costs-by-30-requires-just-a-single-line-of-code-from-fp8-mixed-precision-training-upgrades)
-* [2024/06] [Open-Sora Continues Open Source: Generate Any 16-Second 720p HD Video with One Click, Model Weights Ready to Use](https://hpc-ai.com/blog/open-sora-from-hpc-ai-tech-team-continues-open-source-generate-any-16-second-720p-hd-video-with-one-click-model-weights-ready-to-use)
-* [2024/05] [Large AI Models Inference Speed Doubled, Colossal-Inference Open Source Release](https://hpc-ai.com/blog/colossal-inference)
-* [2024/04] [Open-Sora Unveils Major Upgrade: Embracing Open Source with Single-Shot 16-Second Video Generation and 720p Resolution](https://hpc-ai.com/blog/open-soras-comprehensive-upgrade-unveiled-embracing-16-second-video-generation-and-720p-resolution-in-open-source)
-* [2024/04] [Most cost-effective solutions for inference, fine-tuning and pretraining, tailored to LLaMA3 series](https://hpc-ai.com/blog/most-cost-effective-solutions-for-inference-fine-tuning-and-pretraining-tailored-to-llama3-series)
 
 ## Table of Contents
 <ul>
@@ -91,6 +86,8 @@ The results from the Colossal-AI benchmark provide the most practical insight. F
  <li>
    <a href="#Colossal-AI-in-the-Real-World">Colossal-AI for Real World Applications</a>
    <ul>
+     <li><a href="#Cosmos3-World-Model-on-Ascend-NPU">Cosmos3 World Model on Ascend NPU &amp; CUDA</a></li>
+     <li><a href="#Modern-Models-and-Optimizers-v060">Frontier Models &amp; Optimizers (v0.6.0)</a></li>
      <li><a href="#Open-Sora">Open-Sora: Revealing Complete Model Parameters, Training Details, and Everything for Sora-like Video Generation Models</a></li>
      <li><a href="#Colossal-LLaMA-2">Colossal-LLaMA-2: One Half-Day of Training Using a Few Hundred Dollars Yields Similar Results to Mainstream Large Models, Open-Source and Commercial-Free Domain-Specific Llm Solution</a></li>
      <li><a href="#ColossalChat">ColossalChat: An Open-Source Solution for Cloning ChatGPT With a Complete RLHF Pipeline</a></li>
@@ -174,6 +171,35 @@ distributed training and inference in a few lines.
 <p align="right">(<a href="#top">back to top</a>)</p>
 
 ## Colossal-AI in the Real World
+### Cosmos3 World Model on Ascend NPU & CUDA
+<a id="Cosmos3-World-Model-on-Ascend-NPU"></a>
+
+Colossal-AI provides an aligned, scalable **Cosmos3 Vision+Action SFT** world model training pipeline supporting both **Huawei Ascend 910B NPUs** and **NVIDIA CUDA GPUs** (validated across **48 Ascend 910B2 NPUs**, 6 nodes × 8, global batch 8064):
+[[Code]](https://github.com/hpcaitech/ColossalAI/tree/main/examples/worldmodel/cosmos3)
+[[Harness]](https://github.com/hpcaitech/ColossalAI/tree/main/examples/worldmodel/cosmos3_harness)
+[[NPU Docker]](https://github.com/hpcaitech/ColossalAI/tree/main/docker/torch213-npu)
+
+- **Upstream-Aligned Numerics**: Aligned with `nvidia/cosmos-framework` DROID data/loss contracts (BF16 online VAE encoding, FP32 fractional mRoPE & rectified-flow targets, deterministic visit-level augmentation and resume RNG).
+- **3D/Hybrid Parallelism for DiT**: `TwoWayAttention` & `SegmentedAttention` ShardFormer policies, **Ulysses Context Parallelism (`--sp-size`)**, **HSDP (`--hsdp-shard-size`)**, selective activation checkpointing, and zero-stall async safetensors checkpointing.
+- **Ascend NPU Full-Stack Acceleration**: Native NPU FlashAttention, opt-in `--dit-norm-kernel` (`torch_npu.npu_rms_norm` with reference-exact backward), TileLang VAE normalization kernels, and NUMA socket pinning.
+
+<p align="right">(<a href="#top">back to top</a>)</p>
+
+### Frontier Models & Optimizers (v0.6.0)
+<a id="Modern-Models-and-Optimizers-v060"></a>
+
+Upgraded on **PyTorch 2.5–2.13 (CUDA 13.0)** and **Transformers 5.17.0** (see [`docs/HF5-COMPATIBILITY.md`](docs/HF5-COMPATIBILITY.md) for compatibility boundaries):
+
+| Category | Supported Models / Features | Highlights |
+|---|---|---|
+| **World Model** | **Cosmos3** (Edge) | Two-Way Attention, Ulysses CP, HSDP, Ascend NPU & CUDA |
+| **MoE & AR LLMs** | **Qwen3-MoE**, **Gemma 4** (E2B / E4B / 26B-A4B), Llama, Qwen2, Qwen3, Mixtral, DeepSeek-V3 | Unified `EPMoELayer`, EP checkpointing, TP/PP/EP/SP |
+| **Diffusion & Looped LLMs** | **DiffusionGemma**, **Ouro** (1.4B / 2.6B), **LLaDA**, **LLaDA2** | Shared Masked Diffusion Objectives, HF5 remote-code adapters |
+| **Optimizers** | **Muon**, **OrScale**, **OrScale-LM**, HybridAdam, CPUAdam, CAME, GaLore | Whole-matrix orthogonalization under `LowLevelZeRO` |
+| **Attention & Infra** | `ColoAttention` (`FA3`/`FA2`/`SDPA`/varlen), Numerical Alignment & Benchmark Suite | Throughput, MFU, peak memory, FSDP2 baselines |
+
+<p align="right">(<a href="#top">back to top</a>)</p>
+
 ### Open-Sora
 
 [Open-Sora](https://github.com/hpcaitech/Open-Sora)：Revealing Complete Model Parameters, Training Details, and Everything for Sora-like Video Generation Models
@@ -468,11 +494,11 @@ Please visit our [documentation](https://www.colossalai.org/) and [examples](htt
 ## Installation
 
 Requirements:
-- 2.2 <= PyTorch < 2.14
-- Python >= 3.10 and < 3.13
-- CUDA >= 11.0
-- [NVIDIA GPU Compute Capability](https://developer.nvidia.com/cuda-gpus) >= 7.0 (V100/RTX20 and higher)
-- Linux OS
+- **PyTorch**: `>= 2.5, < 2.14` (primary GPU CI & release baseline: **PyTorch 2.13 + CUDA 13.0**; Ascend NPU: **PyTorch 2.13 + torch_npu / CANN 9.1**)
+- **Transformers & Diffusers**: `transformers==5.17.0`, `diffusers==0.40.0` (see [`docs/HF5-COMPATIBILITY.md`](docs/HF5-COMPATIBILITY.md) if migrating legacy models)
+- **Python**: `>= 3.10, < 3.13`
+- **CUDA**: `>= 12.1` (`>= 12.8` / `13.0` recommended; [NVIDIA GPU Compute Capability](https://developer.nvidia.com/cuda-gpus) `>= 7.5` on CUDA 13.0, Ampere/Ada/Hopper/Blackwell supported)
+- **OS**: Linux (`x86_64` for CUDA GPUs; `ARM64` for Ascend NPUs)
 
 If you encounter any problem with installation, you may want to raise an [issue](https://github.com/hpcaitech/ColossalAI/issues/new/choose) in this repository.
 
@@ -520,49 +546,30 @@ If you want to install and enable CUDA kernel fusion (compulsory installation wh
 BUILD_EXT=1 pip install --no-build-isolation .
 ```
 
-For Users with CUDA 10.2, you can still build ColossalAI from source. However, you need to manually download the cub library and copy it to the corresponding directory.
-
-```bash
-# clone the repository
-git clone https://github.com/hpcaitech/ColossalAI.git
-cd ColossalAI
-
-# download the cub library
-wget https://github.com/NVIDIA/cub/archive/refs/tags/1.8.0.zip
-unzip 1.8.0.zip
-cp -r cub-1.8.0/cub/ colossalai/kernel/cuda_native/csrc/kernels/include/
-
-# install
-BUILD_EXT=1 pip install --no-build-isolation .
-```
-
 <p align="right">(<a href="#top">back to top</a>)</p>
 
 ## Use Docker
 
-### Pull from DockerHub
+### Pull from DockerHub (CUDA GPU)
 
-You can directly pull the docker image from our [DockerHub page](https://hub.docker.com/r/hpcaitech/colossalai). The image is automatically uploaded upon release.
+You can directly pull our official release image from [DockerHub](https://hub.docker.com/r/hpcaitech/colossalai):
 
+```bash
+docker pull hpcaitech/colossalai:0.6.0
+docker run -ti --gpus all --rm --ipc=host hpcaitech/colossalai:0.6.0 bash
+```
 
 ### Build On Your Own
 
-Run the following command to build a docker image from Dockerfile provided.
-
-> Building Colossal-AI from scratch requires GPU support, you need to use Nvidia Docker Runtime as the default when doing `docker build`. More details can be found [here](https://stackoverflow.com/questions/59691207/docker-build-with-nvidia-runtime).
-> We recommend you install Colossal-AI from our [project page](https://www.colossalai.org) directly.
-
+No GPU is required on the build host — CUDA extensions cross-compile automatically for Ampere/Ada/Hopper/Blackwell architectures:
 
 ```bash
 cd ColossalAI
-docker build -t colossalai ./docker
+docker build -f docker/Dockerfile -t colossalai:0.6.0 .
+docker run -ti --gpus all --rm --ipc=host colossalai:0.6.0 bash
 ```
 
-Run the following command to start the docker container in interactive mode.
-
-```bash
-docker run -ti --gpus all --rm --ipc=host colossalai bash
-```
+For **Ascend 910B NPU** and **Cosmos3 World Model** container setup, please refer to [`docker/torch213-npu/README.md`](docker/torch213-npu/README.md) and [`examples/worldmodel/cosmos3/README.md`](examples/worldmodel/cosmos3/README.md).
 
 <p align="right">(<a href="#top">back to top</a>)</p>
 
@@ -581,6 +588,15 @@ You may contact us or participate in the following ways:
 3. Send your official proposal to email contact@hpcaitech.com
 
 Thanks so much to all of our amazing contributors!
+
+### Special Thanks — `v0.6.0` Core Volunteers
+We extend special gratitude to the external volunteer maintainers who drove the PyTorch 2.13, Transformers v5, frontier model, and 3-layer CI modernization in `v0.6.0`:
+
+- **@b1ack-j** — CUDA wheel cross-compilation fixes & shared explicit Attention backends
+- **@Icarus1411** — ShardFormer Transformers 5.17 migration (Qwen2 / Qwen3 / ViT / Whisper)
+- **@kiseki-zj** — Torch 2.13 / Transformers 5.17 CI upgrades, Ouro, LLaDA & Masked Diffusion Objectives
+- **@refinedheart** — ShardFormer Transformers 5.17 migration (Llama / Mixtral / DeepSeek-V3 / BERT), EP MoE & Gemini fixes
+- **@richardoo-707** — 3-layer containerized CI, fork-safe PR gate, Gemma 4 & DiffusionGemma support
 
 <a href="https://github.com/hpcaitech/ColossalAI/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=hpcaitech/ColossalAI"  width="800px"/>

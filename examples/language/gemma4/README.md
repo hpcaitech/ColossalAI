@@ -12,7 +12,7 @@ personal directory. Available host memory is not a guarantee of a container's me
 
 ```bash
 export TORCH_EXTENSIONS_DIR=/your/personal/cache/torch_extensions
-MODEL=/mnt/beegfs/ColossalAI/shared-cache/hub/models--google--gemma-4-E4B/snapshots/411aa17b749aa952df1359d2dcea73917a544d9a
+MODEL=/path/to/gemma-4-E4B
 torchrun --nnodes=1 --nproc_per_node=1 --master_addr=127.0.0.1 --master_port=29500 \
   examples/language/gemma4/train.py \
   --model "$MODEL" --output /your/personal/results/e4b-run-001 \
@@ -66,7 +66,7 @@ Run from a clean, pushed commit, after allocating the devices and installing thi
 new report path for each run. The team submission directory for E2B is:
 
 ```text
-/mnt/beegfs/ColossalAI/shared-results/numerics/2C/transformers_gemma4_e2b_for_causal_lm/<YYYYMMDD>-<commit>.json
+<shared-results-dir>/numerics/2C/transformers_gemma4_e2b_for_causal_lm/<YYYYMMDD>-<commit>.json
 ```
 
 ```bash

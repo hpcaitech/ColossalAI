@@ -20,20 +20,15 @@
    [![slack badge](https://img.shields.io/badge/Slack-join-blueviolet?logo=slack&amp)](https://github.com/hpcaitech/public_assets/tree/main/colossalai/contact/slack)
    [![WeChat badge](https://img.shields.io/badge/微信-加入-green?logo=wechat&amp)](https://raw.githubusercontent.com/hpcaitech/public_assets/main/colossalai/img/WeChat.png)
 
-   | [English](README.md) | [中文](README-zh-Hans.md) |
+   | [English](../README.md) | [中文](README-zh-Hans.md) |
 
 </div>
 
 ## 新闻
+* [2026/12] **Colossal-AI v0.6.0 发布**：原生支持 **昇腾 Ascend NPU 与 Cosmos3 世界模型训练**，全面升级至 **PyTorch 2.5–2.13 (CUDA 13.0) 与 Transformers 5.17.0**，新增 **Qwen3-MoE、Gemma 4、DiffusionGemma、Ouro、LLaDA、Muon 与 OrScale**！[[发布说明]](https://github.com/hpcaitech/ColossalAI/releases/tag/v0.6.0) [[路线图与分诊规则]](https://github.com/hpcaitech/ColossalAI/issues/6620)
+* [2026/12] **昇腾 NPU 世界模型训练**：端到端 **Cosmos3** Vision+Action SFT 训练方案已在 **48 卡昇腾 910B2 NPU** 上完成验证，支持 Ulysses CP、HSDP、选择性重计算与 NPU 融合算子。[[代码]](https://github.com/hpcaitech/ColossalAI/tree/main/examples/worldmodel/cosmos3) [[NPU 镜像]](https://github.com/hpcaitech/ColossalAI/tree/main/docker/torch213-npu)
 * [2025/02] [DeepSeek 671B Fine-Tuning Guide Revealed—Unlock the Upgraded DeepSeek Suite with One Click, AI Players Ecstatic!](https://company.hpc-ai.com/blog/shocking-release-deepseek-671b-fine-tuning-guide-revealed-unlock-the-upgraded-deepseek-suite-with-one-click-ai-players-ecstatic)
 * [2024/12] [The development cost of video generation models has saved by 50%! Open-source solutions are now available with H200 GPU vouchers](https://company.hpc-ai.com/blog/the-development-cost-of-video-generation-models-has-saved-by-50-open-source-solutions-are-now-available-with-h200-gpu-vouchers) [[code]](https://github.com/hpcaitech/Open-Sora/blob/main/scripts/train.py) [[vouchers]](https://colossalai.org/zh-Hans/docs/get_started/bonus/)
-* [2024/10] [How to build a low-cost Sora-like app? Solutions for you](https://company.hpc-ai.com/blog/how-to-build-a-low-cost-sora-like-app-solutions-for-you)
-* [2024/09] [Singapore Startup HPC-AI Tech Secures 50 Million USD in Series A Funding to Build the Video Generation AI Model and GPU Platform](https://company.hpc-ai.com/blog/singapore-startup-hpc-ai-tech-secures-50-million-usd-in-series-a-funding-to-build-the-video-generation-ai-model-and-gpu-platform)
-* [2024/09] [Reducing AI Large Model Training Costs by 30% Requires Just a Single Line of Code From FP8 Mixed Precision Training Upgrades](https://company.hpc-ai.com/blog/reducing-ai-large-model-training-costs-by-30-requires-just-a-single-line-of-code-from-fp8-mixed-precision-training-upgrades)
-* [2024/06] [Open-Sora Continues Open Source: Generate Any 16-Second 720p HD Video with One Click, Model Weights Ready to Use](https://hpc-ai.com/blog/open-sora-from-hpc-ai-tech-team-continues-open-source-generate-any-16-second-720p-hd-video-with-one-click-model-weights-ready-to-use)
-* [2024/05] [Large AI Models Inference Speed Doubled, Colossal-Inference Open Source Release](https://hpc-ai.com/blog/colossal-inference)
-* [2024/04] [Open-Sora Unveils Major Upgrade: Embracing Open Source with Single-Shot 16-Second Video Generation and 720p Resolution](https://hpc-ai.com/blog/open-soras-comprehensive-upgrade-unveiled-embracing-16-second-video-generation-and-720p-resolution-in-open-source)
-* [2024/04] [Most cost-effective solutions for inference, fine-tuning and pretraining, tailored to LLaMA3 series](https://hpc-ai.com/blog/most-cost-effective-solutions-for-inference-fine-tuning-and-pretraining-tailored-to-llama3-series)
 
 ## 目录
 <ul>
@@ -42,6 +37,8 @@
  <li>
    <a href="#Colossal-AI-in-the-Real-World">Colossal-AI 成功案例</a>
    <ul>
+     <li><a href="#Cosmos3-World-Model-on-Ascend-NPU">昇腾 NPU 与 CUDA 上的 Cosmos3 世界模型训练</a></li>
+     <li><a href="#Modern-Models-and-Optimizers-v060">v0.6.0 前沿模型与优化器支持</a></li>
      <li><a href="#Open-Sora">Open-Sora：全面开源类Sora模型参数和所有训练细节</a></li>
      <li><a href="#Colossal-LLaMA-2">Colossal-LLaMA-2: 千元预算半天训练，效果媲美主流大模型，开源可商用中文LLaMA-2</a></li>
      <li><a href="#ColossalChat">ColossalChat：完整RLHF流程0门槛克隆ChatGPT</a></li>
@@ -121,6 +118,35 @@ Colossal-AI 为您提供了一系列并行组件。我们的目标是让您的�
 <p align="right">(<a href="#top">返回顶端</a>)</p>
 
 ## Colossal-AI 成功案例
+### 昇腾 NPU 与 CUDA 上的 Cosmos3 世界模型训练
+<a id="Cosmos3-World-Model-on-Ascend-NPU"></a>
+
+Colossal-AI 提供对齐上游数值、可扩展的 **Cosmos3 Vision+Action SFT** 世界模型训练全链路，同时支持 **华为昇腾 Ascend 910B NPU** 与 **NVIDIA CUDA GPU**（已在 **48 卡昇腾 910B2 NPU**、6 机 × 8 卡、Global Batch 8064 规模完成验证）：
+[[代码]](https://github.com/hpcaitech/ColossalAI/tree/main/examples/worldmodel/cosmos3)
+[[训练框架]](https://github.com/hpcaitech/ColossalAI/tree/main/examples/worldmodel/cosmos3_harness)
+[[NPU 镜像]](https://github.com/hpcaitech/ColossalAI/tree/main/docker/torch213-npu)
+
+- **对齐上游数值契约**：与 `nvidia/cosmos-framework` DROID 数据与 loss 契约对齐（BF16 在线 VAE 编码、FP32 fractional mRoPE 与 rectified-flow 目标、确定性数据增强与断点续训 RNG）。
+- **DiT 混合并行**：内置 `TwoWayAttention` 与 `SegmentedAttention` ShardFormer 策略，支持 **Ulysses 序列并行 (`--sp-size`)**、**HSDP (`--hsdp-shard-size`)**、选择性激活重计算以及零阻塞异步 safetensors 检查点保存。
+- **昇腾 NPU 全栈加速**：原生 NPU FlashAttention、可选 `--dit-norm-kernel`（`torch_npu.npu_rms_norm` 精确反向）、TileLang VAE 归一化算子与 NUMA 亲和性绑核。
+
+<p align="right">(<a href="#top">返回顶端</a>)</p>
+
+### v0.6.0 前沿模型与优化器支持
+<a id="Modern-Models-and-Optimizers-v060"></a>
+
+基于 **PyTorch 2.5–2.13 (CUDA 13.0)** 与 **Transformers 5.17.0** 全面升级（兼容边界详见 [`docs/HF5-COMPATIBILITY.md`](./HF5-COMPATIBILITY.md)）：
+
+| 类别 | 支持模型 / 特性 | 核心亮点 |
+|---|---|---|
+| **世界模型** | **Cosmos3** (Edge) | Two-Way Attention、Ulysses CP、HSDP、昇腾 NPU & CUDA |
+| **MoE 与自回归 LLM** | **Qwen3-MoE**、**Gemma 4** (E2B / E4B / 26B-A4B)、Llama、Qwen2、Qwen3、Mixtral、DeepSeek-V3 | 统一 `EPMoELayer`、EP 权重保存、TP/PP/EP/SP |
+| **扩散与循环 LLM** | **DiffusionGemma**、**Ouro** (1.4B / 2.6B)、**LLaDA**、**LLaDA2** | 共享 Masked Diffusion 目标、HF5 远程代码适配 |
+| **优化器** | **Muon**、**OrScale**、**OrScale-LM**、HybridAdam、CPUAdam、CAME、GaLore | 支持 `LowLevelZeRO` 整矩阵正交化 |
+| **注意力与基础设施** | `ColoAttention` (`FA3`/`FA2`/`SDPA`/varlen)、数值对齐与性能基准套件 | 吞吐、MFU、峰值显存、FSDP2 基线对比 |
+
+<p align="right">(<a href="#top">返回顶端</a>)</p>
+
 ### Open-Sora
 
 [Open-Sora](https://github.com/hpcaitech/Open-Sora)：全面开源类Sora模型参数和所有训练细节
@@ -412,11 +438,11 @@ Colossal-AI 为您提供了一系列并行组件。我们的目标是让您的�
 
 环境要求:
 
-- PyTorch >= 2.1
-- Python >= 3.10 且 < 3.13
-- CUDA >= 11.0
-- [NVIDIA GPU Compute Capability](https://developer.nvidia.com/cuda-gpus) >= 7.0 (V100/RTX20 and higher)
-- Linux OS
+- **PyTorch**: `>= 2.5, < 2.14`（GPU CI 与发版基线：**PyTorch 2.13 + CUDA 13.0**；昇腾 NPU：**PyTorch 2.13 + torch_npu / CANN 9.1**）
+- **Transformers & Diffusers**: `transformers==5.17.0`、`diffusers==0.40.0`（旧模型迁移请参考 [`docs/HF5-COMPATIBILITY.md`](./HF5-COMPATIBILITY.md)）
+- **Python**: `>= 3.10` 且 `< 3.13`
+- **CUDA**: `>= 12.1`（推荐 `>= 12.8` / `13.0`；CUDA 13.0 下 [NVIDIA GPU Compute Capability](https://developer.nvidia.com/cuda-gpus) `>= 7.5`，支持 Ampere/Ada/Hopper/Blackwell）
+- **操作系统**: Linux（CUDA GPU 使用 `x86_64`；昇腾 NPU 使用 `ARM64`）
 
 如果你遇到安装问题，可以向本项目 [反馈](https://github.com/hpcaitech/ColossalAI/issues/new/choose)。
 
@@ -463,34 +489,33 @@ pip install .
 我们默认在`pip install`时不安装PyTorch扩展，而是在运行时临时编译，如果你想要提前安装这些扩展的话（在使用融合优化器时会用到），可以使用一下命令。
 
 ```shell
-BUILD_EXT=1 pip install .
+BUILD_EXT=1 pip install --no-build-isolation .
 ```
 
 <p align="right">(<a href="#top">返回顶端</a>)</p>
 
 ## 使用 Docker
 
-### 从DockerHub获取镜像
+### 从 DockerHub 获取镜像（CUDA GPU）
 
-您可以直接从我们的[DockerHub主页](https://hub.docker.com/r/hpcaitech/colossalai)获取最新的镜像，每一次发布我们都会自动上传最新的镜像。
+您可以直接从我们的 [DockerHub 主页](https://hub.docker.com/r/hpcaitech/colossalai) 拉取官方发布镜像：
+
+```bash
+docker pull hpcaitech/colossalai:0.6.0
+docker run -ti --gpus all --rm --ipc=host hpcaitech/colossalai:0.6.0 bash
+```
 
 ### 本地构建镜像
 
-运行以下命令从我们提供的 docker 文件中建立 docker 镜像。
-
-> 在Dockerfile里编译Colossal-AI需要有GPU支持，您需要将Nvidia Docker Runtime设置为默认的Runtime。更多信息可以点击[这里](https://stackoverflow.com/questions/59691207/docker-build-with-nvidia-runtime)。
-> 我们推荐从[项目主页](https://www.colossalai.org)直接下载Colossal-AI.
+构建宿主机无需 GPU，CUDA 扩展会自动针对 Ampere/Ada/Hopper/Blackwell 架构交叉编译：
 
 ```bash
 cd ColossalAI
-docker build -t colossalai ./docker
+docker build -f docker/Dockerfile -t colossalai:0.6.0 .
+docker run -ti --gpus all --rm --ipc=host colossalai:0.6.0 bash
 ```
 
-运行以下命令从以交互式启动 docker 镜像.
-
-```bash
-docker run -ti --gpus all --rm --ipc=host colossalai bash
-```
+如需 **昇腾 910B NPU** 与 **Cosmos3 世界模型** 容器环境，请参考 [`docker/torch213-npu/README.md`](../docker/torch213-npu/README.md) 与 [`examples/worldmodel/cosmos3/README.md`](../examples/worldmodel/cosmos3/README.md)。
 
 <p align="right">(<a href="#top">返回顶端</a>)</p>
 
@@ -511,6 +536,15 @@ docker run -ti --gpus all --rm --ipc=host colossalai bash
 3. 发送你的正式合作提案到 contact@hpcaitech.com
 
 真诚感谢所有贡献者！
+
+### 特别鸣谢 — `v0.6.0` 核心社区志愿者
+衷心感谢在 `v0.6.0` 周期中主力推进 PyTorch 2.13、Transformers v5、前沿模型与三层 CI 现代化的外部社区志愿者：
+
+- **@b1ack-j** — CUDA 扩展交叉编译修复与共享显式 Attention 后端
+- **@Icarus1411** — ShardFormer Transformers 5.17 迁移（Qwen2 / Qwen3 / ViT / Whisper）
+- **@kiseki-zj** — Torch 2.13 / Transformers 5.17 CI 升级，Ouro、LLaDA 与 Masked Diffusion 目标
+- **@refinedheart** — ShardFormer Transformers 5.17 迁移（Llama / Mixtral / DeepSeek-V3 / BERT）、EP MoE 与 Gemini 修复
+- **@richardoo-707** — 三层容器化 CI、Fork 安全 PR 门禁、Gemma 4 与 DiffusionGemma 支持
 
 <a href="https://github.com/hpcaitech/ColossalAI/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=hpcaitech/ColossalAI"  width="800px"/>
