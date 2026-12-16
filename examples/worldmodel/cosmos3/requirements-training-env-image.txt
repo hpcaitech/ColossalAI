@@ -1,0 +1,86 @@
+# The packages the base image supplies, as the published training run's environment reported them.
+#
+# This file is an inventory, not an install set. Nothing here is installed by the README's steps: these
+# packages are already present in the image the recipe starts from, and the training venv is built with
+# `--system-site-packages` so it sees them. The file exists so that "what else was in that environment"
+# has a checkable answer, which requirements-training-env.txt refers to.
+#
+# Measured 2026-12-16 inside the container that produced the published run, against the base image pinned
+# by digest in README.md. Regenerate with, from inside that image:
+#
+#     <venv>/bin/python  -m pip freeze   # the venv: 174 packages
+#     /usr/local/python3.12.13/bin/python -m pip freeze   # the image interpreter: 61 packages
+#
+# Counts, so a reader can check the split: of the venv's 174 packages, 34 come from `file:///` paths --
+# the CANN installer put them in the image's own interpreter, and no index carries them. The image
+# interpreter reports 61 packages; 33 of the 34 CANN names are among them (`torchvision` is the one that
+# is not). The remaining 28 are ordinary packages the image already had, one of which is
+# `colossalai==0.5.0` -- `pip install -e .` shadows that one, so 27 are what the recipe actually relies on.
+
+# --- Group 1: installed by the CANN installer from file:/// paths (34). Not installable from an index;
+# they arrive with the base image. Versions are the image's, not pinned here, because the digest pins them.
+# affinity-sched
+# asc_op_compile_base
+# asc_opc_tool
+# auto_tune
+# cann_ops_transformer
+# cannsim
+# dataflow
+# es_cv
+# es_hccl
+# es_math
+# es_nn
+# es_transformer
+# ge-py
+# hccl
+# llm_datadist
+# llm_datadist_v1
+# mindstudio-kl
+# mindstudio-kpp
+# mindstudio-opgen
+# mindstudio-opst
+# ms_service_profiler
+# msobjdump
+# mspti
+# op_compile_tool
+# opc_tool
+# optype_collector
+# pypto
+# schedule_search
+# show_kernel_debug_data
+# superkernel
+# te
+# torch
+# torch_npu
+# torchvision
+
+# --- Group 2: already in the image at these versions (28 listed; `colossalai` is shadowed by the
+# editable install, leaving the 27 the recipe relies on). Listed for verification, not installation.
+# ===IMAGE===
+# absl-py==2.5.0
+# attrs==26.1.0
+# certifi==2026.7.22
+# cffi==2.1.0
+# charset-normalizer==3.4.9
+# colossalai==0.5.0
+# Cython==3.2.9
+# decorator==5.3.1
+# filelock==3.32.5
+# fsspec==2026.7.0
+# idna==3.18
+# Jinja2==3.1.6
+# MarkupSafe==3.0.3
+# mpmath==1.3.0
+# networkx==3.6.1
+# numpy==2.5.1
+# pathlib2==2.3.7.post1
+# protobuf==3.20.0
+# psutil==7.2.2
+# pycparser==3.0
+# PyYAML==6.0.3
+# requests==2.34.2
+# scipy==1.18.0
+# setuptools==84.0.0
+# six==1.17.0
+# sympy==1.14.0
+# urllib3==2.7.0

@@ -43,7 +43,7 @@ from colossalai.tensor.colo_parameter import ColoParameter
 from colossalai.tensor.d_tensor.api import is_customized_distributed_tensor, is_distributed_tensor
 from colossalai.tensor.moe_tensor.grad_sync import GradSyncSpec
 from colossalai.tensor.param_op_hook import ColoParamOpHookManager
-from colossalai.zero.low_level import LowLevelZeroOptimizer
+from colossalai.zero.low_level import GradientOrderConfig, LowLevelZeroOptimizer
 from colossalai.zero.low_level.zero_hook import ZeroOpHook, wait_all_gather_handle
 
 from .pp_plugin_base import PipelinePluginBase
@@ -63,6 +63,24 @@ def _is_tp_split(param: Tensor) -> bool:
     return is_distributed_tensor(param) or is_customized_distributed_tensor(param)
 
 
+def _seed_data_loader_worker(worker_id: int, seed: int, threads: int = 0) -> None:
+    """Seed one dataloader worker process, and optionally restore its intra-op thread count.
+
+    The function lives at module scope and takes its seed through :func:`functools.partial` so that a loader built
+    with ``multiprocessing_context="spawn"`` can pickle it; a closure defined inside ``prepare_dataloader`` cannot be
+    pickled, and such a loader failed before yielding its first batch.
+
+    PyTorch's worker loop calls ``torch.set_num_threads(1)`` before this hook, so a caller that wants parallel
+    elementwise transforms inside a worker has to set the count here; ``OMP_NUM_THREADS`` alone does nothing for
+    dataloader workers.
+    """
+    if threads > 0:
+        torch.set_num_threads(threads)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    random.seed(seed)
+
+
 class HybridParallelModule(ModelWrapper, AMPModelMixin):
     def __init__(
         self,
@@ -76,7 +94,9 @@ class HybridParallelModule(ModelWrapper, AMPModelMixin):
         ddp_config: dict,
         custom_policy: Policy,
         overlap_allgather: bool = False,
+        cast_inputs: bool = True,
         use_fp8: bool = False,
+        cast_buffers: bool = True,
     ) -> None:
         self.stage_manager = shard_config.pipeline_stage_manager
         self.shard_config = shard_config
@@ -108,12 +128,31 @@ class HybridParallelModule(ModelWrapper, AMPModelMixin):
         elif precision == "bf16":
             self.mixed_precision = torch.bfloat16
         if self.mixed_precision is not None:
-            module = module.to(self.mixed_precision)
+            if cast_buffers:
+                module = module.to(self.mixed_precision)
+            else:
+                # Parameters only. ``Module.to(dtype)`` casts buffers as well, which is right for a buffer
+                # that holds activations and wrong for one that holds a constant whose *value* matters.
+                # A rotary frequency table is the case that motivated this: ``rotary_emb.inv_freq`` moves by
+                # relL2 4.2e-04 in bfloat16, and multiplied by a position of 15163 that is a phase error of
+                # radians rather than of last bits. PyTorch's own FSDP keeps the two apart for this reason --
+                # ``MixedPrecisionPolicy`` takes ``param_dtype`` and ``buffer_dtype`` separately.
+                for param in module.parameters():
+                    if param.is_floating_point():
+                        param.data = param.data.to(self.mixed_precision)
         module = module.to(get_accelerator().get_current_device())
 
         # setting input type cast when using mixed precision
+        #
+        # ``cast_inputs=False`` leaves the forward's arguments alone. The cast below is indiscriminate: it takes
+        # every floating-point tensor in args and kwargs, which is right for activations and wrong for an
+        # argument whose *value* matters rather than its precision. A positional index is the case that
+        # motivated the switch -- fractional mRoPE positions reaching 15163.8 come back off by up to 17 whole
+        # positions in bfloat16, so the rotary embedding is computed at the wrong place in the sequence. With
+        # the cast off, the caller is responsible for handing the model the dtype it wants, which is also what
+        # ``LowLevelZeroPlugin(cast_inputs=False)`` already means.
         self.convert_fn = None
-        if self.mixed_precision is not None:
+        if self.mixed_precision is not None and cast_inputs:
             self.convert_fn = partial(_convert_floating_point, dtype=self.mixed_precision)
 
         # setting ddp configs
@@ -699,7 +738,11 @@ class HybridParallelZeroOptimizer(LowLevelZeroOptimizer):
         overlap_allgather: bool = False,
         fp8_communication: bool = False,
         grad_norm_process_group: Optional[ProcessGroup] = None,
+        replica_group: Optional[ProcessGroup] = None,  # the HSDP replica pg for the second-level grad all-reduce
         grad_sync_plan: Optional[Dict[torch.nn.Parameter, GradSyncSpec]] = None,
+        gradient_order: Optional[Union[List[torch.nn.Parameter], GradientOrderConfig]] = None,
+        allgather_bucket_size: Optional[int] = None,
+        reuse_fp32_grad: bool = False,
     ):
         self.model = model
         self.param_info = param_info
@@ -707,6 +750,8 @@ class HybridParallelZeroOptimizer(LowLevelZeroOptimizer):
         self.shared_params = model.shared_params
         self.tp_pg = tp_process_group
         self.pp_pg = pp_process_group
+        if use_pipeline and gradient_order is not None:
+            raise ValueError("gradient_order is not supported with pipeline parallelism")
         if use_pipeline:
             reinitialize_optimizer(optimizer, model)
         super().__init__(
@@ -727,12 +772,16 @@ class HybridParallelZeroOptimizer(LowLevelZeroOptimizer):
             partition_grad=partition_grad,
             cpu_offload=cpu_offload,
             dp_process_group=dp_process_group,
+            replica_group=replica_group,
             forced_dtype=forced_dtype,
             overlap_allgather=overlap_allgather,
             fp8_communication=fp8_communication,
             backward_context=model._hook_context,
             grad_norm_process_group=grad_norm_process_group,
             grad_sync_plan=grad_sync_plan,
+            gradient_order=gradient_order,
+            allgather_bucket_size=allgather_bucket_size,
+            reuse_fp32_grad=reuse_fp32_grad,
         )
 
     def sync_dp_grads(self):
@@ -932,6 +981,8 @@ class HybridParallelPlugin(PipelinePluginBase):
         zero_bucket_size_in_m (int, optional): Gradient reduce bucket size in million elements when using ZeRO. Defaults to 12.
         cpu_offload (bool, optional): Whether to open cpu_offload when using ZeRO. Defaults to False.
         communication_dtype (torch.dtype, optional): Communication dtype when using ZeRO. If not specified, the dtype of param will be used. Defaults to None.
+        zero_gradient_order (List[str], optional): Identical trainable parameter names in reduction order on every rank.
+            For data parallel ZeRO-2 with non-reentrant backward. Reduced gradients are kept in FP32.
         overlap_communication (bool, optional): Whether to overlap communication and computation when using ZeRO. Defaults to True.
         custom_policy (Policy, optional): Custom policy for Shardformer. Defaults to None.
         pp_style (str, optional): The style for pipeline parallelism. Defaults to '1f1b'.
@@ -940,12 +991,30 @@ class HybridParallelPlugin(PipelinePluginBase):
         enable_metadata_cache (bool, optional): Whether to enable metadata cache for pipeline parallelism. Defaults to True.
         make_vocab_size_divisible_by (int, optional): it's used when padding the vocabulary size, to make it choose an faster kenel. Default to 64.
         fp8_communication (bool, optional): Whether to enable fp8 communication. Defaults to False.
+        cast_inputs (bool, optional): Whether to cast every floating-point argument of the model's forward to the
+            mixed-precision dtype. Defaults to True. Set it to False when an argument carries a value whose
+            magnitude matters, such as a positional index: the cast is indiscriminate, and bfloat16 cannot hold
+            a position of 15163.8 closer than 16. With it off, the caller casts the activations itself.
         use_fp8 (bool, optional): Whether to enable fp8 mixed precision training. Defaults to False.
+        cast_buffers (bool, optional): Whether the mixed-precision cast reaches the model's buffers as well as
+            its parameters. Defaults to True, which is what ``Module.to(dtype)`` does. Pass False for a model
+            whose buffers hold constants whose value matters -- a rotary frequency table, a position index --
+            and the parameters are cast while the buffers stay as the model built them.
         overlap_p2p (bool, optional): Whether to overlap the p2p communication in pipeline parallelism
         inner_ring_size (int, optional): The inner ring size of 2D Ring Attention when sp mode is "ring_attn".
             It's advisable to not tune this (especially in single-node settings) and let it be heuristically set based on topology by default.
+        hsdp_shard_size (int, optional): Size of the group ZeRO shards (and reduce-scatters) inside, i.e. hybrid
+            sharded data parallelism. The data parallel group is cut into `hsdp_shard_size` contiguous shards, and
+            gradients are summed across the resulting replica groups with a second, shard-sized all-reduce. Leave it
+            at None to shard across the whole data parallel group, as plain ZeRO does. Defaults to None.
 
     """
+
+    #: Defaults for a subclass that defines its own ``__init__`` without forwarding this one's
+    #: arguments; at the class level, such a subclass keeps exactly the behaviour it had before these
+    #: switches existed.
+    cast_inputs: bool = True
+    cast_buffers: bool = True
 
     def __init__(
         self,
@@ -993,11 +1062,28 @@ class HybridParallelPlugin(PipelinePluginBase):
         overlap_p2p: bool = True,
         overlap_allgather: bool = False,
         fp8_communication: bool = False,
+        cast_inputs: bool = True,
         use_fp8: bool = False,
         inner_ring_size: int = None,
+        cast_buffers: bool = True,
+        hsdp_shard_size: Optional[int] = None,
+        zero_gradient_order: Optional[Union[List[str], GradientOrderConfig]] = None,
+        zero_allgather_bucket_size_in_m: Optional[int] = None,
+        zero_reuse_fp32_grad: bool = False,
     ) -> None:
         super().__init__()
         self.logger = get_dist_logger()
+        if zero_gradient_order is not None:
+            if isinstance(zero_gradient_order, GradientOrderConfig):
+                if zero_stage != 2 or pp_size != 1 or use_fp8:
+                    raise ValueError("GradientOrderConfig requires ZeRO-2 without pipeline parallelism or FP8")
+                self.zero_gradient_order = zero_gradient_order
+            else:
+                if zero_stage != 2 or tp_size != 1 or pp_size != 1 or sp_size != 1 or hsdp_shard_size is not None:
+                    raise ValueError("zero_gradient_order list supports pure data parallel ZeRO-2")
+                self.zero_gradient_order = tuple(zero_gradient_order)
+        else:
+            self.zero_gradient_order = None
 
         assert (
             dist.get_world_size() % (tp_size * pp_size) == 0
@@ -1035,6 +1121,7 @@ class HybridParallelPlugin(PipelinePluginBase):
                 sp_size == 1 or sp_size is None
             ), f"You should not set sp_size when sequence parallelism is not enabled."
             self.sp_size = 1
+            self.sequence_parallelism_mode = None
 
         self.tp_size = tp_size
         self.pp_size = pp_size
@@ -1046,7 +1133,9 @@ class HybridParallelPlugin(PipelinePluginBase):
         self.enable_flash_attention = enable_flash_attention
         self.enable_jit_fused = enable_jit_fused
         self.enable_sequence_parallelism = enable_sequence_parallelism
+        self.cast_inputs = cast_inputs
         self.use_fp8 = use_fp8
+        self.cast_buffers = cast_buffers
         if dp_outside:
             self.dp_axis, self.pp_axis, self.tp_axis, self.sp_axis = 0, 1, 2, 3
             self.pg_mesh = ProcessGroupMesh(self.dp_size, self.pp_size, self.tp_size, self.sp_size)
@@ -1151,6 +1240,29 @@ class HybridParallelPlugin(PipelinePluginBase):
         else:
             self.mixed_dp_group = self.dp_group
 
+        # HSDP shards the mixed DP group in rank order, then all-reduces matching shards across replicas.
+        # These logical groups are node-local only if the launcher assigns ranks that way. Without
+        # hsdp_shard_size the mixed DP group remains one shard group, as in ordinary ZeRO.
+        self.dp_shard_size = self.dp_size if hsdp_shard_size is None else hsdp_shard_size
+        if self.dp_shard_size < 1 or self.dp_size % self.dp_shard_size != 0:
+            raise ValueError(
+                f"hsdp_shard_size ({self.dp_shard_size}) must divide the data parallel size ({self.dp_size})."
+            )
+        self.dp_replicate_size = self.dp_size // self.dp_shard_size
+        if self.dp_replicate_size > 1:
+            # HSDP is a ZeRO gradient reduction (reduce-scatter inside the shard group, all-reduce across replicas).
+            # With zero_stage=0 there is no ZeRO optimizer to carry it: the plugin would build DDP over the whole
+            # data parallel group, and the shard size would silently have no effect. Refuse rather than mislead.
+            if self.zero_stage == 0:
+                raise ValueError(
+                    f"hsdp_shard_size={hsdp_shard_size} requests hybrid sharded data parallelism, which is a ZeRO "
+                    "gradient reduction; it cannot be combined with zero_stage=0. Set zero_stage to 1 or 2, or "
+                    "leave hsdp_shard_size unset."
+                )
+            self.shard_group, self.replica_group = self._create_hsdp_groups(self.dp_shard_size)
+        else:
+            self.shard_group, self.replica_group = self.mixed_dp_group, None
+
         self.shard_config = ShardConfig(
             tensor_parallel_process_group=self.tp_group,
             sequence_parallel_process_group=self.sp_group,
@@ -1161,7 +1273,7 @@ class HybridParallelPlugin(PipelinePluginBase):
             enable_flash_attention=self.enable_flash_attention,
             enable_jit_fused=self.enable_jit_fused,
             enable_sequence_parallelism=enable_sequence_parallelism,
-            sequence_parallelism_mode=sequence_parallelism_mode,
+            sequence_parallelism_mode=self.sequence_parallelism_mode,
             parallel_output=parallel_output,
             make_vocab_size_divisible_by=make_vocab_size_divisible_by,
             gradient_checkpoint_config=gradient_checkpoint_config,
@@ -1190,8 +1302,14 @@ class HybridParallelPlugin(PipelinePluginBase):
             static_graph=static_graph,
         )
 
+        if zero_allgather_bucket_size_in_m is not None and zero_allgather_bucket_size_in_m < 1:
+            raise ValueError("zero_allgather_bucket_size_in_m must be positive")
         self.zero_config = dict(
             reduce_bucket_size=zero_bucket_size_in_m * 1024 * 1024,
+            allgather_bucket_size=(
+                None if zero_allgather_bucket_size_in_m is None else zero_allgather_bucket_size_in_m * 1024 * 1024
+            ),
+            reuse_fp32_grad=bool(zero_reuse_fp32_grad),
             communication_dtype=communication_dtype,
             overlap_communication=overlap_communication,
             cpu_offload=cpu_offload,
@@ -1239,6 +1357,46 @@ class HybridParallelPlugin(PipelinePluginBase):
     def control_checkpoint_io(self) -> bool:
         return True
 
+    def _create_hsdp_groups(self, shard_size: int) -> Tuple[ProcessGroup, ProcessGroup]:
+        """Create the shard and replica groups of hybrid sharded data parallelism.
+
+        The data parallel group is the cartesian product of the dp and sp axes. Its members, read in mesh order, are
+        cut into contiguous `shard_size` shards: a shard group is the unit ZeRO partitions, reduce-scatters and
+        all-gathers inside, so keeping it inside a node keeps those collectives off the inter-node fabric. The rank at
+        the same offset of every shard forms a replica group, over which the second-level gradient all-reduce runs.
+
+        Every rank creates all of the groups in the same order, which is what ``dist.new_group`` requires; a rank only
+        keeps the two groups it belongs to.
+
+        Args:
+            shard_size (int): Number of data parallel ranks that share one sharded copy of the model.
+
+        Returns:
+            Tuple[ProcessGroup, ProcessGroup]: The shard group and the replica group of this rank.
+        """
+        mesh_shape = self.pg_mesh.shape
+        axes = [self.dp_axis, self.sp_axis]
+        reduced_shape = list(mesh_shape)
+        for axis in axes:
+            reduced_shape[axis] = 1
+        indices = [list(range(mesh_shape[axis])) for axis in axes]
+        my_rank = dist.get_rank()
+        shard_group = replica_group = None
+        for base_coord in np.ndindex(*reduced_shape):
+            coords = ProcessGroupMesh.get_coords_along_axis(base_coord, axes, indices)
+            ranks = [ProcessGroupMesh.ravel(coord, mesh_shape) for coord in coords]
+            shards = [ranks[start : start + shard_size] for start in range(0, len(ranks), shard_size)]
+            for shard in shards:
+                group = dist.new_group(shard)
+                if my_rank in shard:
+                    shard_group = group
+            for offset in range(shard_size):
+                replica_ranks = [shard[offset] for shard in shards]
+                group = dist.new_group(replica_ranks)
+                if my_rank in replica_ranks:
+                    replica_group = group
+        return shard_group, replica_group
+
     def configure(
         self,
         model: Module,
@@ -1254,7 +1412,7 @@ class HybridParallelPlugin(PipelinePluginBase):
         zero_config = deepcopy(self.zero_config)
 
         # Replace with distributed implementation if exists
-        optimizer = cast_to_distributed(optimizer)
+        optimizer = cast_to_distributed(optimizer, lr_scheduler)
         if isinstance(optimizer, DistGaloreAdamW) and zero_stage > 0 and self.dp_size > 0:
             self.logger.warning(
                 "Galore is only supported for Tensor Parallel and vanilla Data Parallel yet. Disabling ZeRO.",
@@ -1279,7 +1437,9 @@ class HybridParallelPlugin(PipelinePluginBase):
                 ddp_config=self.ddp_config,
                 custom_policy=self.custom_policy,
                 overlap_allgather=(self.zero_stage > 0 and self.zero_config["overlap_allgather"]),
+                cast_inputs=self.cast_inputs,
                 use_fp8=self.use_fp8,
+                cast_buffers=self.cast_buffers,
             )
         if optimizer is not None and not isinstance(optimizer, OptimizerWrapper):
             if zero_stage == 0:
@@ -1316,12 +1476,33 @@ class HybridParallelPlugin(PipelinePluginBase):
                     )
 
                 assert self.precision != "fp32", "Please set precision to 'fp16' or 'bf16' when using ZeRO."
+                if self.zero_gradient_order is not None:
+                    named_parameters = dict(model.unwrap().named_parameters())
+                    if isinstance(self.zero_gradient_order, GradientOrderConfig):
+                        cfg = self.zero_gradient_order
+                        if cfg.mode == "explicit":
+                            resolved = [
+                                named_parameters[p] if isinstance(p, str) else p for p in (cfg.parameters or ())
+                            ]
+                            zero_config["gradient_order"] = GradientOrderConfig(
+                                mode="explicit",
+                                parameters=tuple(resolved),
+                                missing_grad_policy=cfg.missing_grad_policy,
+                                fp32_reduce=cfg.fp32_reduce,
+                                round_reduced_to_grad_dtype=cfg.round_reduced_to_grad_dtype,
+                                raise_on_nonfinite=cfg.raise_on_nonfinite,
+                            )
+                        else:
+                            zero_config["gradient_order"] = cfg
+                    else:
+                        zero_config["gradient_order"] = [named_parameters[name] for name in self.zero_gradient_order]
                 optimizer = HybridParallelZeroOptimizer(
                     optimizer,
                     model,
                     use_pipeline=self.enable_pipeline_parallelism,
                     param_info=param_info,
-                    dp_process_group=self.mixed_dp_group,
+                    dp_process_group=self.shard_group,
+                    replica_group=self.replica_group,
                     tp_process_group=self.tp_group,
                     pp_process_group=self.pp_group,
                     verbose=True,
@@ -1401,6 +1582,7 @@ class HybridParallelPlugin(PipelinePluginBase):
         pin_memory=False,
         num_workers=0,
         distributed_sampler_cls=None,
+        worker_threads: int = 0,
         **kwargs,
     ):
         r"""
@@ -1434,17 +1616,11 @@ class HybridParallelPlugin(PipelinePluginBase):
         )
 
         # Deterministic dataloader
-        def seed_worker(worker_id):
-            worker_seed = seed
-            np.random.seed(worker_seed)
-            torch.manual_seed(worker_seed)
-            random.seed(worker_seed)
-
         return DataLoader(
             dataset,
             batch_size=batch_size,
             sampler=sampler,
-            worker_init_fn=seed_worker,
+            worker_init_fn=partial(_seed_data_loader_worker, seed=seed, threads=worker_threads),
             drop_last=drop_last,
             pin_memory=pin_memory,
             num_workers=num_workers,
@@ -1453,7 +1629,12 @@ class HybridParallelPlugin(PipelinePluginBase):
 
     def get_checkpoint_io(self) -> CheckpointIO:
         return HybridParallelCheckpointIO(
-            self.mixed_dp_group, self.pp_group, self.tp_group, self.sp_group, self.zero_stage
+            self.shard_group,
+            self.pp_group,
+            self.tp_group,
+            self.sp_group,
+            self.zero_stage,
+            replica_group=self.replica_group,
         )
 
     def no_sync(self, model: Module, optimizer: OptimizerWrapper) -> Iterator[None]:

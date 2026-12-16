@@ -313,7 +313,7 @@ if dist.get_world_size() > 1:
 ## Explicit Attention Backends
 
 `ColoAttention.attention(q, k, v, backend="sdpa")` accepts dense `[B, H, S, D]`
-tensors and returns a tensor in the same layout. Explicit `fa2`, `fa3` and `sdpa`
+tensors and returns a tensor in the same layout. Explicit `fa2`, `fa3`, `sdpa` and `npu`
 requests never fall back; `auto` selects a compatible implementation before
 execution. Omitting `backend` preserves the legacy mask and dispatch contract.
 The explicit API uses `is_causal` and an optional custom `attention_mask` (boolean
@@ -343,8 +343,19 @@ fullgraph compilation is not guaranteed by this option.
 
 The explicit loader uses one internal backend registry: device-specific entries
 are tried in registration order, followed by generic entries such as SDPA. The
-built-in CUDA order remains FA3, FA2, SDPA. Adding a device backend does not require
+built-in CUDA order is FA3, FA2, SDPA. Ascend prioritizes the `npu`
+FusionAttention backend. It accepts FP16/BF16, with boolean masks for dense
+attention and host offsets for packed attention. Packed causal calls require
+matching query and key lengths per sample. Adding a device backend does not require
 editing the shared selector; its adapter must implement the common contracts.
+
+World models can use `SegmentMaskSpec` to declare visibility between query and
+key segments. `segmented_attention` lowers full key unions and self-causal
+segments to packed calls. Each query retains one softmax over all visible keys.
+Batch-specific rectangular boolean masks use explicit dense attention.
+Cosmos3's AR/DM paths share the packed entry. These primitives can also express
+HBridge and history visibility in multi-stream world models such as CloudRobo-WM;
+the corresponding model policy integration is outside this change.
 
 FA3 is optional and uses the `flash_attn_3` training API from
 [`54b044c8`](https://github.com/Dao-AILab/flash-attention/tree/54b044c8cf897dfcc2577a665559d1bfda0bfc80/hopper).

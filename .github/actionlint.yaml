@@ -1,3 +1,4 @@
 self-hosted-runner:
   labels:
     - colossalai-e1-h20
+    - colossalai-npu-910b

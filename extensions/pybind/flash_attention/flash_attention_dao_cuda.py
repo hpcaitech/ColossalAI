@@ -94,6 +94,9 @@ class FlashAttentionDaoCudaExtension(_Extension):
             # [B, S, H, D] -> [B, H, S, D]
             return attn_output.transpose(1, 2)
 
+        # The kernel receives ``causal`` and builds the window itself, so it does not need the dense mask that
+        # ``prepare_attn_kwargs`` stops building above MEMORY_BOUND.
+        flash_attention.supports_internal_causal_window = True
         return flash_attention
 
     def load_varlen(self):

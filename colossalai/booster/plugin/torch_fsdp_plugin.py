@@ -25,6 +25,7 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import _LRScheduler as LRScheduler
 from torch.utils.data import DataLoader
 
+from colossalai.accelerator import get_accelerator
 from colossalai.checkpoint_io import CheckpointIndexFile, CheckpointIO, GeneralCheckpointIO, utils
 from colossalai.checkpoint_io.utils import (
     async_save_state_dict_shards,
@@ -34,6 +35,7 @@ from colossalai.checkpoint_io.utils import (
 from colossalai.cluster import DistCoordinator
 from colossalai.interface import ModelWrapper, OptimizerWrapper
 from colossalai.logging import get_dist_logger
+from colossalai.nn.optimizer import Muon
 from colossalai.utils.safetensors import load_flat
 
 from .dp_plugin_base import DPPluginBase
@@ -534,6 +536,11 @@ class TorchFSDPPlugin(DPPluginBase):
         dataloader: Optional[DataLoader] = None,
         lr_scheduler: Optional[LRScheduler] = None,
     ) -> Tuple[nn.Module, OptimizerWrapper, Callable, DataLoader, LRScheduler]:
+        if isinstance(optimizer, Muon):
+            raise NotImplementedError(
+                f"TorchFSDPPlugin does not support {type(optimizer).__name__}: FSDP hands the optimizer flattened "
+                "parameters in one group. Use LowLevelZeroPlugin (ZeRO stage 1 or 2) or TorchDDPPlugin."
+            )
         # A flat FSDP unit cannot mix frozen and trainable parameters with
         # use_orig_params=False. Preserve original parameters for this default
         # mixed case (e.g. a frozen vision tower and trainable text backbone).
@@ -547,7 +554,7 @@ class TorchFSDPPlugin(DPPluginBase):
             and len({p.requires_grad for p in model.parameters()}) > 1
         ):
             fsdp_kwargs.setdefault("use_orig_params", True)
-        fsdp_model = TorchFSDPModel(model, device_id=torch.cuda.current_device(), **fsdp_kwargs)
+        fsdp_model = TorchFSDPModel(model, device_id=get_accelerator().get_current_device(), **fsdp_kwargs)
 
         if self.fp8_communication:
             from colossalai.quantization.utils import patch_fsdp_params_comm_hook

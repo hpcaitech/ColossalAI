@@ -254,4 +254,4 @@ eight-rank ZeRO-3, real-weight loading or training. Record these runs separately
 
 Publish only validated final-commit reports through the existing common runner,
 with their exact scope and remaining gates, under
-`/mnt/beegfs/ColossalAI/shared-results/numerics/2C/<entry>/`.
+`<shared-results-dir>/numerics/2C/<entry>/`.

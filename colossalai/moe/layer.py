@@ -23,6 +23,8 @@ from colossalai.tensor.moe_tensor.api import (
     set_moe_tensor_ep_group,
 )
 
+from ._combine import validate_combine_mode
+from ._expert_tp import shard_expert_parameter
 from ._operation import EPGradScalerIn, EPGradScalerOut
 from .dispatcher import Dispatcher, NCCLAllToAllDispatcher
 from .experts import ActFn, Experts, GroupedMMExperts
@@ -59,6 +61,13 @@ class EPMoELayer(nn.Module):
         dispatcher: defaults to :class:`~colossalai.moe.dispatcher.NCCLAllToAllDispatcher`.
         experts: defaults to :class:`~colossalai.moe.experts.GroupedMMExperts`.
         expert_grad_scale: see the gradient contract above.
+        backend: ``"torch"`` (default) or the experimental, explicit opt-in ``"npu"`` backend. Explicitly supplied
+            ``dispatcher`` and ``experts`` take precedence. Selecting NPU never falls back to the eager backend.
+        combine_mode: ``"fp32"`` (default) accumulates routed contributions in fp32; ``"hf_eager"`` follows the
+            model-dtype contribution accumulation of HF eager experts. A custom dispatcher takes precedence, but an
+            explicit ``"hf_eager"`` request requires its ``combine_mode`` attribute to match.
+        tp_group: optional TP pair sharing the same routed tokens (requires EP=1). Each rank holds
+            matching gate, up and down intermediate channels.
     """
 
     def __init__(
@@ -73,13 +82,33 @@ class EPMoELayer(nn.Module):
         expert_grad_scale: ExpertGradScale = ExpertGradScale.IN_FORWARD,
         device: Optional[torch.device] = None,
         dtype: Optional[torch.dtype] = None,
+        *,
+        backend: str = "torch",
+        combine_mode: str = "fp32",
+        tp_group: Optional[ProcessGroup] = None,
     ):
         super().__init__()
+        if backend not in ("torch", "npu"):
+            raise ValueError(f"Unsupported MoE backend {backend!r}; expected 'torch' or 'npu'")
+        combine_mode = validate_combine_mode(combine_mode)
+        if (
+            dispatcher is not None
+            and combine_mode == "hf_eager"
+            and getattr(dispatcher, "combine_mode", None) != combine_mode
+        ):
+            raise ValueError("An explicit hf_eager combine_mode requires a dispatcher with combine_mode='hf_eager'")
+        self.backend = backend
         if ep_group is None and dist.is_initialized():
             ep_group = dist.group.WORLD
         self.ep_group = ep_group
         self.ep_size = dist.get_world_size(ep_group) if dist.is_initialized() else 1
         self.ep_rank = dist.get_rank(ep_group) if dist.is_initialized() else 0
+        self.tp_group = tp_group
+        self.tp_size = dist.get_world_size(tp_group) if tp_group is not None else 1
+        if self.tp_size > 1 and (self.tp_size != 2 or self.ep_size != 1):
+            raise ValueError("Expert tensor parallelism requires TP=2 and EP=1")
+        if intermediate_size % self.tp_size:
+            raise ValueError("Expert intermediate size must be divisible by TP size")
         if num_experts % self.ep_size != 0:
             raise ValueError(f"num_experts ({num_experts}) must be divisible by the ep size ({self.ep_size})")
         self.num_experts = num_experts
@@ -88,7 +117,22 @@ class EPMoELayer(nn.Module):
         self.intermediate_size = intermediate_size
         self.act_fn = act_fn
         self.expert_grad_scale = ExpertGradScale(expert_grad_scale)
-        self.dispatcher = dispatcher if dispatcher is not None else NCCLAllToAllDispatcher(num_experts, ep_group)
+        if backend == "npu":
+            # Optional dependencies are loaded by the NPU backends only when used.
+            if dispatcher is None:
+                from .npu_dispatcher import NPUAllToAllDispatcher
+
+                dispatcher = NPUAllToAllDispatcher(num_experts, ep_group, combine_mode=combine_mode)
+            if experts is None:
+                from .npu_experts import NPUExperts
+
+                experts = NPUExperts()
+        self.dispatcher = (
+            dispatcher
+            if dispatcher is not None
+            else NCCLAllToAllDispatcher(num_experts, ep_group, combine_mode=combine_mode)
+        )
+        self.combine_mode = getattr(self.dispatcher, "combine_mode", combine_mode)
         self.experts = experts if experts is not None else GroupedMMExperts()
 
         factory = dict(device=device, dtype=dtype)
@@ -97,7 +141,10 @@ class EPMoELayer(nn.Module):
         )
         self.down_proj = nn.Parameter(torch.empty(self.num_local_experts, hidden_size, intermediate_size, **factory))
         self.reset_parameters()
-        for param in (self.gate_up_proj, self.down_proj):
+        for name in ("gate_up_proj", "down_proj"):
+            param = getattr(self, name)
+            if self.tp_size > 1:
+                shard_expert_parameter(param, self.tp_group, fused=(name == "gate_up_proj"))
             set_moe_tensor_ep_group(param, ep_group)
             set_moe_tensor_ep_fused(param)
             set_expert_grad_scale(param, self.expert_grad_scale)
@@ -111,8 +158,8 @@ class EPMoELayer(nn.Module):
 
     def reset_parameters(self) -> None:
         # each expert initialised like nn.Linear
-        for weight in (self.gate_up_proj, self.down_proj):
-            bound = 1 / math.sqrt(weight.size(-1))
+        for weight, fan_in in ((self.gate_up_proj, self.hidden_size), (self.down_proj, self.intermediate_size)):
+            bound = 1 / math.sqrt(fan_in)
             nn.init.uniform_(weight, -bound, bound)
 
     @torch.no_grad()
@@ -122,8 +169,8 @@ class EPMoELayer(nn.Module):
         Only ``.data`` is written, so the parameter objects that optimizers and ZeRO already hold stay valid.
         """
         local = slice(self.local_expert_range.start, self.local_expert_range.stop)
-        self.gate_up_proj.data.copy_(gate_up_proj[local])
-        self.down_proj.data.copy_(down_proj[local])
+        for param, weight in ((self.gate_up_proj, gate_up_proj), (self.down_proj, down_proj)):
+            param.copy_(param.shard_fn(weight) if self.tp_size > 1 else weight[local])
 
     def _slice_full_experts(
         self, module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
@@ -142,6 +189,15 @@ class EPMoELayer(nn.Module):
                 continue
             if checkpoint_param.ndim == 0:
                 continue
+            if self.tp_size > 1:
+                full_shape = (
+                    (self.num_experts, 2 * self.intermediate_size, self.hidden_size)
+                    if name == "gate_up_proj"
+                    else (self.num_experts, self.hidden_size, self.intermediate_size)
+                )
+                if checkpoint_param.shape == full_shape:
+                    state_dict[key] = local_param.shard_fn(checkpoint_param)
+                continue
             if checkpoint_param.shape[0] == self.num_experts and checkpoint_param.shape[1:] == local_param.shape[1:]:
                 state_dict[key] = checkpoint_param[experts.start : experts.stop].contiguous()
 
@@ -151,8 +207,8 @@ class EPMoELayer(nn.Module):
         Args:
             hidden_states: ``[..., hidden_size]`` input of the MoE block.
             topk_idx: ``[..., top_k]`` global expert ids chosen by the router for each token.
-            topk_weights: ``[..., top_k]`` routing weights; they are combined in fp32, so weights that the router
-                already rounded to the model dtype keep that rounding. Gradients flow back through them.
+            topk_weights: ``[..., top_k]`` routing weights, combined according to ``combine_mode``. Weights that the
+                router already rounded to the model dtype keep that rounding. Gradients flow back through them.
 
         Returns:
             Tensor of the shape and dtype of ``hidden_states``: per token, the weighted sum of its experts' outputs.
@@ -166,7 +222,13 @@ class EPMoELayer(nn.Module):
         if scale_in_forward:
             # backward: divide the expert weight grads by ep_size, leave the input grads unchanged
             dispatched = replace(dispatched, tokens=EPGradScalerIn.apply(dispatched.tokens, self.ep_size))
+        if self.tp_size > 1:
+            from colossalai.shardformer.layer._operation import reduce_backward, reduce_forward
+
+            dispatched = replace(dispatched, tokens=reduce_backward(dispatched.tokens, self.tp_group))
         output = self.experts(dispatched, self.gate_up_proj, self.down_proj, self.act_fn)
+        if self.tp_size > 1:
+            output = reduce_forward(output, self.tp_group)
         if scale_in_forward:
             output = EPGradScalerOut.apply(output, self.ep_size)
         return self.dispatcher.combine(output, dispatched).view(shape)
@@ -175,5 +237,5 @@ class EPMoELayer(nn.Module):
         return (
             f"num_experts={self.num_experts}, num_local_experts={self.num_local_experts}, "
             f"hidden_size={self.hidden_size}, intermediate_size={self.intermediate_size}, ep_size={self.ep_size}, "
-            f"expert_grad_scale={self.expert_grad_scale.value}"
+            f"expert_grad_scale={self.expert_grad_scale.value}, backend={self.backend!r}, combine_mode={self.combine_mode!r}"
         )

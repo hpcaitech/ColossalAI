@@ -71,6 +71,7 @@ class TensorBucket:
             world_size = np.prod([dist.get_world_size(pg) for pg in group])
         else:
             world_size = dist.get_world_size(group)
+        world_size = int(world_size)
         buffer = torch.empty(flat.numel() * world_size, device=flat.device, dtype=flat.dtype)
         if fp8_communication:
             # TODO: fit fp8
@@ -78,16 +79,30 @@ class TensorBucket:
         else:
             # dist.all_gather_into_tensor(buffer, flat, group=group)
             all_gather_into_flat_tensor_nd(buffer, flat, group=group)
-        unflat_buffers = [self.unflatten(buffer) for buffer in buffer.chunk(world_size)]
-        # transpose the list of list
-        unflat_buffers = list(map(list, zip(*unflat_buffers)))
-        for unflat_shards, tensor in zip(unflat_buffers, self._bucket):
+        # Each gathered row has the same concatenated shard layout as ``flat``.
+        # Write directly from those rows where the destination needs no padding.
+        rows = buffer.view(world_size, flat.numel())
+        destinations, sources = [], []
+        offset = 0
+        for tensor in self._bucket:
+            shard_len = tensor.numel()
+            if shard_len == 0:
+                continue
             write_back_tensor = self._write_back_pairs[tensor]
-            rec_tensor = _flatten_dense_tensors(unflat_shards)[: write_back_tensor.numel()]
-            if write_back_tensor.is_contiguous():
-                rec_tensor = rec_tensor.view_as(write_back_tensor)
+            if write_back_tensor.is_contiguous() and write_back_tensor.numel() == world_size * shard_len:
+                dest = write_back_tensor.data.view(world_size, shard_len)
+                for rank in range(world_size):
+                    destinations.append(dest[rank])
+                    sources.append(rows[rank, offset : offset + shard_len])
             else:
-                rec_tensor = rec_tensor.reshape_as(write_back_tensor)
-            write_back_tensor.data.copy_(rec_tensor)
+                rec = torch.cat([rows[rank, offset : offset + shard_len] for rank in range(world_size)])
+                write_back_tensor.data.copy_(rec[: write_back_tensor.numel()].reshape_as(write_back_tensor))
+            offset += shard_len
+        if destinations:
+            try:
+                torch._foreach_copy_(destinations, sources)
+            except (RuntimeError, NotImplementedError, TypeError):
+                for destination, source in zip(destinations, sources):
+                    destination.copy_(source)
 
         self.empty()

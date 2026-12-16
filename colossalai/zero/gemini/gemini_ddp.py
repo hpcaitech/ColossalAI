@@ -35,7 +35,7 @@ from colossalai.tensor.padded_tensor import (
     to_unpadded_tensor,
 )
 from colossalai.tensor.param_op_hook import ColoParamOpHookManager
-from colossalai.utils import _cast_float, free_storage, get_non_persistent_buffers_set, is_ddp_ignored
+from colossalai.utils import _cast_float, get_non_persistent_buffers_set, is_ddp_ignored
 
 from .chunk import Chunk, ChunkManager, TensorState, init_chunk_manager
 from .gemini_hook import GeminiZeROHook
@@ -52,6 +52,14 @@ except ImportError:
 __all__ = [
     "GeminiDDP",
 ]
+
+
+def _reduce_accumulated_grad(param, *, reduce):
+    """Process a leaf's accumulated gradient before releasing its reference."""
+    try:
+        reduce(param.grad)
+    finally:
+        param.grad = None
 
 
 class GeminiDDP(ModelWrapper):
@@ -184,10 +192,11 @@ class GeminiDDP(ModelWrapper):
                 param_name = m_name + "." + p_name if m_name else p_name
                 self.name2param[param_name] = p_var
 
+        effective_offload_param_frac = getattr(self.gemini_manager.placement_policy, "offload_param_frac", 0.0)
         self._init_chunks(
             param_order=param_order,
             strict_ddp_mode=strict_ddp_mode,
-            cpu_offload=not (self.gemini_manager.policy_name == "static" and offload_param_frac == 0),
+            cpu_offload=not (self.gemini_manager.policy_name == "static" and effective_offload_param_frac == 0),
             pin_memory=pin_memory,
         )
         super().__init__(module)
@@ -200,18 +209,17 @@ class GeminiDDP(ModelWrapper):
                 continue
             if p.requires_grad:
                 assert not hasattr(p, "_grad_handle")
-                p._grad_handle = p.register_hook(
-                    partial(
-                        GeminiDDP.grad_handle,
-                        chunk_manager=self.chunk_manager,
-                        param2name=self.param2name,
-                        grads_device=self.grads_device,
-                        master_weights=self.master_weights,
-                        enable_gradient_accumulation=self.enable_gradient_accumulation,
-                        p=p,
-                        async_reduce_stream=self.async_reduce_stream,
-                    )
+                reduce = partial(
+                    GeminiDDP.grad_handle,
+                    chunk_manager=self.chunk_manager,
+                    param2name=self.param2name,
+                    grads_device=self.grads_device,
+                    master_weights=self.master_weights,
+                    enable_gradient_accumulation=self.enable_gradient_accumulation,
+                    p=p,
+                    async_reduce_stream=self.async_reduce_stream,
                 )
+                p._grad_handle = p.register_post_accumulate_grad_hook(partial(_reduce_accumulated_grad, reduce=reduce))
 
         if self.enable_composite_param_op:
             self._wrapped_hf_experts = enable_gemini_experts_implementation(self.module)
@@ -375,11 +383,9 @@ class GeminiDDP(ModelWrapper):
         enable_gradient_accumulation: bool,
         p: nn.Parameter,
         async_reduce_stream=None,
-    ):
+    ) -> None:
         async_reduce_scatter = async_reduce_stream is not None
         setattr(p, "_gemini_reduced", True)
-        empty_grad = torch.empty_like(grad)
-        free_storage(empty_grad)
         with torch._C.DisableTorchFunction():
             chunk = chunk_manager.get_chunk(p)
             if chunk.tensors_info[p].state != TensorState.HOLD_AFTER_BWD:
@@ -444,7 +450,6 @@ class GeminiDDP(ModelWrapper):
                         chunk_manager.move_chunk(
                             chunk, grads_device[p], force_copy=True, async_move=async_reduce_scatter
                         )
-        return empty_grad
 
     def zero_grad(self, set_to_none: bool = False) -> None:
         self.module.zero_grad(set_to_none=True)

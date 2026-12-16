@@ -272,12 +272,46 @@ _POLICY_LIST = {
     "transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeForCausalLM": PolicyLocation(
         file_name="qwen3_moe", class_name="Qwen3MoeForCausalLMPolicy"
     ),
+    # Qwen3.5
+    "transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5TextModel": PolicyLocation(
+        file_name="qwen3_5", class_name="Qwen3_5TextModelPolicy"
+    ),
+    "transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5ForCausalLM": PolicyLocation(
+        file_name="qwen3_5", class_name="Qwen3_5ForCausalLMPolicy"
+    ),
+    "transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5ForConditionalGeneration": PolicyLocation(
+        file_name="qwen3_5", class_name="Qwen3_5ForConditionalGenerationPolicy"
+    ),
+    # Qwen3.5-MoE
+    # Qwen4-MoE. transformers derives it from Qwen3.5-MoE; qwen4_moe exists from 5.26.0 onward.
+    "transformers.models.qwen4_moe.modeling_qwen4_moe.Qwen4MoeTextModel": PolicyLocation(
+        file_name="qwen4_moe", class_name="Qwen4MoeTextModelPolicy"
+    ),
+    "transformers.models.qwen4_moe.modeling_qwen4_moe.Qwen4MoeForCausalLM": PolicyLocation(
+        file_name="qwen4_moe", class_name="Qwen4MoeForCausalLMPolicy"
+    ),
+    "transformers.models.qwen4_moe.modeling_qwen4_moe.Qwen4MoeForConditionalGeneration": PolicyLocation(
+        file_name="qwen4_moe", class_name="Qwen4MoeForConditionalGenerationPolicy"
+    ),
+    "transformers.models.qwen3_5_moe.modeling_qwen3_5_moe.Qwen3_5MoeTextModel": PolicyLocation(
+        file_name="qwen3_5_moe", class_name="Qwen3_5MoeTextModelPolicy"
+    ),
+    "transformers.models.qwen3_5_moe.modeling_qwen3_5_moe.Qwen3_5MoeForCausalLM": PolicyLocation(
+        file_name="qwen3_5_moe", class_name="Qwen3_5MoeForCausalLMPolicy"
+    ),
+    "transformers.models.qwen3_5_moe.modeling_qwen3_5_moe.Qwen3_5MoeForConditionalGeneration": PolicyLocation(
+        file_name="qwen3_5_moe", class_name="Qwen3_5MoeForConditionalGenerationPolicy"
+    ),
     # command
     "transformers.models.cohere.modeling_cohere.CohereModel": PolicyLocation(
         file_name="command", class_name="CommandModelPolicy"
     ),
     "transformers.models.cohere.modeling_cohere.CohereForCausalLM": PolicyLocation(
         file_name="command", class_name="CommandForCausalLMPolicy"
+    ),
+    # Cosmos 3 (diffusers)
+    "diffusers.models.transformers.transformer_cosmos3.Cosmos3OmniTransformer": PolicyLocation(
+        file_name="cosmos3", class_name="Cosmos3OmniPolicy"
     ),
 }
 

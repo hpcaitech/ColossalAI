@@ -1,0 +1,181 @@
+name: CI / Ascend 910B
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - npu/dev
+      - main
+    # Only the paths that can change what a board actually runs. These hosts are
+    # shared with other people's training jobs, so a documentation-only pull
+    # request should not queue for hardware somebody else is waiting on.
+    paths:
+      - .github/scripts/ci/**
+      - .github/workflows/ci_npu.yml
+      - colossalai/**
+      - extensions/**
+      - docker/torch213-npu/**
+      - requirements/**
+      - tests/**
+      - pytest.ini
+      - setup.py
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: core runs BF16, gdn also checks FLA forward and backward
+        type: choice
+        options: [core, gdn]
+        default: core
+      selector:
+        description: Optional pytest file or node ID from the selected branch
+        required: false
+        type: string
+      boards:
+        description: How many boards the run needs; a multi-rank selector needs as many ranks as it spawns
+        type: choice
+        options: ["1", "2", "4", "8"]
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  # One NPU run per pull request. This host has a handful of boards and other
+  # people's training jobs on it, so queuing reruns of a superseded commit
+  # spends somebody else's capacity on a result nobody will read.
+  group: ci-npu-910b-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # How many boards one run needs. A pull request runs the single-card smoke test,
+  # so it stays at one; a dispatched run says how many its selector spawns. Two
+  # people have had to edit this line on a scratch branch to check a multi-rank
+  # node by hand, which is what the input is for.
+  BOARDS_REQUIRED: ${{ inputs.boards || '1' }}
+
+jobs:
+  capacity:
+    name: Check idle 910B capacity
+    # The runner is a machine shared with other people's work, so it must never execute
+    # code from a fork or from an untrusted author, and heavy work waits until a pull
+    # request leaves draft. This mirrors the gate ci_layer_2_gpu_pr.yml already applies.
+    if: >-
+      github.event.repository.private &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)))
+    runs-on: [self-hosted, linux, ARM64, colossalai-npu-910b]
+    timeout-minutes: 10
+    outputs:
+      ready: ${{ steps.gate.outputs.ready }}
+      devices: ${{ steps.gate.outputs.devices }}
+    env:
+      COLOSSAL_NPU_POOL: ${{ vars.COLOSSAL_NPU_DEVICES }}
+      COLOSSAL_NPU_LOCK: ${{ vars.COLOSSAL_NPU_LOCK }}
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Query idle boards
+        id: gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${COLOSSAL_NPU_LOCK:?Set COLOSSAL_NPU_LOCK to the shared CI board lock path}"
+          status=0
+          python3 -B .github/scripts/ci/check_idle_npus.py --devices "$BOARDS_REQUIRED" || status=$?
+          # Exit 2 means somebody else is using the boards. That is not a defect in this pull
+          # request, so report it in the summary and let the run below be skipped rather than
+          # painting the check red.
+          if [[ "$status" -ne 0 && "$status" -ne 2 ]]; then
+              exit "$status"
+          fi
+
+  npu:
+    name: Smoke on an idle 910B
+    needs: capacity
+    if: >-
+      needs.capacity.outputs.ready == 'true' &&
+      github.event.repository.private &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)))
+    runs-on: [self-hosted, linux, ARM64, colossalai-npu-910b]
+    timeout-minutes: 45
+    env:
+      COLOSSAL_NPU_PROFILE: ${{ inputs.profile || 'core' }}
+      COLOSSAL_NPU_IMAGE: ${{ vars[inputs.profile == 'gdn' && 'COLOSSAL_NPU_GDN_IMAGE' || 'COLOSSAL_NPU_IMAGE'] }}
+      # Pick the boards again inside the pool lock rather than reusing what the gate above saw.
+      # The gate says whether it is worth starting; this is what keeps the run off a board
+      # somebody took in the meantime.
+      COLOSSAL_NPU_DEVICES: auto
+      COLOSSAL_NPU_POOL: ${{ vars.COLOSSAL_NPU_DEVICES }}
+      COLOSSAL_NPU_LOCK: ${{ vars.COLOSSAL_NPU_LOCK }}
+      # Host quirks, supplied by whoever owns the runner. Both are needed on the
+      # reserved 910B: its runc cannot load a seccomp filter into the 5.10 kernel,
+      # so every container exits 125 at docker create, and its Docker 18.09 ships
+      # no docker-init. Unset means the hardened default, so a host that does not
+      # need them leaves the variables empty and gets the strict behaviour.
+      COLOSSAL_NPU_SECCOMP: ${{ vars.COLOSSAL_NPU_SECCOMP }}
+      COLOSSAL_NPU_INIT: ${{ vars.COLOSSAL_NPU_INIT }}
+      ASCEND_UB_CAPACITY_BITS: ${{ vars.ASCEND_UB_CAPACITY_BITS }}
+      # The MoE suites under tests/test_moe/ are opt-in: each reads one of these and calls
+      # pytest.skip when it is not exactly "1", so without them a selected MoE suite reports
+      # every case skipped and the launcher cannot tell that from a suite with nothing to run.
+      # The container entry forwards them; it does not invent them, which is why they belong here.
+      COLOSSAL_RUN_MOE_ZERO1_NPU: "1"
+      COLOSSAL_RUN_MOE_ZERO2_NPU: "1"
+      COLOSSAL_MOE_DDP_DEVICE: npu
+      # Deliberately absent, and they must stay absent. The two _CUDA variants make
+      # zero_accelerator() answer "cuda", so those suites would look for CUDA and fail here
+      # instead of skipping. COLOSSAL_MOE_DDP_WORLD_SIZE is derived by the entry from the
+      # boards it actually chose inside the pool lock, and a value from the caller is refused:
+      # the suites assert that the visible device count equals the world size, and boards are
+      # chosen by what is idle at the time.
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Run selected NPU smoke and any requested test
+        shell: bash
+        env:
+          SELECTOR: ${{ inputs.selector }}
+        run: |
+          set -euo pipefail
+          RESULTS="$RUNNER_TEMP/colossalai-npu-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          printf 'RESULTS=%s\n' "$RESULTS" >> "$GITHUB_ENV"
+          mkdir -p "$RESULTS"
+          COLOSSAL_NPU_DEVICE_COUNT="$BOARDS_REQUIRED"
+          export COLOSSAL_NPU_DEVICE_COUNT
+          args=()
+          if [[ -n "$SELECTOR" ]]; then args+=("$SELECTOR"); fi
+          bash .github/scripts/ci/run_npu_container.sh "$RESULTS" "${args[@]}" 2>&1 | tee "$RESULTS/run.log"
+
+      - name: Add the result to the job summary
+        if: always() && env.RESULTS != ''
+        shell: bash
+        run: |
+          set -uo pipefail
+          boards=$(sed -n 's/^Physical NPUs //p' "$RESULTS/run.log" | head -1)
+          # The run step above already decides whether this job passed; this one only reports,
+          # so a non-zero exit from the summariser must not turn a pass into a failure.
+          # Pass the directory: the container writes smoke/junit.xml, and selected/ or l1/ as
+          # well when a selector was asked for.
+          python3 -B .github/scripts/ci/summarize_npu_junit.py "$RESULTS" \
+            --title "Ascend 910B ${COLOSSAL_NPU_PROFILE} smoke" --devices "$boards" || true
+
+      - name: Upload run log and JUnit results
+        if: always() && env.RESULTS != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: npu-910b-${{ env.COLOSSAL_NPU_PROFILE }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RESULTS }}
+          if-no-files-found: warn
+          retention-days: 14

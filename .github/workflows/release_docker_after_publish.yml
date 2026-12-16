@@ -5,31 +5,41 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: read
+
 jobs:
   release:
     name: Publish Docker Image to DockerHub
     if: github.repository == 'hpcaitech/ColossalAI'
-    runs-on: [self-hosted, ubuntu-latest]
-    container:
-      image: "hpcaitech/docker-in-docker:latest"
-      options: --gpus all --rm -v /var/run/docker.sock:/var/run/docker.sock
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /usr/local/lib/node_modules /opt/hostedtoolcache
+          docker system prune -af
+          df -h
 
       - name: Build Docker
         id: build
-        run: |
-          version=$(cat version.txt)
-          tag=hpcaitech/colossalai:$version
-          latest=hpcaitech/colossalai:latest
-          docker build --build-arg VERSION=v${version} -t $tag ./docker
-          docker tag $tag $latest
-          echo "tag=${tag}" >> $GITHUB_OUTPUT
-          echo "latest=${latest}" >> $GITHUB_OUTPUT
         env:
-          DOCKER_BUILDKIT: 0
+          DOCKER_BUILDKIT: 1
+        run: |
+          version="$(tr -d '[:space:]' < version.txt)"
+          tag="hpcaitech/colossalai:${version}"
+          latest="hpcaitech/colossalai:latest"
+          docker build -f docker/Dockerfile \
+            --build-arg "SOURCE_COMMIT=$(git rev-parse HEAD)" \
+            -t "$tag" .
+          docker tag "$tag" "$latest"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "latest=${latest}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to Docker Hub
         uses: docker/login-action@f054a8b539a109f9f41c372932f1ae047eff08c9
@@ -40,39 +50,42 @@ jobs:
       - name: Push Docker image
         id: docker-push
         run: |
-          docker push ${{ steps.build.outputs.tag }}
-          docker push ${{ steps.build.outputs.latest }}
+          docker push "${{ steps.build.outputs.tag }}"
+          docker push "${{ steps.build.outputs.latest }}"
 
   notify:
     name: Notify Lark via webhook
     needs: release
-    runs-on: [self-hosted, ubuntu-latest]
-    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    if: always() && github.repository == 'hpcaitech/ColossalAI'
     steps:
-      - uses: actions/checkout@v2
-
-      - uses: actions/setup-python@v2
+      - uses: actions/checkout@v4
         with:
-          python-version: "3.9"
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
 
       - name: Install requests
-        run: pip install requests
+        run: python -m pip install requests
 
       - name: Notify Lark
         id: message-preparation
-        run: |
-          url=$SERVER_URL/$REPO/actions/runs/$RUN_ID
-          if [ "$STATUS" == 'success' ]
-          then
-            msg="The Docker image for the latest release has been successfully built and pushed to DockerHub."
-          else
-            msg="Failed to build and push the Docker image for the latest release, please visit $url for details."
-          fi
-          echo $msg
-          python .github/workflows/scripts/send_message_to_lark.py -m "$msg" -u $WEBHOOK_URL
         env:
-          SERVER_URL: ${{github.server_url }}
+          SERVER_URL: ${{ github.server_url }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           WEBHOOK_URL: ${{ secrets.LARK_NOTIFICATION_WEBHOOK_URL }}
           STATUS: ${{ needs.release.result }}
+        run: |
+          url="${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}"
+          if [ "$STATUS" = "success" ]; then
+            msg="The Docker image for the latest release has been successfully built and pushed to DockerHub."
+          else
+            msg="Failed to build and push the Docker image for the latest release, please visit ${url} for details."
+          fi
+          echo "$msg"
+          if [ -n "${WEBHOOK_URL:-}" ]; then
+            python .github/workflows/scripts/send_message_to_lark.py -m "$msg" -u "$WEBHOOK_URL"
+          fi
