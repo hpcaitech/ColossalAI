@@ -16,9 +16,11 @@ _SUBMODULE = {
     "DispatchOutput": "dispatcher",
     "Dispatcher": "dispatcher",
     "NCCLAllToAllDispatcher": "dispatcher",
+    "NPUAllToAllDispatcher": "npu_dispatcher",
     "Experts": "experts",
     "GroupedMMExperts": "experts",
     "ReferenceExperts": "experts",
+    "NPUExperts": "npu_experts",
     "EPMoELayer": "layer",
 }
 __all__ = list(_SUBMODULE)

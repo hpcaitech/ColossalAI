@@ -22,4 +22,4 @@ rpyc==6.0.0
 fastapi
 uvicorn==0.29.0
 galore_torch
-diffusers==0.35.2
+diffusers==0.40.0

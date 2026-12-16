@@ -13,6 +13,7 @@ import torch.distributed as dist
 from torch import Tensor
 from torch.distributed import ProcessGroup
 
+from ._combine import hf_eager_combine, validate_combine_mode
 from ._operation import all_to_all_uneven
 
 __all__ = ["DispatchOutput", "Dispatcher", "NCCLAllToAllDispatcher"]
@@ -51,14 +52,15 @@ class Dispatcher(Protocol):
 class NCCLAllToAllDispatcher:
     """Dispatcher built on NCCL all-to-all, with one host sync per layer (the split sizes NCCL needs on the host).
 
-    The weighted sum is done on the source rank in fp32 with the routing weights cast to fp32 and cast once, which
-    matches the grouped_mm path of HF transformers v5 bitwise in the forward pass when the router returns fp32 weights.
-    A bf16 model's HF router rounds the weights to bf16 first, and the results then agree up to bf16 rounding.
+    By default the source rank weights and sums the outputs in fp32, then casts
+    once. ``combine_mode="hf_eager"`` instead rounds each weighted contribution
+    and adds in expert-id order in the output dtype, as in HF's eager experts.
 
     Args:
         num_experts: total number of experts in the layer.
         ep_group: expert parallel group; experts are split evenly and contiguously over its ranks.
         local_only: keep every expert on this rank, even inside a data-parallel process group. No EP collectives.
+        combine_mode: ``"fp32"`` (default) or the differentiable ``"hf_eager"`` compatibility path.
     """
 
     def __init__(
@@ -67,7 +69,9 @@ class NCCLAllToAllDispatcher:
         ep_group: Optional[ProcessGroup] = None,
         *,
         local_only: bool = False,
+        combine_mode: str = "fp32",
     ):
+        self.combine_mode = validate_combine_mode(combine_mode)
         if local_only and ep_group is not None:
             raise ValueError("local_only dispatch cannot use an expert parallel group")
         self.ep_group = ep_group
@@ -102,18 +106,24 @@ class NCCLAllToAllDispatcher:
         local_expert = torch.arange(self.num_local_experts, device=recv.device).repeat(self.ep_size)
         row_expert = local_expert.repeat_interleave(recv_counts.reshape(-1), output_size=recv.size(0))
         perm = torch.sort(row_expert, stable=True)[1]
+        handle = (order, perm, send_splits, recv_splits, num_tokens, top_k, topk_weights)
+        if self.combine_mode == "hf_eager":
+            handle += (topk_idx,)
         return DispatchOutput(
             tokens=recv[perm],
             tokens_per_expert=recv_counts.sum(0),
             tokens_per_expert_cpu=tokens_per_expert_cpu,
-            handle=(order, perm, send_splits, recv_splits, num_tokens, top_k, topk_weights),
+            handle=handle,
         )
 
     def combine(self, expert_output: Tensor, dispatched: DispatchOutput) -> Tensor:
-        order, perm, send_splits, recv_splits, num_tokens, top_k, topk_weights = dispatched.handle
+        order, perm, send_splits, recv_splits, num_tokens, top_k, topk_weights = dispatched.handle[:7]
         out = expert_output[_inverse_permutation(perm)]
         if self.ep_size > 1:
             out, _ = all_to_all_uneven(out, recv_splits, send_splits, self.ep_group)
+        if self.combine_mode == "hf_eager":
+            slot_outputs = out[_inverse_permutation(order)].view(num_tokens, top_k, out.size(-1))
+            return hf_eager_combine(slot_outputs, dispatched.handle[7], topk_weights)
         weights = topk_weights.reshape(-1)[order].float()
         weighted = (out.float() * weights[:, None])[_inverse_permutation(order)]
         return weighted.view(num_tokens, top_k, out.size(-1)).sum(1).to(expert_output.dtype)

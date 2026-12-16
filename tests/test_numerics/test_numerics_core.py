@@ -297,3 +297,17 @@ def test_routing_survives_save_and_load(tmp_path):
     loaded = [Trace.load(tmp_path / f"{name}.safetensors") for name in ("test", "ref", "truth")]
     report = diagnose_routing(judge(*loaded), *loaded)
     assert report.routing == diagnose_routing(judge(test, ref, truth), test, ref, truth).routing
+
+
+from tests.kit.numerics.capture.utils import REDUCED_PRECISION_FLAGS, _resolve_flag, full_precision_matmul
+
+
+def test_full_precision_clears_every_switch_this_build_has():
+    present = [found for found in map(_resolve_flag, REDUCED_PRECISION_FLAGS) if found is not None]
+    assert present, "no reduced-precision switch resolved; the flag paths are stale"
+    for holder, attribute in present:
+        setattr(holder, attribute, True)
+    with full_precision_matmul():
+        assert torch.get_float32_matmul_precision() == "highest"
+        assert not any(getattr(holder, attribute) for holder, attribute in present)
+    assert all(getattr(holder, attribute) for holder, attribute in present)

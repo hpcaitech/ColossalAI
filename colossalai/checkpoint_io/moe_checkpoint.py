@@ -13,7 +13,11 @@ from torch.distributed.distributed_c10d import get_global_rank
 from torch.utils._pytree import tree_map
 
 from colossalai.checkpoint_io import CheckpointIndexFile
-from colossalai.checkpoint_io.hybrid_parallel_checkpoint_io import HybridParallelCheckpointIO
+from colossalai.checkpoint_io.hybrid_parallel_checkpoint_io import (
+    HybridParallelCheckpointIO,
+    _optimizer_checkpoint_states,
+    _restore_optimizer_master,
+)
 from colossalai.checkpoint_io.index_file import CheckpointIndexFile
 from colossalai.checkpoint_io.utils import (
     StateDictSharder,
@@ -37,6 +41,7 @@ from colossalai.checkpoint_io.utils import (
 from colossalai.interface import ModelWrapper, OptimizerWrapper
 from colossalai.tensor.d_tensor import is_customized_distributed_tensor
 from colossalai.tensor.moe_tensor.api import is_moe_tensor, is_moe_tensor_ep_fused
+from colossalai.utils import get_current_device, get_non_persistent_buffers_set
 
 try:
     from torch.nn.modules.module import _EXTRA_STATE_KEY_SUFFIX
@@ -120,8 +125,9 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
                 yield block, block_size
 
         # Save buffers.
+        non_persistent_buffers = get_non_persistent_buffers_set(model)
         for name, buf in model.named_buffers():
-            if buf is not None and name not in model._non_persistent_buffers_set:
+            if buf is not None and name not in non_persistent_buffers:
                 buffer = buf if keep_vars else buf.detach()
                 buffer = maybe_pin_tensor(name, buffer)
                 block, block_size = state_dict_sharder.append_param(prefix + name, buffer)
@@ -324,7 +330,7 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
         state_ = state if inplace else copy.deepcopy(state)
         for k, v in state_.items():
             if isinstance(v, torch.Tensor) and k != "step":
-                v = v.cuda()
+                v = v.to(param.device)
                 # Only the root of the Zero group gets the complete state; the other ranks keep a flat shard.
                 # Ranks in one TP / EP group share their Zero group position, so they skip the gathers below together.
                 holds_full_state = True
@@ -367,6 +373,9 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
                 # Then gather TP shards.
                 partition_dim = search_tp_partition_dim(current_shape, original_shape, tp_size)
                 if partition_dim is not None:
+                    # A size-one ZeRO group still keeps a flat master and flat moments.
+                    if use_zero and v.numel() == param.numel():
+                        v = v.reshape_as(param)
                     tp_rank = dist.get_rank(tp_group)
                     dst = get_global_rank(tp_group, 0)
                     if tp_rank == 0:
@@ -394,7 +403,8 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
         state_dict_sharder = StateDictSharder(size_per_shard)
         param_info = optimizer.param_info
         master_to_working_map = optimizer.get_master_to_working_map()
-        for param, state in optimizer.optim.state.items():
+        states = _optimizer_checkpoint_states(optimizer) if use_zero else optimizer.optim.state.items()
+        for param, state in states:
             if param is None:
                 continue
 
@@ -645,29 +655,25 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
             updated_groups.append(new_pg)
         optimizer.optim.__dict__.update({"param_groups": updated_groups})
 
-        # Load saved states to optimizer.
-        # Keep a record of loaded files so that file will not be repeatedly loaded.
-        loaded_file = set()
-        for pg in optimizer.optim.param_groups:
-            for param in pg["params"]:
-                if param is None:
-                    continue
-                param_id = _get_param_id_from_optimizer_param(param, master_to_working_map)
-                if param_id not in weight_map:
-                    continue
-                filename = weight_map[param_id]
+        # Read each shard once, selecting only the IDs assigned to it by the index.
+        local_shards = {}
+        for param_id, param in id_map.items():
+            if param_id in weight_map:
+                local_shards.setdefault(weight_map[param_id], {})[param_id] = param
+        for filename, shard_params in local_shards.items():
+            file_path = os.path.join(ckpt_root_path, filename)
+            state_dict = load_optim_or_model_shard(file_path, is_optim=True, use_safetensors=False)
+            missing = shard_params.keys() - {int(k) for k in state_dict}
+            if missing:
+                raise ValueError(f"Optimizer shard {filename} is missing indexed parameter IDs {sorted(missing)}")
+            load_states_into_optimizer(optimizer.optim, state_dict, shard_params, strict=True)
 
-                # If this param's states has been loaded before, directly return.
-                if filename in loaded_file:
-                    continue
-
-                file_path = os.path.join(ckpt_root_path, filename)
-                state_dict = load_optim_or_model_shard(file_path, is_optim=True, use_safetensors=False)
-                load_states_into_optimizer(optimizer.optim, state_dict, id_map, strict=True)
-                loaded_file.add(filename)
-
-        # Then shard the loaded optimizer states if using tp/zero.
-        for param, state in optimizer.optim.state.items():
+        # A parameter absent from an older checkpoint has no optimizer state at that step.
+        for param_id, param in id_map.items():
+            if param_id not in weight_map:
+                optimizer.optim.state.pop(param, None)
+                continue
+            state = optimizer.optim.state[param]
             device = param.device
             if master_to_working_map is not None:
                 working_param = master_to_working_map[id(param)]
@@ -684,7 +690,12 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
                 working_param=working_param,
                 master_param=param,
             )
-            optimizer.optim.state[param] = sharded_state
+            _restore_optimizer_master(param, sharded_state)
+            if sharded_state:
+                optimizer.optim.state[param] = sharded_state
+            else:
+                # A saved master can precede Adam's first update.
+                optimizer.optim.state.pop(param, None)
 
         sharded_optimizer_loading_epilogue(optimizer.optim)
         if self.verbose and self.coordinator.is_master():
@@ -797,6 +808,9 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
                             v = torch.nn.functional.pad(v, [0, padding_size])
                         slice_size = v.numel() // self.moe_dp_size
                         v = v.split(slice_size, dim=0)[self.moe_dp_rank]
+                elif self.use_zero and master_param is not None and v.numel() == master_param.numel():
+                    # Checkpoints from larger replica groups can contain a full model-shaped tensor.
+                    v = v.reshape_as(master_param)
 
                 state_[k] = v.detach().clone().to(device)
 
@@ -818,7 +832,7 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
                 # dp_rank = get_dp_rank(param)
                 dp_rank = dist.get_rank(self.global_dp_group)
                 if dp_rank == 0:
-                    param = param.data.cuda()
+                    param = param.detach().to(get_current_device())
                     if ep_rank == 0:
                         all_param = [torch.zeros_like(param) for _ in range(ep_size)]
                     else:
@@ -904,16 +918,26 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
 
             # gather complete state from tp shards & dp shards
             param_id = optimizer.param_info["param2id"][id(working_param)]
-            local_states[param_id] = self.pre_save_optim(
+            local_states[param_id] = self.gather_from_sharded_optimizer_state(
                 state,
                 working_param,
+                original_shape=optimizer.param_info["param2shape"][id(working_param)],
+                global_dp_group=self.global_dp_group,
+                tp_group=self.tp_group,
+                moe_dp_group=self.moe_dp_group,
+                use_zero=self.use_zero,
+                is_moe_param=is_moe_tensor(working_param),
                 inplace=False,
-                device=torch.device("cuda"),
             )
+
+        # Serialize stable global parameter IDs, not the live Parameter tensors.
+        param_groups = copy.deepcopy(optimizer.optim.state_dict()["param_groups"])
+        for group, saved_group in zip(param_groups, optimizer.param_info["param_groups"]):
+            group["params"] = saved_group["params"]
 
         if self.pp_size == 1:
             # When pipeline is not used, let master rank directly save the collected state_dict.
-            state_dict = {"param_groups": optimizer.optim.param_groups, "state": local_states}
+            state_dict = {"param_groups": param_groups, "state": local_states}
             if self.coordinator.is_master():
                 save_state_dict(state_dict, checkpoint, use_safetensors=False)
         else:
@@ -925,7 +949,7 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
 
             # Only the master rank do the saving.
             if self.coordinator.is_master():
-                state_dict = {"param_groups": optimizer.optim.param_groups, "state": dict()}
+                state_dict = {"param_groups": param_groups, "state": dict()}
                 for _states in states_list:
                     state_dict["state"].update(_states)
                 save_state_dict(state_dict, checkpoint, use_safetensors=False)

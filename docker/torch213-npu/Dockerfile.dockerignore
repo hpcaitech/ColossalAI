@@ -1,0 +1,17 @@
+**
+!docker/
+!docker/torch213/
+!docker/torch213/requirements.lock
+!docker/torch213-npu/
+!docker/torch213-npu/Dockerfile
+!docker/torch213-npu/Dockerfile.dockerignore
+!docker/torch213-npu/install.py
+!docker/torch213-npu/train-env.sh
+!docker/torch213-npu/requirements-shared.lock
+!docker/torch213-npu/requirements-sources.lock
+!docker/torch213-npu/requirements-fla.lock
+!docker/torch213-npu/requirements-triton.lock
+!docker/torch213-npu/requirements-vision.lock
+!docker/torch213-npu/wheelhouse/
+!docker/torch213-npu/wheelhouse/.gitkeep
+!docker/torch213-npu/wheelhouse/triton_ascend-3.6.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl

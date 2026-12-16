@@ -573,6 +573,352 @@ def test_migration_rejects_destination_suffix_before_decoding(tmp_path, monkeypa
     assert not destination.exists()
 
 
+@pytest.mark.parametrize("contents", ["legacy", "master_only", "master_and_moments", "bad_index"])
+def test_moe_zero_loads_optimizer_master(tmp_path, cpu_sync, contents):
+    from colossalai.checkpoint_io.moe_checkpoint import MoECheckpointIO
+    from colossalai.interface import OptimizerWrapper
+
+    # Simulate the second DP rank with two local FP32 shards. The destination has
+    # already trained, so a missing state in the older checkpoint must clear stale moments.
+    full = torch.tensor([[1.001, 2.002], [3.003, 4.004]])
+    working = [torch.nn.Parameter(full.bfloat16()) for _ in range(2)]
+    masters = [torch.nn.Parameter(p.detach().flatten()[2:].float()) for p in working]
+    wrapped = OptimizerWrapper(torch.optim.AdamW(masters))
+    for master in masters:
+        master.grad = torch.ones_like(master)
+    wrapped.optim.step()
+    with torch.no_grad():
+        for master, param in zip(masters, working):
+            master.copy_(param.detach().flatten()[2:])
+    wrapped.get_master_to_working_map = lambda: {id(m): p for m, p in zip(masters, working)}
+    wrapped.param_info = {
+        "param2id": {id(p): i for i, p in enumerate(working)},
+        "param2shape": {id(p): p.shape for p in working},
+    }
+    state = {}
+    if contents != "legacy":
+        state["_colossalai_master_param"] = full
+    if contents != "master_only":
+        state.update(step=torch.tensor(4.0), exp_avg=full * 0.1, exp_avg_sq=full.square() * 0.01)
+    write_v2(tmp_path / "groups.safetensors", {"param_groups": wrapped.optim.state_dict()["param_groups"]})
+    write_v2(tmp_path / "states.safetensors", {0: state})
+    index = {"0": "states.safetensors"}
+    if contents == "bad_index":
+        index["1"] = "states.safetensors"
+    (tmp_path / "optimizer.index.json").write_text(
+        json.dumps({"metadata": {"param_groups": "groups.safetensors"}, "weight_map": index})
+    )
+    io = object.__new__(MoECheckpointIO)
+    GeneralCheckpointIO.__init__(io)
+    io.verbose = False
+    io.use_zero, io.tp_size, io.global_dp_size, io.global_dp_rank = True, 1, 2, 1
+    if contents == "bad_index":
+        with pytest.raises(ValueError, match="missing indexed parameter IDs"):
+            io.load_optimizer(wrapped, str(tmp_path))
+        return
+    io.load_optimizer(wrapped, str(tmp_path))
+    expected = full if contents != "legacy" else full.bfloat16().float()
+    torch.testing.assert_close(masters[0], expected.flatten()[2:], rtol=0, atol=0)
+    assert masters[1] not in wrapped.optim.state
+    if contents == "master_only":
+        assert masters[0] not in wrapped.optim.state
+        wrapped.optim.step()
+        assert wrapped.optim.state[masters[0]]["step"].item() == 1
+    else:
+        restored = wrapped.optim.state[masters[0]]
+        assert restored.keys() == {"step", "exp_avg", "exp_avg_sq"}
+        assert restored["step"].item() == 4
+        for key in ("exp_avg", "exp_avg_sq"):
+            torch.testing.assert_close(restored[key], state[key].flatten()[2:], rtol=0, atol=0)
+
+
+def test_moe_model_sharder_omits_nested_nonpersistent_buffers():
+    from colossalai.checkpoint_io.moe_checkpoint import MoECheckpointIO
+
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2))
+    model.register_buffer("cache", torch.ones(1), persistent=False)
+    model[0].register_buffer("cache", torch.ones(2), persistent=False)
+    model[0].register_buffer("scale", torch.tensor(3.0))
+    actual = {}
+    for shard, _ in MoECheckpointIO._model_sharder(model):
+        actual.update(shard)
+    assert_equal(dict(model.state_dict()), actual)
+
+
+@pytest.fixture
+def singleton_gloo(tmp_path):
+    import torch.distributed as dist
+
+    from tests.kit.numerics.scenarios._distributed import destroy_worker_process_group
+
+    assert not dist.is_initialized()
+    dist.init_process_group("gloo", init_method=(tmp_path / "rendezvous").as_uri(), rank=0, world_size=1)
+    try:
+        yield dist.group.WORLD
+    finally:
+        destroy_worker_process_group()
+
+
+@pytest.fixture
+def singleton_accelerator():
+    import torch.distributed as dist
+
+    from colossalai.accelerator import get_accelerator
+    from colossalai.testing import free_port
+    from tests.kit.numerics.scenarios._distributed import destroy_worker_process_group
+
+    accelerator = get_accelerator()
+    if accelerator.name != "cpu":
+        accelerator.set_device(0)
+    assert not dist.is_initialized()
+    dist.init_process_group(
+        accelerator.communication_backend,
+        init_method=f"tcp://127.0.0.1:{free_port()}",
+        rank=0,
+        world_size=1,
+    )
+    try:
+        print(f"checkpoint device={accelerator.get_current_device()} backend={dist.get_backend()}", flush=True)
+        yield dist.group.WORLD
+    finally:
+        destroy_worker_process_group()
+
+
+def test_moe_unsharded_model_current_device(tmp_path, singleton_accelerator):
+    from colossalai.checkpoint_io.moe_checkpoint import MoECheckpointIO
+    from colossalai.interface import ModelWrapper
+    from colossalai.tensor.moe_tensor.api import set_moe_tensor_ep_group
+    from colossalai.utils import get_current_device
+
+    model = torch.nn.Module()
+    model.experts = torch.nn.Linear(2, 2, bias=False)
+    with torch.no_grad():
+        model.experts.weight.copy_(torch.arange(4).reshape(2, 2))
+    model.to(get_current_device())
+    set_moe_tensor_ep_group(model.experts.weight, singleton_accelerator)
+    wrapped = ModelWrapper(model)
+    io = MoECheckpointIO(*([singleton_accelerator] * 6), zero_stage=0, verbose=False)
+    checkpoint = tmp_path / "model.bin"
+    io.save_model(wrapped, str(checkpoint), shard=False)
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    expected = wrapped.state_dict()
+    for name, value in expected.items():
+        expected[name] = value.cpu()
+    assert_equal(expected, saved)
+    assert model.experts.weight.device == get_current_device()
+
+
+@pytest.mark.parametrize("zero_stage", [0, 2])
+def test_moe_unsharded_optimizer_current_device(tmp_path, singleton_accelerator, zero_stage):
+    from colossalai.checkpoint_io.moe_checkpoint import MoECheckpointIO
+    from colossalai.interface import OptimizerWrapper
+    from colossalai.tensor.moe_tensor.api import set_moe_tensor_ep_group
+    from colossalai.utils import get_current_device
+
+    working = torch.nn.Parameter(torch.ones(2, 2, device=get_current_device()))
+    set_moe_tensor_ep_group(working, singleton_accelerator)
+    # Offloaded masters/moments must be collected on the working parameter's device.
+    master = torch.nn.Parameter(working.detach().cpu().flatten().clone()) if zero_stage else working
+    wrapped = OptimizerWrapper(torch.optim.AdamW([master], lr=0.01))
+    wrapped.get_master_to_working_map = lambda: {id(master): working} if zero_stage else None
+    wrapped.param_info = {
+        "param2id": {id(working): 7},
+        "param2shape": {id(working): working.shape},
+        "param_groups": [{"params": [7]}],
+    }
+    master.grad = torch.full_like(master, 0.1)
+    wrapped.optim.step()
+    io = MoECheckpointIO(*([singleton_accelerator] * 6), zero_stage=zero_stage, verbose=False)
+    checkpoint = tmp_path / "optimizer.bin"
+    io.save_optimizer(wrapped, str(checkpoint), shard=False)
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    expected = wrapped.optim.state_dict()
+    expected["param_groups"][0]["params"] = [7]
+    assert_equal(expected["param_groups"], saved["param_groups"])
+    for key, value in expected["state"][0].items():
+        assert_equal(value.cpu(), saved["state"][7][key])
+    assert master.device == (torch.device("cpu") if zero_stage else get_current_device())
+
+
+@pytest.mark.parametrize("warmup_steps", [0, 2])
+@pytest.mark.parametrize(
+    "writer",
+    [
+        "sharder",
+        pytest.param(
+            "public",
+            marks=pytest.mark.skipif(
+                Version(torch.__version__) < Version("2.10.0"),
+                reason="Public synchronous optimizer shards use the guarded legacy loader (torch >= 2.10)",
+            ),
+        ),
+    ],
+)
+def test_moe_zero_checkpoint_roundtrip_and_next_step(tmp_path, cpu_sync, singleton_gloo, warmup_steps, writer):
+    from colossalai.checkpoint_io.moe_checkpoint import MoECheckpointIO
+    from colossalai.interface import OptimizerWrapper
+
+    full = torch.tensor([[1.001, 2.002], [3.003, 4.004]])
+
+    def build(value):
+        working = [torch.nn.Parameter(value.bfloat16()) for _ in range(2)]
+        masters = [torch.nn.Parameter(value.flatten().clone()) for _ in working]
+        wrapped = OptimizerWrapper(torch.optim.AdamW(masters, lr=0.01))
+        wrapped.get_master_to_working_map = lambda: {id(m): p for m, p in zip(masters, working)}
+        wrapped.param_info = {
+            "param2id": {id(p): i for i, p in enumerate(working)},
+            "param2shape": {id(p): p.shape for p in working},
+            "param_groups": [{"params": [0, 1]}],
+        }
+        return wrapped, masters
+
+    original, original_masters = build(full)
+    for _ in range(warmup_steps):
+        original_masters[0].grad = torch.full_like(original_masters[0], 0.1)
+        original.optim.step()
+        original.optim.zero_grad(set_to_none=True)
+    assert original_masters[1] not in original.optim.state
+    io = MoECheckpointIO(*([singleton_gloo] * 6), zero_stage=2, verbose=False)
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    if writer == "public":
+        io.save_optimizer(original, str(checkpoint), shard=True)
+    else:
+        # Exercise the production state collector and safe wire format, including
+        # an unused expert's FP32 master before Adam has allocated any moments.
+        states = {}
+        for shard, _ in io._optimizer_sharder(original, True, singleton_gloo, singleton_gloo, singleton_gloo):
+            states.update(shard)
+        assert states.keys() == {0, 1}
+        assert "_colossalai_master_param" in states[1]
+        write_v2(checkpoint / "states.safetensors", states)
+        write_v2(checkpoint / "groups.safetensors", {"param_groups": original.optim.state_dict()["param_groups"]})
+        (checkpoint / "optimizer.index.json").write_text(
+            json.dumps(
+                {
+                    "metadata": {"param_groups": "groups.safetensors"},
+                    "weight_map": {str(i): "states.safetensors" for i in states},
+                }
+            )
+        )
+    restored, restored_masters = build(torch.zeros_like(full))
+    io.load_optimizer(restored, str(checkpoint))
+    assert_equal(original.optim.state_dict(), restored.optim.state_dict())
+    for expected, actual in zip(original_masters, restored_masters):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for optimizer, masters in ((original, original_masters), (restored, restored_masters)):
+        for master in masters:
+            master.grad = torch.full_like(master, 0.2)
+        optimizer.optim.step()
+    assert_equal(original.optim.state_dict(), restored.optim.state_dict())
+    for expected, actual in zip(original_masters, restored_masters):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_moe_zero_singleton_tp_state_shape(monkeypatch):
+    from colossalai.checkpoint_io import moe_checkpoint
+
+    # Isolate the TP gather contract: each tensor passed to the collective must
+    # have model shape even though the size-one ZeRO optimizer stores flat states.
+    tp_group, dp_group = object(), object()
+    monkeypatch.setattr(moe_checkpoint.dist, "get_world_size", lambda group: 2 if group is tp_group else 1)
+    monkeypatch.setattr(moe_checkpoint.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(moe_checkpoint, "get_global_rank", lambda group, rank: rank)
+    local = torch.tensor([[1.001, 2.002], [3.003, 4.004]])
+
+    def gather(value, gather_list, **kwargs):
+        assert kwargs["group"] is tp_group
+        assert value.shape == local.shape
+        gather_list[0].copy_(value)
+        gather_list[1].copy_(value + 10)
+
+    monkeypatch.setattr(moe_checkpoint.dist, "gather", gather)
+    original_state = {"step": torch.tensor(3.0), "exp_avg": local.flatten()}
+    complete = moe_checkpoint.MoECheckpointIO.gather_from_sharded_optimizer_state(
+        original_state,
+        torch.nn.Parameter(local.bfloat16()),
+        original_shape=torch.Size((2, 4)),
+        global_dp_group=dp_group,
+        tp_group=tp_group,
+        use_zero=True,
+        inplace=False,
+        is_moe_param=False,
+    )
+    torch.testing.assert_close(complete["exp_avg"], torch.cat((local, local + 10), dim=1), rtol=0, atol=0)
+    assert original_state["exp_avg"].shape == (4,)
+    io = object.__new__(moe_checkpoint.MoECheckpointIO)
+    GeneralCheckpointIO.__init__(io)
+    io.tp_size, io.tp_rank, io.global_dp_size, io.use_zero = 2, 1, 1, True
+    master = torch.nn.Parameter(torch.zeros(4))
+    restored = io.shard_from_complete_optimizer_state(
+        complete,
+        current_shape=local.shape,
+        original_shape=torch.Size((2, 4)),
+        device=master.device,
+        inplace=False,
+        is_moe_param=False,
+        master_param=master,
+    )
+    torch.testing.assert_close(restored["exp_avg"], (local + 10).flatten(), rtol=0, atol=0)
+    assert restored["step"].item() == 3
+
+
+@pytest.mark.parametrize("is_moe_param", [False, True])
+def test_moe_zero_singleton_restores_model_shaped_state(is_moe_param):
+    from colossalai.checkpoint_io.moe_checkpoint import MoECheckpointIO
+
+    io = object.__new__(MoECheckpointIO)
+    GeneralCheckpointIO.__init__(io)
+    io.use_zero, io.tp_size, io.global_dp_size, io.moe_dp_size = True, 1, 1, 1
+    full = torch.tensor([[1.001, 2.002], [3.003, 4.004]])
+    master = torch.nn.Parameter(torch.zeros(4))
+    restored = io.shard_from_complete_optimizer_state(
+        {"step": torch.tensor(2.0), "exp_avg": full},
+        current_shape=full.shape,
+        original_shape=full.shape,
+        device=master.device,
+        inplace=False,
+        is_moe_param=is_moe_param,
+        master_param=master,
+    )
+    torch.testing.assert_close(restored["exp_avg"], full.flatten(), rtol=0, atol=0)
+
+
+def test_moe_optimizer_shards_follow_index_assignments(tmp_path, cpu_sync):
+    from colossalai.checkpoint_io.moe_checkpoint import MoECheckpointIO
+    from colossalai.interface import OptimizerWrapper
+
+    params = [torch.nn.Parameter(torch.zeros(2)) for _ in range(2)]
+    wrapped = OptimizerWrapper(torch.optim.AdamW(params))
+    wrapped.get_master_to_working_map = lambda: None
+    wrapped.param_info = {
+        "param2id": {id(p): i for i, p in enumerate(params)},
+        "param2shape": {id(p): p.shape for p in params},
+    }
+
+    def state(value):
+        return {"step": torch.tensor(2.0), "exp_avg": torch.full((2,), value), "exp_avg_sq": torch.ones(2)}
+
+    expected = {0: state(1.0), 1: state(2.0)}
+    # Extra entries must not overwrite a parameter assigned to another shard.
+    write_v2(tmp_path / "a.safetensors", {0: expected[0], 1: state(99.0)})
+    write_v2(tmp_path / "b.safetensors", {0: state(88.0), 1: expected[1]})
+    write_v2(tmp_path / "groups.safetensors", {"param_groups": wrapped.optim.state_dict()["param_groups"]})
+    (tmp_path / "optimizer.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"param_groups": "groups.safetensors"},
+                "weight_map": {"0": "a.safetensors", "1": "b.safetensors"},
+            }
+        )
+    )
+    io = object.__new__(MoECheckpointIO)
+    GeneralCheckpointIO.__init__(io)
+    io.verbose, io.use_zero, io.tp_size = False, False, 1
+    io.load_optimizer(wrapped, str(tmp_path))
+    assert_equal(wrapped.optim.state_dict()["state"], expected)
+
+
 def test_moe_loads_migrated_shards_at_format_boundary(tmp_path, cpu_sync):
     from types import SimpleNamespace
 

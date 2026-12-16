@@ -15,6 +15,7 @@ from .extensions import (
     FlashAttentionDaoV3CudaExtension,
     FlashAttentionNpuExtension,
     FlashAttentionSdpaCudaExtension,
+    FlashAttentionVarlenCudaExtension,
     FusedOptimizerCudaExtension,
     InferenceOpsCudaExtension,
     LayerNormCudaExtension,
@@ -33,6 +34,7 @@ __all__ = [
     "InferenceOpsLoader",
     "ScaledMaskedSoftmaxLoader",
     "ScaledUpperTriangleMaskedSoftmaxLoader",
+    "FlashAttentionVarlenCudaLoader",
 ]
 
 
@@ -157,6 +159,18 @@ def _flash_attention_support(q, v, attention_mask, dropout_p, is_causal, causal_
     return None
 
 
+def _npu_attention_support(q, v, attention_mask, dropout_p, is_causal, causal_alignment, non_square):
+    if q.dtype not in (torch.float16, torch.bfloat16):
+        return "requires float16 or bfloat16 inputs"
+    if q.shape[-1] != v.shape[-1]:
+        return "requires equal Q/K/V head dimensions"
+    if attention_mask is not None and attention_mask.dtype != torch.bool:
+        return "supports boolean visibility masks, not additive masks"
+    if q.ndim == 3 and is_causal and non_square:
+        return "requires equal per-sample query and key lengths for packed causal attention"
+    return None
+
+
 @dataclass(frozen=True)
 class _AttentionBackend:
     extension: Type[_Extension]
@@ -185,6 +199,14 @@ class FlashAttentionBackendLoader:
         ),
         "fa2": _AttentionBackend(
             FlashAttentionDaoCudaExtension, ("cuda",), _flash_attention_support, "flash_attn", ("flash-attn", "2.1")
+        ),
+        "npu": _AttentionBackend(
+            FlashAttentionNpuExtension,
+            ("npu",),
+            _npu_attention_support,
+            "torch_npu",
+            load_kwargs={"strict": True},
+            host_lengths=True,
         ),
         "sdpa": _AttentionBackend(FlashAttentionSdpaCudaExtension, load_kwargs={"strict": True}, host_lengths=True),
     }
@@ -237,3 +259,13 @@ class FlashAttentionWithCustomMaskLoader(KernelLoader):
 
 class FlashAttentionForFloatAndCustomMaskLoader(KernelLoader):
     REGISTRY = [FlashAttentionSdpaCudaExtension]
+
+
+class FlashAttentionVarlenCudaLoader(KernelLoader):
+    """Loader for the packed, mask-free variable-length kernel used by Cosmos-style two-way attention.
+
+    Kept separate from :class:`FlashAttentionLoader`: the packed kernel accepts no dense mask and no dropout, so it
+    must be selected explicitly by a caller that provides ``cu_seqlens`` rather than by the general attention entry.
+    """
+
+    REGISTRY = [FlashAttentionVarlenCudaExtension]
