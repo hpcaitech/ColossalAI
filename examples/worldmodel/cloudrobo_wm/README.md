@@ -11,15 +11,15 @@ This entry is not the official 288-rank launcher. Verify numerical behavior and 
 Thanks to the teams whose work this entry builds on; it integrates their release rather than reimplementing
 it, and none of it is redistributed here.
 
-- **[CloudRobo-WM](https://github.com/XPolicyLab/XPolicyLab/tree/main/policy/CloudRobo_WM)** -- our thanks to
-  the CloudRobo team at Huawei Cloud for releasing this Ascend-native embodied world model, and to
-  [XPolicyLab](https://github.com/XPolicyLab/XPolicyLab) (Apache-2.0) for distributing it as a RoboTwin 2.0
-  adapter. The weights, the release code this entry expects on `PYTHONPATH` and
-  `configs/robotwin_posttrain_video_action.json` all come from them, under their licence; obtain the release
-  from the publisher rather than from this repository. The technical report is at
-  [Barry-Liang/CloudRobo-WM](https://github.com/Barry-Liang/CloudRobo-WM).
+- **[CloudRobo-WM](https://gitcode.com/cloudrobo-lab/CloudRobo-WM)** -- our thanks to the CloudRobo team at
+  Huawei Cloud for releasing this Ascend-native embodied world model together with its weights, post-training
+  code and evaluation recipes. The release this entry expects on `PYTHONPATH`, the weights, and
+  `configs/robotwin_posttrain_video_action.json` all come from there. It is covered by the **CloudRobo-WM
+  License Agreement**, not by this repository's Apache-2.0 licence: read it and obtain the release from the
+  publisher rather than from here. Before that repository existed we worked against the RoboTwin 2.0 adapter
+  in [XPolicyLab](https://github.com/XPolicyLab/XPolicyLab), and our thanks go there too.
 - **[RoboTwin](https://github.com/RoboTwin-Platform/RoboTwin)** (MIT) -- thanks for the manipulation benchmark
-  and workspace the adapter is meant to sit inside, and that the release's post-training configuration targets.
+  and workspace that the release's post-training configuration targets.
 
 What this directory contributes on top is the training entry and the ZeRO-2 integration. It is not the
 official 288-rank launcher, as stated above.
