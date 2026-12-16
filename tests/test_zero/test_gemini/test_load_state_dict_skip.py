@@ -1,6 +1,5 @@
 import pytest
 import torch
-import torch.distributed as dist
 
 import colossalai
 import colossalai.zero.gemini.gemini_ddp as gemini_ddp_module
