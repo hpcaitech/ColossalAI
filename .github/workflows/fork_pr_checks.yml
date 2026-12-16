@@ -35,16 +35,20 @@ jobs:
         run: pre-commit run --all-files --show-diff-on-failure
 
   cpu-unit:
-    # Two runners, not two workers on one: a hosted runner has 2 vCPUs, and several
-    # of these files spawn their own ranks. Splitting across machines is what helps.
-    name: CPU unit tests (${{ matrix.shard }}/2)
+    # Separate runners, not several workers on one: a hosted runner has 2 vCPUs, and
+    # several of these files spawn their own ranks. Splitting across machines is what helps.
+    # Three of them: measured over ten runs, a slice's test step ran 505-816 s against the
+    # script's 15-minute per-shard cap, so two slices left as little as 84 s of headroom and
+    # one run did time out. The spread is the shared runner's, not the split's: the two
+    # medians differed by 20 s while a single slice varied by 256 s.
+    name: CPU unit tests (${{ matrix.shard }}/3)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
-      # Report both slices: a failure in one must not cancel the other's result.
+      # Report every slice: a failure in one must not cancel the others' results.
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     env:
       CUDA_VISIBLE_DEVICES: ""
       FAST_MODE: "1"
@@ -71,7 +75,7 @@ jobs:
       - name: Run tests with CUDA unavailable
         env:
           COLOSSAL_RESULTS: ${{ runner.temp }}/colossalai-fork-pr-results
-          COLOSSAL_SHARD: ${{ matrix.shard }}/2
+          COLOSSAL_SHARD: ${{ matrix.shard }}/3
         run: bash .github/scripts/ci/run_cpu_unit_tests.sh
       - name: Upload CPU test report
         if: always()
