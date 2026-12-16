@@ -3,7 +3,7 @@ name: CI / Fork-safe PR Gate
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main]
+    branches: [main, npu/dev]
 
 permissions:
   contents: read
@@ -35,9 +35,16 @@ jobs:
         run: pre-commit run --all-files --show-diff-on-failure
 
   cpu-unit:
-    name: CPU unit tests
+    # Two runners, not two workers on one: a hosted runner has 2 vCPUs, and several
+    # of these files spawn their own ranks. Splitting across machines is what helps.
+    name: CPU unit tests (${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      # Report both slices: a failure in one must not cancel the other's result.
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       CUDA_VISIBLE_DEVICES: ""
       FAST_MODE: "1"
@@ -64,12 +71,13 @@ jobs:
       - name: Run tests with CUDA unavailable
         env:
           COLOSSAL_RESULTS: ${{ runner.temp }}/colossalai-fork-pr-results
+          COLOSSAL_SHARD: ${{ matrix.shard }}/2
         run: bash .github/scripts/ci/run_cpu_unit_tests.sh
       - name: Upload CPU test report
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: fork-pr-cpu-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fork-pr-cpu-${{ github.run_id }}-${{ github.run_attempt }}-shard${{ matrix.shard }}
           path: ${{ runner.temp }}/colossalai-fork-pr-results
           if-no-files-found: warn
           retention-days: 14

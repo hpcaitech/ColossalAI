@@ -70,7 +70,7 @@ case "${BATCH}" in
         LABEL="01-cpu-core"
         DESCRIPTION="CPU-only configuration, pipeline and tensor logic"
         EXPECTED_GPUS=0
-        DEFAULT_TIMEOUT_MIN=15
+        DEFAULT_TIMEOUT_MIN=30
         TESTS=(
             docker/torch213/test_verify_image.py
             tests/test_checkpoint_io/test_optimizer_safetensors_v2.py
@@ -88,11 +88,26 @@ case "${BATCH}" in
             tests/test_numerics/test_numerics_acceptance.py
             tests/test_moe/test_ep_moe_layer_vs_hf.py
             tests/test_moe/test_grad_sync_plan.py
+            tests/test_moe/test_model_manifest.py
+            tests/test_moe/test_moe_backend_selection.py
+            tests/test_moe/test_moe_combine.py
+            tests/test_moe/test_moe_combine_wiring.py
+            tests/test_moe/test_npu_dispatcher.py
+            tests/test_moe/test_npu_experts.py
+            tests/test_moe/test_npu_combine.py
+            tests/test_moe/test_npu_combine_dispatch.py
+            tests/test_moe/test_tp_expert_weights.py
+            tests/test_moe/test_zero_devices.py
+            tests/test_moe/test_zero_checkpoint_state.py
+            tests/test_moe/test_moe_zero2_config.py
+            tests/test_moe/test_moe_zero2_schedule.py
+            tests/test_moe/test_moe_zero2_local.py
             tests/test_numerics/test_numerics_core.py
             tests/test_model_zoo/test_gemma4.py
             tests/test_diffusiongemma
             tests/test_model_zoo/test_gemma4_moe.py
             tests/test_numerics/test_numerics_data_parallel.py
+            tests/test_numerics/test_worker_process_group.py
             tests/test_numerics/test_numerics_independent_impl.py
             tests/test_numerics/test_numerics_resume.py
             tests/test_optimizer/test_dist_optim_lr_scheduler.py
@@ -101,11 +116,16 @@ case "${BATCH}" in
             tests/test_pipeline/test_pipeline_utils/test_t5_pipeline_utils.py
             tests/test_pipeline/test_pipeline_utils/test_whisper_pipeline_utils.py
             tests/test_pipeline/test_schedule/test_pipeline_schedule_utils.py
+            tests/test_shardformer/test_layer/test_gated_delta_rule.py
+            tests/test_shardformer/test_layer/test_segmented_attn.py
+            tests/test_shardformer/test_layer/test_two_way_attn.py
+            tests/test_shardformer/test_npu_attention_args.py
             tests/test_shardformer/test_layer/test_attention_backends.py
             tests/test_shardformer/test_qwen3_moe_policy_cpu.py
             tests/test_tensor/test_dtensor/test_dtensor_sharding_spec.py
             tests/test_tensor/test_shape_consistency.py
             tests/test_tensor/test_sharding_spec.py
+            tests/test_zero/test_gemini/test_post_accumulate_grad.py
             tests/test_zero/test_gemini/test_composite_param_op.py::test_gemini_param_op_rejects_dunder
             tests/test_zero/test_gemini/test_composite_param_op.py::test_gemini_param_op_cpu_interception_and_no_recursion
             tests/test_zero/test_gemini/test_composite_param_op.py::test_run_module_as_param_op_cpu_interception

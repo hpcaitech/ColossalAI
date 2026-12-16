@@ -14,6 +14,8 @@ from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeExperts
 
 from colossalai.lazy import LazyInitContext
 from colossalai.moe import EPMoELayer, GroupedMMExperts, ReferenceExperts
+from colossalai.moe._combine import validate_combine_mode
+from colossalai.moe._expert_tp import shard_expert_parameter
 from colossalai.tensor.moe_tensor.api import set_expert_grad_scale, set_moe_tensor_ep_fused, set_moe_tensor_ep_group
 
 __all__ = ["Qwen3MoeEPExperts"]
@@ -43,17 +45,23 @@ class Qwen3MoeEPExperts:
         module: Qwen3MoeExperts,
         process_group: ProcessGroup = None,
         ep_group: ProcessGroup = None,
+        backend: str = "torch",
+        combine_mode: str = "fp32",
         **kwargs,
     ) -> EPMoELayer:
-        del process_group  # the tensor parallel group: the experts are not tensor parallel
         assert ep_group is not None, "Qwen3MoeEPExperts needs the expert parallel group"
+        if backend not in ("torch", "npu"):
+            raise ValueError(f"Unsupported MoE backend {backend!r}; expected 'torch' or 'npu'")
+        combine_mode = validate_combine_mode(combine_mode)
         LazyInitContext.materialize(module)
 
-        try:
-            experts = GroupedMMExperts()
-        except RuntimeError:  # torch < 2.8 has no torch._grouped_mm
-            warnings.warn("torch._grouped_mm is not available, falling back to the slower per-expert loop.")
-            experts = ReferenceExperts()
+        experts = None
+        if backend == "torch":
+            try:
+                experts = GroupedMMExperts()
+            except RuntimeError:  # torch < 2.8 has no torch._grouped_mm
+                warnings.warn("torch._grouped_mm is not available, falling back to the slower per-expert loop.")
+                experts = ReferenceExperts()
         # built on the meta device only to get the dispatcher, the backend and the bookkeeping (which experts this rank
         # holds); its parameters are replaced by the (sharded) original ones below
         layer = EPMoELayer(
@@ -61,15 +69,22 @@ class Qwen3MoeEPExperts:
             module.hidden_dim,
             module.intermediate_dim,
             ep_group=ep_group,
+            tp_group=process_group,
             act_fn=module.act_fn,
             experts=experts,
             device="meta",
+            backend=backend,
+            combine_mode=combine_mode,
         )
 
         gate_up_proj, down_proj = module.gate_up_proj, module.down_proj
         local = layer.local_expert_range
-        _shard_param_in_place(gate_up_proj, gate_up_proj.data[local.start : local.stop].clone())
-        _shard_param_in_place(down_proj, down_proj.data[local.start : local.stop].clone())
+        if layer.tp_size > 1:
+            shard_expert_parameter(gate_up_proj, process_group, fused=True)
+            shard_expert_parameter(down_proj, process_group, fused=False)
+        else:
+            _shard_param_in_place(gate_up_proj, gate_up_proj.data[local.start : local.stop].clone())
+            _shard_param_in_place(down_proj, down_proj.data[local.start : local.stop].clone())
         layer.gate_up_proj = gate_up_proj
         layer.down_proj = down_proj
         for param in (gate_up_proj, down_proj):

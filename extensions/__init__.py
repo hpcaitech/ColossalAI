@@ -4,6 +4,7 @@ from .pybind.flash_attention import (
     FlashAttentionDaoV3CudaExtension,
     FlashAttentionNpuExtension,
     FlashAttentionSdpaCudaExtension,
+    FlashAttentionVarlenCudaExtension,
 )
 from .pybind.inference import InferenceOpsCudaExtension
 from .pybind.layernorm import LayerNormCudaExtension
@@ -24,6 +25,7 @@ ALL_EXTENSIONS = [
     FlashAttentionDaoV3CudaExtension,
     FlashAttentionSdpaCudaExtension,
     FlashAttentionNpuExtension,
+    FlashAttentionVarlenCudaExtension,
 ]
 
 __all__ = [
@@ -39,4 +41,5 @@ __all__ = [
     "FlashAttentionDaoV3CudaExtension",
     "FlashAttentionSdpaCudaExtension",
     "FlashAttentionNpuExtension",
+    "FlashAttentionVarlenCudaExtension",
 ]

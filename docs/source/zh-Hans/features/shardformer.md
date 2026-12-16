@@ -307,8 +307,8 @@ if dist.get_world_size() > 1:
 ## 显式选择 Attention 后端
 
 `ColoAttention.attention(q, k, v, backend="sdpa")` 接收 `[B, H, S, D]`
-布局的 dense 张量，并返回相同布局的 Tensor。显式指定 `fa2`、`fa3` 或
-`sdpa` 时不会 fallback；`auto` 在执行前选择支持该请求的实现。不传
+布局的 dense 张量，并返回相同布局的 Tensor。显式指定 `fa2`、`fa3`、
+`sdpa` 或 `npu` 时不会 fallback。`auto` 在执行前选择支持该请求的实现。不传
 `backend` 保留旧的 mask 与分发合同。新入口通过 `is_causal` 和可选的自定义
 `attention_mask` 表达关注规则，bool True 表示允许读取，浮点 mask 是加性偏置，
 不能混用旧 mask 枚举。所有显式后端必须遵守上述 mask 语义，由适配器转换到原生
@@ -331,8 +331,17 @@ if dist.get_world_size() > 1:
 动态 packed fullgraph 编译支持。
 
 显式 loader 使用单一内部注册表，先按注册顺序选择对应设备的后端，再尝试 SDPA
-等通用后端。内置 CUDA 顺序保持 FA3、FA2、SDPA。新增设备后端不必修改共享
+等通用后端。CUDA 的顺序是 FA3、FA2、SDPA。Ascend 优先选择注册的 `npu`
+FusionAttention。该后端支持 FP16/BF16，dense 入口接受布尔可见性 mask，packed
+入口支持全可见注意力以及逐样本 Q/K 等长的 causal 注意力。NPU packed 路径直接
+消费 host offsets。新增设备后端不必修改共享
 选择器，但其适配器必须遵守统一接口合同。
+
+世界模型可以用 `SegmentMaskSpec` 描述 query 段到 key 段的可见性。使用
+`segmented_attention` 时，全可见的 key 段合并后执行一次共同 softmax，纯因果
+段也可降为 packed 调用。每个样本不同的矩形 mask 则走显式 dense 入口。
+Cosmos3 的 AR/DM 使用同一个 packed 接口。这些原语也能表达 CloudRobo-WM 等
+多流世界模型的 HBridge 与历史可见性；对应模型策略的集成不属于本次改动。
 
 FA3 是可选依赖，使用官方
 [`54b044c8`](https://github.com/Dao-AILab/flash-attention/tree/54b044c8cf897dfcc2577a665559d1bfda0bfc80/hopper)

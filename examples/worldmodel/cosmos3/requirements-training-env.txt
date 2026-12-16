@@ -1,0 +1,103 @@
+# The environment the released Cosmos 3 DROID SFT run was trained in, as that run reported it.
+#
+# This is not a curated set. It is `pip freeze` from the virtual environment that produced the published
+# training, minus what the base image already provides, so that following README.md's install steps lands on
+# the same versions the numbers were measured at. Where it disagrees with requirements.txt in this directory,
+# this file is what ran: requirements.txt states the intended pins, and two of them did not take effect --
+# numpy is satisfied by the base image at 2.5.1 (the venv is built with --system-site-packages, so the 2.2.6
+# pin was never applied) and pillow was installed at 13.0.0 rather than 11.3.0. Neither difference has been
+# measured; reconciling them is open work.
+#
+# Installing this file alone does not run this tree: it also needs `loguru`, which that environment does not
+# have because the prompt path it ran did not import it. README.md explains the difference. This file stays a
+# faithful freeze rather than a working set, so that "what did the numbers run on" has one answer.
+#
+# Two packages of that environment are deliberately absent here. `colossalai` comes from `pip install -e .`
+# on this checkout. `tilelang`, which --vae-norm-kernel imports, was a locally built wheel
+# (0.1.4+ubuntu.24.3.cann910) that no index carries; README.md records its hash and what running without it
+# costs.
+#
+# Start from the base image pinned by digest in README.md. Thirty-four further packages come from the CANN
+# installer inside that image and are not installable from an index; twenty-seven more are already there at
+# these versions. Both groups are listed, with the command that regenerates them, in
+# requirements-training-env-image.txt -- for verification rather than installation.
+
+# torchvision has to come from PyTorch's CPU index: PyPI's aarch64 wheels link libcudart and will not load on
+# a machine without CUDA.
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+torchvision==0.28.0+cpu
+
+# Upgraded over the versions the base image ships.
+protobuf==7.36.2
+setuptools==84.2.1
+
+accelerate==1.15.0
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.16.0
+av==18.1.0
+bcrypt==5.0.0
+beautifulsoup4==4.15.0
+bitsandbytes==0.50.2
+click==8.5.0
+cloudpickle==3.1.2
+contexttimer==0.3.3
+cryptography==50.0.2
+Deprecated==3.0.1
+diffusers==0.40.0
+einops==0.8.2
+fabric==3.2.3
+fastapi==0.162.0
+galore-torch==1.0
+google==3.0.0
+h11==0.16.0
+hf-xet==1.8.0
+httpcore==1.0.9
+httpx==0.28.1
+huggingface_hub==1.33.0
+importlib_metadata==10.1.0
+iniconfig==2.3.1
+invoke==2.2.1
+jsonschema-specifications==2025.9.1
+jsonschema==4.26.0
+markdown-it-py==4.2.0
+mdurl==0.1.2
+ml_dtypes==0.6.0
+msgpack==1.2.4
+ninja==1.13.2
+opentelemetry-api==1.45.2
+packaging==26.3
+paramiko==5.1.0
+peft==0.21.2
+pillow==13.0.0
+pluggy==1.7.0
+plumbum==2.0.2
+pyarrow==26.0.1
+pybind11==3.1.0
+pydantic==2.14.2
+pydantic_core==2.50.2
+Pygments==2.21.0
+PyNaCl==1.6.2
+pytest==9.2.0
+ray==2.59.0
+referencing==0.37.0
+regex==2026.9.29
+rich==15.0.0
+rpds-py==2026.9.1
+rpyc==6.0.0
+safetensors==0.8.0
+sentencepiece==0.2.2
+shellingham==1.5.4
+soupsieve==3.0.4
+starlette==1.10.0
+tokenizers==0.23.3
+tornado==6.6.1
+tqdm==4.70.1
+transformers==5.17.0
+typer==0.27.3
+typing-inspection==0.4.4
+uvicorn==0.29.0
+wheel==0.48.0
+wrapt==2.5.2
+zipp==4.1.2

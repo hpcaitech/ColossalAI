@@ -52,6 +52,42 @@ def default_optimizer(params: Iterable[nn.Parameter]) -> torch.optim.Optimizer:
     return torch.optim.AdamW(params, lr=1e-3)
 
 
+_FP64_MATMUL: Dict[str, bool] = {}
+
+
+def _supports_float64_matmul(device: torch.device) -> bool:
+    """Whether ``device`` can run a float64 matmul, probed once per device type.
+
+    Ascend 910B2 holds float64 tensors but its Cube unit has no float64 matmul, so the float64 truth raises
+    ``Unsupported data types for Cube`` there. Probing beats a list of device names: it stays correct on hardware
+    this code has never seen.
+    """
+    key = device.type
+    if key not in _FP64_MATMUL:
+        try:
+            probe = torch.ones(8, 8, dtype=torch.float64, device=device)
+            (probe @ probe).sum().item()
+            _FP64_MATMUL[key] = True
+        except Exception:
+            # Any failure means "do not compute the truth here": the CPU fallback is always available and always
+            # correct, so a probe that itself raises must not take the run down with it.
+            _FP64_MATMUL[key] = False
+    return _FP64_MATMUL[key]
+
+
+def reference_device(dtype: Optional[torch.dtype], device: Optional[torch.device] = None) -> torch.device:
+    """Where a reference run in ``dtype`` runs: the accelerator, or the CPU if it cannot compute in ``dtype``.
+
+    Only the float64 truth can move. The ``ref`` arm runs at the tested precision and stays on the accelerator, so
+    the test/ref comparison of dtypes and device types in ``scenarios.independent_impl`` still sees one recipe on
+    one device. ``device`` is the accelerator unless a caller names one, which is what the tests do.
+    """
+    device = get_accelerator().get_current_device() if device is None else device
+    if dtype == torch.float64 and not _supports_float64_matmul(device):
+        return torch.device("cpu")
+    return device
+
+
 @dataclass
 class Prepared:
     """One entry ready to run: weights built once, batches drawn once, shared by every run.
@@ -140,7 +176,7 @@ def run_reference(
     the experts of the first forward in ``meta["routing"]``. The parameter contract of the entry is checked too
     (``not_in_optimizer``, ``tie_problems``).
     """
-    device = get_accelerator().get_current_device()
+    device = reference_device(None if recipe.autocast else recipe.dtype)
     module = copy.deepcopy(s.reference).to(device=device, dtype=None if recipe.autocast else recipe.dtype)
     named = list(module.named_parameters())
     if recipe.master_weights:
@@ -161,7 +197,8 @@ def run_reference(
     results = {}
     with full_precision_matmul():
         for step, batch in enumerate(s.batches):
-            inputs = _leaves(batch, None if recipe.autocast else recipe.dtype)
+            on_device = tree_map(lambda x: x.to(device) if isinstance(x, Tensor) else x, batch)
+            inputs = _leaves(on_device, None if recipe.autocast else recipe.dtype)
             with autocast():
                 raw = module(**inputs)
             routing.active = False

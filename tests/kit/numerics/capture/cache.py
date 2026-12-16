@@ -38,7 +38,7 @@ def reference_key(s: "training.Prepared", optimizer_fn: Callable, grad_seed: int
     _update(digest, dict(entry=s.name, seed=s.seed, steps=len(s.batches), grad_seed=grad_seed, code=s.code))
     _update(digest, dict(unused=sorted(s.unused_params), tied=sorted(sorted(g) for g in s.tied_params)))
     _update(digest, dict(recipe=repr(recipe), optimizer=_optimizer_signature(optimizer_fn, s.reference)))
-    _update(digest, _environment())
+    _update(digest, _environment(torch.float64 if recipe is None else getattr(recipe, "dtype", None)))
     for name, tensor in sorted(s.reference.state_dict().items()):
         _update_tensor(digest, name, tensor)
     for step, batch in enumerate(s.batches):
@@ -93,9 +93,18 @@ def _optimizer_signature(optimizer_fn: Callable, module: nn.Module) -> Dict[str,
     return dict(type=type(optimizer).__qualname__, groups=groups)
 
 
-def _environment() -> Dict[str, str]:
+def _environment(dtype: Optional[torch.dtype] = None) -> Dict[str, str]:
+    """The versions and the device a run of ``dtype`` is keyed by.
+
+    The device is the one the run actually uses, not the accelerator: a float64 truth falls back to the CPU where
+    the accelerator has no float64 matmul (see ``training.reference_device``), and a cache shared by a team must
+    not label such a truth with the accelerator it was never computed on.
+    """
     meta = environment_meta()
-    environment = dict(torch=meta["torch"], transformers=meta.get("transformers"), device=get_accelerator().name)
+    name = get_accelerator().name
+    if training.reference_device(dtype).type == "cpu":
+        name = "cpu"
+    environment = dict(torch=meta["torch"], transformers=meta.get("transformers"), device=name)
     if environment["device"] == "cuda":
         environment["device"] = torch.cuda.get_device_name(0)
     return environment

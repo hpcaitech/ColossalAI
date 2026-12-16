@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from packaging import version
 
+from colossalai.accelerator import get_accelerator
 from colossalai.kernel.kernel_loader import (
     FlashAttentionBackendLoader,
     FlashAttentionDaoLoader,
@@ -230,6 +231,8 @@ class ColoAttention:
         before SDPA (FA3, FA2, SDPA on NVIDIA CUDA). SDPA loops over samples as a
         correctness fallback, not a fused varlen kernel. FA3 supports dropout=0 only. Non-square causal samples
         require 'upper_left' or 'lower_right'; FA2/FA3 support only lower-right.
+        NPU fusion accepts rectangular full attention and square causal attention,
+        with host offsets preferred to avoid device-to-host copies.
         Query rows with no visible keys produce zero output and no gradient contribution.
         Dropout is applied according to dropout_p even during evaluation: pass 0
         explicitly for inference. This method always returns a Tensor.
@@ -338,19 +341,24 @@ class ColoAttention:
                 "FlashAttention kernel is not available for dtype {} and mask_type {}".format(dtype, mask_type)
             )
 
-        if size >= MEMORY_BOUND:
+        # lazy load
+        kernel = ColoAttention._kernel_dispatch_map[dtype][mask_type]
+        if isinstance(kernel, KernelLoader):
+            kernel = kernel.load()
+            ColoAttention._kernel_dispatch_map[dtype][mask_type] = kernel
+
+        # Above MEMORY_BOUND a dense causal window may not fit, so the DAO kernel, which builds the window itself,
+        # takes over. Only load it when it will actually be returned: loading it eagerly used to run for every mask
+        # type, and failed on a machine without a CUDA DAO build even for a packed full call that has no mask at all.
+        if (
+            size >= MEMORY_BOUND
+            and mask_type in (AttnMaskType.PADDED_CAUSAL, AttnMaskType.CAUSAL)
+            and not getattr(kernel, "supports_internal_causal_window", False)
+        ):
             if isinstance(ColoAttention._flash_kernel_dispatch, KernelLoader):
                 ColoAttention._flash_kernel_dispatch = ColoAttention._flash_kernel_dispatch.load()
-        # lazy load
-        if isinstance(ColoAttention._kernel_dispatch_map[dtype][mask_type], KernelLoader):
-            ColoAttention._kernel_dispatch_map[dtype][mask_type] = ColoAttention._kernel_dispatch_map[dtype][
-                mask_type
-            ].load()
-
-        if size >= MEMORY_BOUND and mask_type in (AttnMaskType.PADDED_CAUSAL, AttnMaskType.CAUSAL):
             return ColoAttention._flash_kernel_dispatch
-        else:
-            return ColoAttention._kernel_dispatch_map[dtype][mask_type]
+        return kernel
 
     @staticmethod
     def prepare_attn_kwargs(
@@ -436,6 +444,8 @@ class ColoAttention:
                 outputs["attention_mask_type"] = AttnMaskType.PADDED
                 if memory_size < MEMORY_BOUND:
                     attention_mask = kv_padding_mask[:, None, :].expand(b, s_q, s_kv).to(dtype=dtype, device=device)
+                else:
+                    attention_mask = torch.empty((0,), dtype=dtype, device=device)
 
         if invert:
             attention_mask = invert_mask(attention_mask).unsqueeze(1)
@@ -470,11 +480,14 @@ class ColoAttention:
         4. padded causal mask: recv attention_mask, attention_mask_type, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv, indices
 
         Args:
-            q (torch.Tensor): Query tensor. Shape should be [B, nHeads, Sq, D]
-            k (torch.Tensor): Key tensor. Shape should be [B, nHeads, Skv, D]
-            v (torch.Tensor): Value tensor. Shape should be [B, nHeads, Skv, D]
-            attention_mask (Optional[torch.Tensor], optional): Attention mask tensor. Shape should be [B, 1, Sq, Skv]. Defaults to None.
-            attention_mask_type (AttnMaskType, optional): Attention mask type. Defaults to AttnMaskType.CUSTOM.
+            q (torch.Tensor): Query tensor of shape [B, nHeads, Sq, D]. Packed [T, nHeads, D] inputs go through
+                :meth:`attention_varlen` instead.
+            k (torch.Tensor): Key tensor of shape [B, nKvHeads, Skv, D]. ``nKvHeads`` may be smaller than ``nHeads``
+                for grouped-query attention; the backend infers the group size from the shapes. Packed
+                [T, nKvHeads, D] inputs go through :meth:`attention_varlen` instead.
+            v (torch.Tensor): Value tensor of shape [B, nKvHeads, Skv, D], matching ``k``.
+            attention_mask (Optional[torch.Tensor], optional): Attention mask tensor. Shape should be [B, 1, Sq, Skv].
+            attention_mask_type (AttnMaskType, optional): Attention mask type. ``AttnMaskType.CAUSAL`` is also accepted without a mask, in which case the backend builds the causal window itself; pass ``CUSTOM`` for a full call that has no mask. Defaults to AttnMaskType.CUSTOM.
             cu_seqlens_q (Optional[torch.Tensor], optional): The cumulative sequence lengths
                 of the sequences in the batch, used to index into q.
                 Shape should be [B+1]. Defaults to None.
@@ -488,7 +501,7 @@ class ColoAttention:
             dropout_p (float, optional): Dropout probability. Defaults to 0.0.
             scale (Optional[float], optional): Scaling factor applied prior to softmax. Defaults to None.
             backend (Optional[str]): None preserves the legacy dispatch and mask contract.
-                Explicit 'fa2', 'fa3' and 'sdpa' never fall back; 'auto' selects a
+                Explicit 'fa2', 'fa3', 'sdpa' and 'npu' never fall back; 'auto' selects a
                 supported backend before execution. New calls use is_causal and a
                 CUSTOM attention_mask (bool True means allowed; float is additive).
                 All explicit backends must preserve this convention; adapters convert
@@ -498,13 +511,19 @@ class ColoAttention:
                 backend; use attention_varlen for packed samples instead. FA3 requires
                 dropout_p=0. SDPA supports CPU and CUDA; FA2/FA3 require CUDA half types.
                 The explicit FA2 training path requires version >=2.1 and D<=192.
+                'npu' uses Ascend FusionAttention with half types and boolean masks.
+                Explicit dense calls require BNSD layout.
             is_causal (bool): Causal attention on the explicit backend path only.
             causal_alignment (Optional[str]): 'upper_left' or 'lower_right'. Required
                 for non-square causal requests; FA2/FA3 only support lower-right.
 
         Returns:
-            torch.Tensor: Output tensor. Shape should be [B, nHeads, Sq, D]
+            torch.Tensor: Output tensor of shape [B, nHeads, Sq, D].
         """
+        if "qkv_layout" in kwargs:
+            raise TypeError(
+                "qkv_layout has been removed; use dense BNSD inputs or attention_varlen for packed TND inputs"
+            )
         if backend is not None:
             if kwargs:
                 raise TypeError(f"Unexpected attention arguments: {', '.join(sorted(kwargs))}")
@@ -530,6 +549,11 @@ class ColoAttention:
                 backend,
                 is_causal,
                 causal_alignment,
+            )
+        if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+            raise ValueError(
+                "Legacy attention dispatch expects BNSD [B, nHeads, S, D] tensors; packed TND inputs go through "
+                "attention_varlen."
             )
         if is_causal or causal_alignment is not None:
             raise ValueError(
@@ -565,17 +589,43 @@ class ColoAttention:
                     and kv_indices is not None
                 )
         else:
-            # if attention_mask is None, attention_mask_type should be the default value
-            assert attention_mask_type == AttnMaskType.CUSTOM
+            # A causal call may omit the dense mask and let the backend build the window, which is what
+            # ``supports_internal_causal_window`` advertises. Any other type without a mask is meaningless: PADDED
+            # cannot describe its padding and CUSTOM has nothing to apply.
+            if attention_mask_type not in (AttnMaskType.CUSTOM, AttnMaskType.CAUSAL):
+                raise ValueError(
+                    f"attention_mask is None, so attention_mask_type must be AttnMaskType.CUSTOM or "
+                    f"AttnMaskType.CAUSAL, got {attention_mask_type}. Pass a mask if you need padding or custom "
+                    f"visibility."
+                )
 
         # kernel dispatch
-        b, _, s_q, _ = q.shape
-        b, _, s_kv, _ = v.shape
+        # BNSD is [B, N, S, D], so the sequence is the second to last dimension. Packed inputs never reach this
+        # dispatch: they go through attention_varlen, which forwards host cumulative lengths instead of a layout
+        # keyword.
+        s_q = q.size(-2)
+        s_kv = v.size(-2)
         element_size = torch.tensor([], dtype=q.dtype).element_size()
         memory_size = s_q * s_kv * element_size
-        mask_type = attention_mask_type if attention_mask is not None else None
+        mask_type = (
+            attention_mask_type if attention_mask is not None or attention_mask_type is AttnMaskType.CAUSAL else None
+        )
         attn_func = ColoAttention._dispatch_kernel(q.dtype, mask_type, memory_size)
-        is_causal = attention_mask is not None and attention_mask_type in (
+        # Above MEMORY_BOUND prepare_attn_kwargs stops building the mask, because a dense one would not fit, and
+        # expects the backend to build the causal mask itself. Not every backend can do that, so fail here with the
+        # sizes instead of letting it compute an unmasked attention.
+        if (
+            memory_size >= MEMORY_BOUND
+            and mask_type in (AttnMaskType.CAUSAL, AttnMaskType.PADDED_CAUSAL, AttnMaskType.PADDED)
+            and not getattr(attn_func, "supports_internal_causal_window", False)
+        ):
+            raise NotImplementedError(
+                f"A {s_q}x{s_kv} {q.dtype} {mask_type} mask needs {memory_size / 1e9:.2f} GB >= MEMORY_BOUND "
+                f"({MEMORY_BOUND / 1e9:.0f} GB) and the selected backend cannot build the mask window itself "
+                f"(accelerator: '{get_accelerator().name}'). Pass attention_mask explicitly and lower the sequence "
+                f"length, or split the sequence before calling ColoAttention.attention."
+            )
+        is_causal = attention_mask_type in (
             AttnMaskType.CAUSAL,
             AttnMaskType.PADDED_CAUSAL,
         )
