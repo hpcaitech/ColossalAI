@@ -7,61 +7,80 @@ on:
       - 'version.txt'
     types:
       - closed
+
+permissions:
+  contents: read
+
 jobs:
   build-n-publish:
-    if: github.event_name == 'workflow_dispatch' || github.repository == 'hpcaitech/ColossalAI' && github.event.pull_request.merged == true && github.base_ref == 'main'
-    name: Build and publish Python 🐍 distributions 📦 to PyPI
-    runs-on: ubuntu-latest
+    if: >-
+      github.repository == 'hpcaitech/ColossalAI' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.merged == true && github.base_ref == 'main'))
+    name: Build and publish Python distributions to PyPI
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-    - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          persist-credentials: false
 
-    - uses: actions/setup-python@v2
-      with:
-        python-version: '3.10'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
 
-    - run: python setup.py sdist build
+      - name: Build sdist
+        run: |
+          python -m pip install --upgrade pip build setuptools wheel
+          python -m build --sdist
 
-    # publish to PyPI if executed on the main branch
-    - name: Publish package to PyPI
-      id: publish
-      uses: pypa/gh-action-pypi-publish@release/v1
-      with:
-        user: __token__
-        password: ${{ secrets.PYPI_API_TOKEN }}
-        verbose: true
+      - name: Publish package to PyPI
+        id: publish
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          user: __token__
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          verbose: true
 
   notify:
     name: Notify Lark via webhook
     needs: build-n-publish
-    runs-on: ubuntu-latest
-    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    if: >-
+      always() &&
+      github.repository == 'hpcaitech/ColossalAI' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.merged == true && github.base_ref == 'main'))
     steps:
-      - uses: actions/checkout@v2
-
-      - uses: actions/setup-python@v2
+      - uses: actions/checkout@v4
         with:
-          python-version: '3.9'
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
 
       - name: Install requests
-        run: pip install requests
+        run: python -m pip install requests
 
       - name: Notify Lark
         id: message-preparation
-        run: |
-          url=$SERVER_URL/$REPO/actions/runs/$RUN_ID
-
-          if [ "$STATUS" == 'success' ]
-          then
-            msg="The Colossal-AI latest version has been successfully released to PyPI."
-          else
-            msg="Failed to release Colossal-AI to PyPI, please visit $url for details."
-          fi
-          echo $msg
-          python .github/workflows/scripts/send_message_to_lark.py -m "$msg" -u $WEBHOOK_URL
         env:
-          SERVER_URL: ${{github.server_url }}
+          SERVER_URL: ${{ github.server_url }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           WEBHOOK_URL: ${{ secrets.LARK_NOTIFICATION_WEBHOOK_URL }}
           STATUS: ${{ needs.build-n-publish.result }}
+        run: |
+          url="${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}"
+          if [ "$STATUS" = "success" ]; then
+            msg="The Colossal-AI latest version has been successfully released to PyPI."
+          else
+            msg="Failed to release Colossal-AI to PyPI, please visit ${url} for details."
+          fi
+          echo "$msg"
+          if [ -n "${WEBHOOK_URL:-}" ]; then
+            python .github/workflows/scripts/send_message_to_lark.py -m "$msg" -u "$WEBHOOK_URL"
+          fi

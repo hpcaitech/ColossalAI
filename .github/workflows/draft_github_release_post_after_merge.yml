@@ -8,36 +8,50 @@ on:
     types:
       - closed
 
+permissions:
+  contents: write
+
 jobs:
   release:
     name: Draft Release Post
-    if: ( github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true ) && github.repository == 'hpcaitech/ColossalAI'
-    runs-on: [self-hosted, ubuntu-latest]
+    if: >-
+      github.repository == 'hpcaitech/ColossalAI' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.merged == true && github.base_ref == 'main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
           fetch-depth: 0
-      - uses: actions/setup-python@v2
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.9'
-      - name: generate draft
+          python-version: '3.10'
+
+      - name: Generate draft
         id: generate_draft
-        run: |
-          version=v$(cat version.txt)
-          pip install requests
-          python ./.github/workflows/scripts/generate_release_draft.py --out $PWD/release_draft.md --version $version
-          echo "::set-output name=version::$version"
-          echo "::set-output name=path::$PWD/release_draft.md"
         env:
           GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Create Release
-        id: create_release
-        uses: actions/create-release@v1
+        run: |
+          version="v$(tr -d '[:space:]' < version.txt)"
+          python -m pip install requests
+          python ./.github/workflows/scripts/generate_release_draft.py \
+            --out "$PWD/release_draft.md" \
+            --version "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "path=$PWD/release_draft.md" >> "$GITHUB_OUTPUT"
+
+      - name: Create Draft Release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ steps.generate_draft.outputs.version }}
-          release_name: Version ${{ steps.generate_draft.outputs.version }} Release Today!
-          body_path: ${{ steps.generate_draft.outputs.path }}
-          draft: True
-          prerelease: false
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.generate_draft.outputs.version }}
+          NOTES_PATH: ${{ steps.generate_draft.outputs.path }}
+        run: |
+          gh release create "$RELEASE_VERSION" \
+            --target "${{ github.event.pull_request.merge_commit_sha || github.sha }}" \
+            --draft \
+            --title "Version ${RELEASE_VERSION} Release Today!" \
+            --notes-file "$NOTES_PATH"

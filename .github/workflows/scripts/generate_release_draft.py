@@ -9,6 +9,7 @@ import requests
 
 COMMIT_API = "https://api.github.com/repos/hpcaitech/ColossalAI/commits"
 TAGS_API = "https://api.github.com/repos/hpcaitech/ColossalAI/tags"
+LATEST_RELEASE_API = "https://api.github.com/repos/hpcaitech/ColossalAI/releases/latest"
 
 
 def parse_args():
@@ -18,17 +19,44 @@ def parse_args():
     return parser.parse_args()
 
 
-def get_latest_tag_commit(headers=None):
-    res = requests.get(url=TAGS_API, headers=headers)
-    data = res.json()
-    commit_hash = data[0]["commit"]["sha"]
-    version = data[0]["name"]
-    return commit_hash, version
+def get_latest_tag_commit(current_version, headers=None):
+    latest_resp = requests.get(url=LATEST_RELEASE_API, headers=headers, timeout=30)
+    if latest_resp.ok:
+        tag_name = latest_resp.json().get("tag_name")
+        if tag_name and tag_name != current_version:
+            ref_resp = requests.get(
+                url=f"https://api.github.com/repos/hpcaitech/ColossalAI/git/ref/tags/{tag_name}",
+                headers=headers,
+                timeout=30,
+            )
+            if ref_resp.ok:
+                obj = ref_resp.json().get("object", {})
+                sha = obj.get("sha")
+                if obj.get("type") == "tag" and sha:
+                    tag_resp = requests.get(
+                        url=f"https://api.github.com/repos/hpcaitech/ColossalAI/git/tags/{sha}",
+                        headers=headers,
+                        timeout=30,
+                    )
+                    tag_resp.raise_for_status()
+                    sha = tag_resp.json()["object"]["sha"]
+                if sha:
+                    return sha, tag_name
+
+    res = requests.get(url=f"{TAGS_API}?per_page=100", headers=headers, timeout=30)
+    res.raise_for_status()
+    for tag in res.json():
+        name = tag["name"]
+        if name == current_version or name.startswith("archive/"):
+            continue
+        return tag["commit"]["sha"], name
+    raise RuntimeError("Could not resolve a previous release tag.")
 
 
 def get_commit_info(commit_hash, headers=None):
     api = f"{COMMIT_API}/{commit_hash}"
-    res = requests.get(url=api, headers=headers)
+    res = requests.get(url=api, headers=headers, timeout=30)
+    res.raise_for_status()
     return res.json()
 
 
@@ -38,10 +66,10 @@ def get_all_commit_info(since, headers=None):
 
     while True:
         api = f"{COMMIT_API}?since={since}&per_page=100&page={page}"
-        resp = requests.get(url=api, headers=headers)
+        resp = requests.get(url=api, headers=headers, timeout=30)
+        resp.raise_for_status()
         data = resp.json()
 
-        # exit when no more data
         if len(data) == 0:
             break
 
@@ -53,16 +81,12 @@ def get_all_commit_info(since, headers=None):
 
 def collate_release_info(commit_info_list):
     results = dict()
-    pattern = pattern = r"\[.*\]"
+    pattern = r"\[[^\]]+\]"
 
     for commit_info in commit_info_list:
         author = commit_info["commit"]["author"]["name"]
-
-        try:
-            author_url = commit_info["author"]["url"]
-        except:
-            # author can be None
-            author_url = None
+        author_obj = commit_info.get("author")
+        author_url = author_obj.get("html_url") if isinstance(author_obj, dict) else None
         msg = commit_info["commit"]["message"]
         match = re.search(pattern, msg)
 
@@ -78,17 +102,14 @@ def collate_release_info(commit_info_list):
 def generate_release_post_markdown(current_version, last_version, release_info):
     text = []
 
-    # add highlights
     highlights = "## What's Changed \n\n"
     text.append(highlights)
 
-    # add items
     for k, v in release_info.items():
         topic = f"### {k} \n"
         text.append(topic)
 
         for msg, author, author_url in v:
-            # only keep the first line
             msg = msg.split("\n")[0]
 
             if author_url:
@@ -99,9 +120,8 @@ def generate_release_post_markdown(current_version, last_version, release_info):
 
         text.append("\n")
 
-    # add full change log
     text.append(
-        f"**Full Changelog**: https://github.com/hpcaitech/ColossalAI/compare/{current_version}...{last_version}"
+        f"**Full Changelog**: https://github.com/hpcaitech/ColossalAI/compare/{last_version}...{current_version}\n"
     )
 
     return text
@@ -110,22 +130,22 @@ def generate_release_post_markdown(current_version, last_version, release_info):
 if __name__ == "__main__":
     args = parse_args()
     token = os.environ["GITHUB_API_TOKEN"]
-    headers = {"Authorization": token}
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+    }
 
-    # get previous release tag
-    last_release_commit, last_version = get_latest_tag_commit(headers)
+    last_release_commit, last_version = get_latest_tag_commit(args.version, headers=headers)
     last_release_commit_info = get_commit_info(last_release_commit, headers=headers)
     last_release_date = last_release_commit_info["commit"]["author"]["date"]
 
-    # get the commits since last release
     commit_info = get_all_commit_info(since=last_release_date, headers=headers)
-    commit_info = commit_info[:-1]  # remove the release commit
+    if commit_info:
+        commit_info = commit_info[:-1]
 
-    # collate into markdown
     release_info = collate_release_info(commit_info)
     markdown_text = generate_release_post_markdown(args.version, last_version, release_info)
 
-    # write into a file
-    with open(args.out, "w") as f:
+    with open(args.out, "w", encoding="utf-8") as f:
         for line in markdown_text:
             f.write(line)
