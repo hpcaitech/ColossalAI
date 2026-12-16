@@ -333,3 +333,22 @@ For a real checkpoint conditioning check:
 ```bash
 python examples/worldmodel/cosmos3/scripts/smoke_conditioning.py --data /path/to/data --checkpoint /path/to/checkpoint --device cuda:0
 ```
+
+## Acknowledgements
+
+This example would not exist without the work below, and we are grateful to the people who built it and
+published it openly.
+
+- **[NVIDIA/cosmos-framework](https://github.com/NVIDIA/cosmos-framework)** -- our thanks to the Cosmos team.
+  The Cosmos 3 Edge model this example trains and the DROID recipe it follows are theirs, and the DROID data
+  pipeline under [`vendor/cosmos_framework/`](vendor/) is 34 of their files copied byte for byte from commit
+  `5950e7b4` under OpenMDW-1.1. Keeping the copy exact is how we make sure we have not quietly changed their
+  behaviour; [`vendor/README.md`](vendor/README.md) records what was taken and what was left out, and
+  [`THIRD_PARTY_NOTICES.md`](../../../THIRD_PARTY_NOTICES.md) carries the licence inventory.
+- **[NVlabs/RoboLab](https://github.com/NVlabs/RoboLab)** -- thanks for the DROID closed-loop evaluation
+  client and runner, pinned here at `9cce00ca`. Having an official harness to evaluate against is what lets
+  the numbers in this directory mean anything to anyone outside it; the bridge and the conventions it has to
+  match are documented in [`../cosmos3_harness/ROBOLAB.md`](../cosmos3_harness/ROBOLAB.md).
+
+What this directory contributes on top is the training entry, the parallel and checkpoint contracts, the
+Ascend NPU path and the measurements.
