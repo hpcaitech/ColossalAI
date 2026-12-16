@@ -301,6 +301,7 @@ if _TRANSFORMER_CLS is not None:
         prepare_fn=cosmos3_freeze,
         implementations={"colossalai": cosmos3_colossalai},
         searchable=("micro_batch",),
+        count_on_device=True,
     )
 
 
