@@ -22,8 +22,8 @@ and actual container/GPU qualification are separate acceptance steps.
 | torchaudio | 2.11.0+cu130 (existing development artifact; see below) |
 | Triton | 3.7.1 |
 | Transformers / PEFT | 5.17.0 / 0.21.2 |
-| Hugging Face Hub / Tokenizers | 1.5.0 / 0.23.1 |
-| Diffusers | 0.35.2 |
+| Hugging Face Hub / Tokenizers | 1.33.0 / 0.23.1 |
+| Diffusers | 0.40.0 |
 | pytest / pytest-testmon | 7.4.4 / 2.2.0 |
 | setuptools | 84.0.0 |
 | PyTorch's Python cuDNN package | nvidia-cudnn-cu13==9.20.0.48 |
@@ -75,12 +75,9 @@ GPU/distributed regressions. On Torch
 2.13 the FP8 implementation currently uses its eager
 fallback; passing FP8 tests does not establish `torch.compile` support.
 
-Diffusers is upgraded from 0.29.0 to 0.35.2 because the older version imports
-`FLAX_WEIGHTS_NAME` from Transformers when resolving `DiffusionPipeline`; that
-symbol is no longer available in Transformers 5.17. The image verifier also
-resolves the DiffusionPipeline, PixArt Alpha and Stable Diffusion 3 lazy imports,
-which `pip check` and a plain `import diffusers` do not exercise. These checks
-do not establish numerical correctness of diffusion inference.
+Diffusers 0.40.0 supplies the MiniMax-H3 backbone and its audio/video preprocessing components.
+It requires Hugging Face Hub 1.23 or later. The verifier also resolves the existing
+PixArt Alpha and Stable Diffusion 3 lazy imports offline.
 
 Do not switch the shared `COLOSSAL_CI_IMAGE` variable to a `docker commit`
 experiment that still embeds the previous `/opt/ci` recipe. Build and qualify

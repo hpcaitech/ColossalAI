@@ -26,6 +26,12 @@ class PolicyLocation:
 # as each policy file imports its own model zoo library
 # we will allow the user to only import the policy file needed
 _POLICY_LIST = {
+    "diffusers.models.transformers.transformer_minimax_h3.MiniMaxH3Transformer3DModel": PolicyLocation(
+        "minimax_h3", "MiniMaxH3Policy"
+    ),
+    "colossalai.shardformer.modeling.minimax_h3.MiniMaxH3TrainingModel": PolicyLocation(
+        "minimax_h3", "MiniMaxH3Policy"
+    ),
     "colossalai.shardformer.modeling.diffusion_gemma.DiffusionGemmaTrainingModel": PolicyLocation(
         file_name="diffusion_gemma", class_name="DiffusionGemmaPolicy"
     ),

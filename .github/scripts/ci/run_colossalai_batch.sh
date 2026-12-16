@@ -102,6 +102,7 @@ case "${BATCH}" in
             tests/test_pipeline/test_pipeline_utils/test_whisper_pipeline_utils.py
             tests/test_pipeline/test_schedule/test_pipeline_schedule_utils.py
             tests/test_shardformer/test_layer/test_attention_backends.py
+            tests/test_shardformer/test_model/test_minimax_h3.py
             tests/test_shardformer/test_qwen3_moe_policy_cpu.py
             tests/test_tensor/test_dtensor/test_dtensor_sharding_spec.py
             tests/test_tensor/test_shape_consistency.py
@@ -198,7 +199,10 @@ case "${BATCH}" in
         DESCRIPTION="Strict FA3 dense/varlen forward, backward and numerical alignment"
         EXPECTED_GPUS=1
         DEFAULT_TIMEOUT_MIN=30
-        TESTS=(tests/test_shardformer/test_layer/test_attention_backends.py)
+        TESTS=(
+            tests/test_shardformer/test_layer/test_attention_backends.py
+            tests/test_shardformer/test_model/test_minimax_h3.py
+        )
         PYTEST_EXTRA=(-k gpu -o junit_family=xunit1)
         # This is acceptance for a requested backend, not an optional discovery
         # run. Missing FA3/CUDA must fail rather than produce a green skip.
@@ -223,6 +227,7 @@ case "${BATCH}" in
             tests/test_diffusiongemma/test_cuda_shared_experts.py
             tests/test_diffusiongemma/test_cuda_distributed.py
             tests/test_booster/test_plugin/test_gemma4_alignment.py
+            tests/test_shardformer/test_model/test_minimax_h3.py::test_booster_training_step
             tests/test_booster/test_plugin/test_ouro.py
             tests/test_model_zoo/test_ouro_model_zoo.py
             tests/test_checkpoint_io/test_gemini_offload_export.py
