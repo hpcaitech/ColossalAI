@@ -207,10 +207,15 @@ class CPUAdam(NVMeOptimizer):
 
                     bias_correction1, bias_correction2 = self._bias_corrections(group, state["step"], beta1, beta2)
 
+                    # scale gradient if div_scale is provided
+                    grad = p.grad.data
+                    if div_scale != -1:
+                        grad = grad / div_scale
+
                     # adam on cuda
                     self.torch_adam_update(
                         p.data,
-                        p.grad.data,
+                        grad,
                         state["exp_avg"],
                         state["exp_avg_sq"],
                         group["lr"],
