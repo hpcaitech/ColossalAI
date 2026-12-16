@@ -59,7 +59,12 @@ if HAS_QWEN3_MOE:
     if hasattr(attributes, "numerics"):
         from tests.kit.numerics.spec import NumericsSpec, Routers
 
-        attributes.numerics = NumericsSpec(routers=Routers(select=is_router, top_k=config.num_experts_per_tok))
+        attributes.numerics = NumericsSpec(
+            routers=Routers(select=is_router, top_k=config.num_experts_per_tok),
+            # Observed on Ascend 910B2: at the default 65536 the FP16 Gemini recipe produces no gradient at all
+            # for data_parallel. Applied equally to reference and plugin; skipped updates remain failures.
+            fp16_loss_scale=1024.0,
+        )
 
     model_zoo.register(
         name="transformers_qwen3_moe",

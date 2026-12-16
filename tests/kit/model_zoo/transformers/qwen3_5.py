@@ -143,7 +143,12 @@ if Qwen3_5ForCausalLM is not None:
         if hasattr(_attributes, "numerics"):
             from tests.kit.numerics.spec import NumericsSpec
 
-            _attributes.numerics = NumericsSpec(tied_params=_tied)
+            _attributes.numerics = NumericsSpec(
+                tied_params=_tied,
+                # Observed on Ascend 910B2: at the default 65536 the FP16 Gemini recipe produces no gradient at
+                # all for data_parallel, and resume reports a changed loss scale. Applied equally to both sides.
+                fp16_loss_scale=1024.0,
+            )
         model_zoo.register(
             name=_name,
             model_fn=partial(tiny_qwen3_5_shape, _shape),

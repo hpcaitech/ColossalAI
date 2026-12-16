@@ -136,7 +136,12 @@ if Qwen3_5MoeForCausalLM is not None:
 
             # the default scores_fn takes the router's logits; the model takes its top-k of
             # softmax(logits) and softmax is monotonic, so the selected experts are the same
-            _attributes.numerics = NumericsSpec(routers=Routers(select=is_router, top_k=SHAPES[_shape]["top_k"]))
+            _attributes.numerics = NumericsSpec(
+                routers=Routers(select=is_router, top_k=SHAPES[_shape]["top_k"]),
+                # Observed on Ascend 910B2: at the default 65536 the FP16 Gemini recipe produces no gradient at
+                # all for data_parallel. Applied equally to reference and plugin; skipped updates remain failures.
+                fp16_loss_scale=1024.0,
+            )
         model_zoo.register(
             name=_name,
             model_fn=partial(tiny_qwen3_5_moe_shape, _shape),
