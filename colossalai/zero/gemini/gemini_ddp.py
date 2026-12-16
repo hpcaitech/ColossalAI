@@ -766,7 +766,23 @@ class GeminiDDP(ModelWrapper):
 
         params_to_load = self.fp32_params if self.chunk_manager.reuse_fp16_chunk else self.fp16_params
         chunk_list = self.chunk_manager.get_chunks(params_to_load)
+        loaded_chunks = []
         for chunk in chunk_list:
+            chunk_param_names = [
+                fp32_to_name[tensor] if self.chunk_manager.reuse_fp16_chunk else self.param2name[tensor]
+                for tensor in chunk.tensors_info
+            ]
+            if not any(prefix + name in state_dict for name in chunk_param_names):
+                # This shard holds none of the chunk's parameters. Skip the full-chunk
+                # all_gather, but keep strict-mode missing key reporting exact so that
+                # cross-shard missing_keys intersection in load_sharded_model still works.
+                if strict:
+                    for name in chunk_param_names:
+                        state_key = prefix + name
+                        if state_key not in state_dict:
+                            missing_keys.append(state_key)
+                continue
+
             temp_chunk = get_temp_total_chunk_on_cuda(chunk, self.mixed_precision)
 
             for tensor, tensor_info in chunk.tensors_info.items():
@@ -801,10 +817,11 @@ class GeminiDDP(ModelWrapper):
                 chunk.cpu_shard.copy_(temp_chunk[chunk.shard_begin : chunk.shard_end])
 
             del temp_chunk
+            loaded_chunks.append(chunk)
 
         # sync running weights and master weights
         if self.master_weights:
-            for loaded_chunk in chunk_list:
+            for loaded_chunk in loaded_chunks:
                 paired_chunk = loaded_chunk.paired_chunk
                 assert paired_chunk is not None
                 paired_chunk.payload.copy_(loaded_chunk.payload)
