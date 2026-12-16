@@ -336,18 +336,19 @@ python examples/worldmodel/cosmos3/scripts/smoke_conditioning.py --data /path/to
 
 ## Acknowledgements
 
-This example is built on work that is not ours, and the parts that are copied rather than written are
-copied deliberately so that they can be checked against their source.
+This example would not exist without the work below, and we are grateful to the people who built it and
+published it openly.
 
-- **[NVIDIA/cosmos-framework](https://github.com/NVIDIA/cosmos-framework)** -- the DROID data pipeline under
-  [`vendor/cosmos_framework/`](vendor/) is 34 files copied byte for byte from commit `5950e7b4`, under
-  OpenMDW-1.1. [`vendor/README.md`](vendor/README.md) records what was taken, what was left out, and how to
-  re-copy from a newer commit; [`THIRD_PARTY_NOTICES.md`](../../../THIRD_PARTY_NOTICES.md) carries the licence
-  inventory. The model this example trains, Cosmos 3 Edge, and the DROID recipe it follows are also theirs.
-- **[NVlabs/RoboLab](https://github.com/NVlabs/RoboLab)** -- closed-loop DROID evaluation runs against the
-  official RoboLab Cosmos3 client and runner, pinned at commit `9cce00ca`. The bridge, the controller
-  conventions it has to match, and the differences that are ours are documented in
-  [`../cosmos3_harness/ROBOLAB.md`](../cosmos3_harness/ROBOLAB.md).
+- **[NVIDIA/cosmos-framework](https://github.com/NVIDIA/cosmos-framework)** -- our thanks to the Cosmos team.
+  The Cosmos 3 Edge model this example trains and the DROID recipe it follows are theirs, and the DROID data
+  pipeline under [`vendor/cosmos_framework/`](vendor/) is 34 of their files copied byte for byte from commit
+  `5950e7b4` under OpenMDW-1.1. Keeping the copy exact is how we make sure we have not quietly changed their
+  behaviour; [`vendor/README.md`](vendor/README.md) records what was taken and what was left out, and
+  [`THIRD_PARTY_NOTICES.md`](../../../THIRD_PARTY_NOTICES.md) carries the licence inventory.
+- **[NVlabs/RoboLab](https://github.com/NVlabs/RoboLab)** -- thanks for the DROID closed-loop evaluation
+  client and runner, pinned here at `9cce00ca`. Having an official harness to evaluate against is what lets
+  the numbers in this directory mean anything to anyone outside it; the bridge and the conventions it has to
+  match are documented in [`../cosmos3_harness/ROBOLAB.md`](../cosmos3_harness/ROBOLAB.md).
 
-What this directory adds is the training entry, the parallel and checkpoint contracts, the Ascend NPU path and
-the measurements -- not the data pipeline or the evaluation protocol.
+What this directory contributes on top is the training entry, the parallel and checkpoint contracts, the
+Ascend NPU path and the measurements.

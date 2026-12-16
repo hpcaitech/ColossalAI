@@ -8,18 +8,18 @@ This entry is not the official 288-rank launcher. Verify numerical behavior and 
 
 ## Acknowledgements
 
-The model, its release configuration and the benchmark are not ours, and this entry does not redistribute any
-of them -- it reads them from a release directory the operator supplies.
+Thanks to the teams whose work this entry builds on; it integrates their release rather than reimplementing
+it, and none of it is redistributed here.
 
-- **[CloudRobo-WM](https://github.com/XPolicyLab/XPolicyLab/tree/main/policy/CloudRobo_WM)**, the
-  Ascend-native embodied world model released by Huawei Cloud in November 2026, distributed as a RoboTwin 2.0
-  adapter in [XPolicyLab](https://github.com/XPolicyLab/XPolicyLab) (Apache-2.0). This directory integrates
-  that release with ColossalAI ZeRO-2; the weights, the release code on `PYTHONPATH` and
-  `configs/robotwin_posttrain_video_action.json` all come from it, and its licence governs their use. Obtain it
+- **[CloudRobo-WM](https://github.com/XPolicyLab/XPolicyLab/tree/main/policy/CloudRobo_WM)** -- our thanks to
+  the CloudRobo team at Huawei Cloud for releasing this Ascend-native embodied world model, and to
+  [XPolicyLab](https://github.com/XPolicyLab/XPolicyLab) (Apache-2.0) for distributing it as a RoboTwin 2.0
+  adapter. The weights, the release code this entry expects on `PYTHONPATH` and
+  `configs/robotwin_posttrain_video_action.json` all come from them, under their licence; obtain the release
   from the publisher rather than from this repository. The technical report is at
   [Barry-Liang/CloudRobo-WM](https://github.com/Barry-Liang/CloudRobo-WM).
-- **[RoboTwin](https://github.com/RoboTwin-Platform/RoboTwin)** (MIT), the manipulation benchmark the release's
-  post-training configuration targets -- the adapter is meant to sit inside a RoboTwin workspace.
+- **[RoboTwin](https://github.com/RoboTwin-Platform/RoboTwin)** (MIT) -- thanks for the manipulation benchmark
+  and workspace the adapter is meant to sit inside, and that the release's post-training configuration targets.
 
-What this directory adds is the training entry and the ZeRO-2 integration, not the model, the configuration or
-the evaluation protocol. It is also not the official 288-rank launcher, as stated above.
+What this directory contributes on top is the training entry and the ZeRO-2 integration. It is not the
+official 288-rank launcher, as stated above.
