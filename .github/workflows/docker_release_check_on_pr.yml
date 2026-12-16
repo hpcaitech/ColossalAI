@@ -1,0 +1,54 @@
+name: Verify GPU Release Docker Image
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "docker/Dockerfile"
+      - "docker/Dockerfile.dockerignore"
+      - "docker/verify_release_image.py"
+      - "docker/torch213/requirements-torch.lock"
+      - "docker/torch213/requirements.lock"
+      - ".github/workflows/docker_release_check_on_pr.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-release-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-smoke:
+    name: Build GPU release image (no push)
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /usr/local/lib/node_modules /opt/hostedtoolcache
+          docker system prune -af
+          df -h
+
+      - name: Build GPU release Docker image
+        env:
+          DOCKER_BUILDKIT: 1
+        run: |
+          docker build -f docker/Dockerfile \
+            --build-arg "SOURCE_COMMIT=${GITHUB_SHA}" \
+            -t colossalai:pr-check .
+
+      - name: Runtime smoke check (CPU / import / CLI)
+        run: |
+          docker run --rm -e NVIDIA_VISIBLE_DEVICES=void -e CUDA_VISIBLE_DEVICES="" colossalai:pr-check bash -euo pipefail -c '
+            colossalai --help >/dev/null
+            python -c "import torch, transformers, diffusers, peft, colossalai; print(colossalai.__version__, torch.__version__, transformers.__version__, diffusers.__version__)"
+          '
