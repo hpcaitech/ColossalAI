@@ -159,11 +159,156 @@ def data_gen_cosmos3():
     )
 
 
+# ---- L4 benchmark: the real Edge size ----------------------------------------------------------
+#
+# The benchmark feeds the transformer synthetic packs of the recipe geometry (the pinned DROID window the
+# L2 probes use: canvas 528x640 at 15 fps, 33 frames -> a (1, 48, 9, 33, 40) latent, 32 actions of 8 real
+# dims plus the initial-state row). The VAE and the dataloader are not part of the measurement, per the
+# framework (one fixed-shape batch, built before the first step).
+#
+# A batch is a LIST of single-sample packs and the loss runs one forward per sample: the stock diffusers
+# processor computes single-sample packs only, and the policy's processor needs no TwoWayPackedMeta for
+# them either, so both implementations consume the same batch and compute the same mathematics. micro_batch
+# scales the list; the sequence is set by the geometry, so only micro_batch is searchable.
+
+from ...benchmark import BenchmarkSpec, HFModel
+
+COSMOS3_EDGE_REPO = "nvidia/Cosmos3-Edge"
+COSMOS3_EDGE_REVISION = "344d602b128d1bbdacb43b08d0a3626f46343e29"
+BENCH_LATENT = (1, 48, 9, 33, 40)
+BENCH_CANVAS = (528, 640)
+BENCH_ACTIONS = 32
+BENCH_REAL_ACTION_DIM = 8
+BENCH_TASK = "pick up the mug and place it on the shelf"
+
+
+def _bench_pack(model, generator):
+    # Resolved to the local snapshot first: the shared offline cache has no .no_exist records, and
+    # transformers probes optional files (vocab.json and friends) that raise offline on a bare repo id.
+    import os
+    from types import SimpleNamespace
+
+    from huggingface_hub import snapshot_download
+    from transformers import AutoTokenizer
+
+    from examples.worldmodel.cosmos3 import packing
+
+    snapshot = snapshot_download(
+        COSMOS3_EDGE_REPO,
+        revision=COSMOS3_EDGE_REVISION,
+        allow_patterns=["text_tokenizer/*"],
+        local_files_only=True,
+    )
+    tokenizer = AutoTokenizer.from_pretrained(os.path.join(snapshot, "text_tokenizer"))
+    prompt = packing.build_action_json_prompt(
+        BENCH_TASK,
+        num_frames=BENCH_ACTIONS + 1,
+        fps=15.0,
+        canvas_hw=list(BENCH_CANVAS),
+        aspect="4,3",
+        additional_view_description=None,
+        idle_frames=0,
+        total_action_frames=BENCH_ACTIONS + 1,
+    )
+    input_ids = packing.tokenize_prompt(prompt, tokenizer, cfg_dropout_rate=0.0)
+    cfg = SimpleNamespace(
+        latent_patch_size=int(model.config.latent_patch_size), action_dim=int(model.config.action_dim)
+    )
+    latent = torch.randn(BENCH_LATENT, generator=generator, dtype=torch.float32)
+    action = torch.randn(BENCH_ACTIONS, BENCH_REAL_ACTION_DIM, generator=generator, dtype=torch.float32)
+    state = torch.randn(BENCH_REAL_ACTION_DIM, generator=generator, dtype=torch.float32)
+    inputs, targets = packing.pack_one(
+        latent,
+        action,
+        input_ids,
+        cfg,
+        state=state,
+        fps=15.0,
+        resolution="480",
+        device="cpu",
+        generator=generator,
+        payload_dtype=torch.float32,
+    )
+    return {"inputs": inputs, "targets": targets}
+
+
+def cosmos3_batch(model, micro_batch, seq_len, generator):
+    samples = [_bench_pack(model, generator) for _ in range(micro_batch)]
+    built = int(samples[0]["inputs"]["sequence_length"])
+    if seq_len != built:
+        raise ValueError(
+            f"the Cosmos3 sequence is set by the recipe geometry: the pack is {built} tokens, not {seq_len}"
+        )
+    return {"samples": samples}
+
+
+def cosmos3_tokens(batch):
+    return sum(int(sample["inputs"]["sequence_length"]) for sample in batch["samples"])
+
+
+def _to(value, device, dtype):
+    if torch.is_tensor(value):
+        return value.to(device=device, dtype=dtype) if value.is_floating_point() else value.to(device=device)
+    if isinstance(value, list):
+        return [_to(item, device, dtype) for item in value]
+    return value
+
+
+def cosmos3_loss(model, batch):
+    from examples.worldmodel.cosmos3 import packing
+
+    parameter = next(p for p in model.parameters())
+    device, dtype = parameter.device, parameter.dtype
+    losses = []
+    for sample in batch["samples"]:
+        inputs = {k: _to(v, device, dtype) for k, v in sample["inputs"].items()}
+        # pack_one returns one sample's bare tensors; compute_loss takes the batch contract (lists per sample)
+        targets = {
+            k: ([_to(v, device, torch.float32)] if torch.is_tensor(v) else v) for k, v in sample["targets"].items()
+        }
+        losses.append(packing.compute_loss(model(**inputs), targets))
+    return torch.stack(losses).mean()
+
+
+def cosmos3_freeze(model):
+    from examples.worldmodel.cosmos3.train_sft import select_trainable_parameters
+
+    select_trainable_parameters(model)
+
+
+def cosmos3_colossalai(model):
+    from colossalai.shardformer import ShardConfig, ShardFormer
+    from colossalai.shardformer.policies.cosmos3 import Cosmos3OmniPolicy
+
+    ShardFormer(ShardConfig(enable_tensor_parallelism=False)).optimize(model, policy=Cosmos3OmniPolicy())
+
+
+if _TRANSFORMER_CLS is not None:
+    COSMOS3_EDGE_BENCHMARK = BenchmarkSpec(
+        models={
+            "4b": HFModel(
+                COSMOS3_EDGE_REPO,
+                COSMOS3_EDGE_REVISION,
+                "diffusers.Cosmos3OmniTransformer",
+                subfolder="transformer",
+            )
+        },
+        seq_len=3230,
+        micro_batch=1,
+        batch_fn=cosmos3_batch,
+        tokens_fn=cosmos3_tokens,
+        loss_fn=cosmos3_loss,
+        prepare_fn=cosmos3_freeze,
+        implementations={"colossalai": cosmos3_colossalai},
+        searchable=("micro_batch",),
+    )
+
+
 if _TRANSFORMER_CLS is not None:
     model_zoo.register(
         name="diffusers_cosmos3_omni_transformer_tiny",
         model_fn=TinyCosmos3OmniTransformer,
         data_gen_fn=data_gen_cosmos3,
         output_transform_fn=lambda x: x,
-        model_attribute=ModelAttribute(has_control_flow=True),
+        model_attribute=ModelAttribute(has_control_flow=True, benchmark=COSMOS3_EDGE_BENCHMARK),
     )
