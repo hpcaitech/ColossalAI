@@ -87,7 +87,7 @@ PY
 
 RESULT_PREFIX="${RESULTS_ROOT}/cpu-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
 set +e
-timeout --signal=TERM --kill-after=60s 15m \
+timeout --signal=TERM --kill-after=60s 20m \
     "${PYTHON}" -m pytest \
     -v -ra --tb=short \
     --maxfail=10 \

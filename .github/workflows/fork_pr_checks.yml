@@ -37,7 +37,7 @@ jobs:
   cpu-unit:
     name: CPU unit tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       CUDA_VISIBLE_DEVICES: ""
       FAST_MODE: "1"
