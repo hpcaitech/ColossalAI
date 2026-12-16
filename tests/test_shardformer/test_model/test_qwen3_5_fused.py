@@ -248,3 +248,9 @@ def test_fp16_training_alignment(config, entry):
 )
 def test_bf16_training_alignment(config):
     _assert_alignment("transformers_qwen3_5_2b_tiny_fused", config)
+
+
+@cuda_gdn
+def test_bf16_untied_three_value_heads_per_key():
+    # A third AdamW step exposes gate-gradient rounding that the first forward misses.
+    _assert_alignment("transformers_qwen3_5_27b_tiny_conditional_fused", "shardformer_bf16")

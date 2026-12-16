@@ -54,7 +54,7 @@ def _block_scores_bwd_kernel(
     DL,
     DQK,
     DKK,
-    DP,
+    DPAIRS,
     N: tl.constexpr,
 ):
     block = tl.program_id(0)
@@ -67,10 +67,8 @@ def _block_scores_bwd_kernel(
     dl = tl.load(DL + offsets)
     tl.store(DQK + offsets, da * decay)
     tl.store(DKK + offsets, dl * decay)
-    # A diagonal pair has exponent p_i - p_i and contributes no gate derivative.
     pairs = da * tl.load(ATTENTION + offsets) + dl * tl.load(LOWER + offsets)
-    pairs = tl.where(rows[:, None] > rows[None, :], pairs, 0.0)
-    tl.store(DP + block * N + rows, tl.sum(pairs, 1) - tl.sum(pairs, 0))
+    tl.store(DPAIRS + offsets, tl.where(causal, pairs, 0.0))
 
 
 class _BlockScores(torch.autograd.Function):
@@ -104,7 +102,7 @@ class _BlockScores(torch.autograd.Function):
         size = prefix.shape[-1]
         dqk = torch.empty_like(attention, dtype=ctx.dot_dtype)
         dkk = torch.empty_like(dqk)
-        dp = torch.empty_like(prefix)
+        d_pairs = torch.empty_like(attention)
         with torch.cuda.device(prefix.device):
             _block_scores_bwd_kernel[(prefix.numel() // size,)](
                 prefix.contiguous(),
@@ -114,9 +112,14 @@ class _BlockScores(torch.autograd.Function):
                 d_lower.contiguous(),
                 dqk,
                 dkk,
-                dp,
+                d_pairs,
                 size,
+                enable_fp_fusion=False,
             )
+        # Match the two broadcast reductions in HF's prefix_i - prefix_j.
+        # Cancelling the diagonal before summation or using a different reduction
+        # tree perturbs tiny gate gradients enough to change BF16 Adam updates.
+        dp = d_pairs.sum(-1) - d_pairs.sum(-2)
         # Keep the two key gradients separate until they reach the FP32 input.
         with torch.autocast("cuda", enabled=False):
             q, k, k_beta = (x.to(ctx.dot_dtype) for x in (q, k, k_beta))
