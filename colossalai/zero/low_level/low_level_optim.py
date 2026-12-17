@@ -123,6 +123,8 @@ class LowLevelZeroFP16MixedPrecisionMixin(FP16MixedPrecisionMixin):
 class LowLevelZeroOptimizer(OptimizerWrapper):
     """Optimizer used for ZeRO-1 and ZeRO-2."""
 
+    restores_master_params = True
+
     def __init__(
         self,
         optimizer: Optimizer,

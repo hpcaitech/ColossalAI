@@ -27,7 +27,12 @@ def check_adam_state_dict_compatible(old_state_dict, new_state_dict):
         for key in hyperparameters_to_examine:
             assert key in old_group and key in new_group
             assert old_group[key] == new_group[key]
-    check_state_dict_equal(old_state_dict["state"], new_state_dict["state"], ignore_device=False)
+    # Only Gemini keeps FP32 master weights. They are not part of the state of a plain torch optimizer.
+    states = [
+        {index: {k: v for k, v in state.items() if k != "_colossalai_master_param"} for index, state in states.items()}
+        for states in (old_state_dict["state"], new_state_dict["state"])
+    ]
+    check_state_dict_equal(*states, ignore_device=False)
 
 
 @clear_cache_before_run()
@@ -80,6 +85,7 @@ def exam_torch_load_from_gemini(shard: bool, model_name: str):
 
         new_booster.load_optimizer(new_optimizer, optimizer_ckpt_path)
         check_adam_state_dict_compatible(optimizer.state_dict(only_rank_0=False), new_optimizer.state_dict())
+        assert all("_colossalai_master_param" not in state for state in new_optimizer.state_dict()["state"].values())
 
         # Check the new model/optimizer can successfully run.
         data = data_gen_fn()

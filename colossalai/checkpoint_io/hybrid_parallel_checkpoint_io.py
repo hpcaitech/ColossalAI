@@ -29,6 +29,7 @@ from colossalai.utils.safetensors import _flatten_optim_state_dict, load_flat
 from .general_checkpoint_io import GeneralCheckpointIO
 from .index_file import CheckpointIndexFile
 from .utils import (
+    _MASTER_PARAM_STATE_KEY,
     StateDictSharder,
     _pin_tensor,
     async_save_state_dict_shards,
@@ -46,6 +47,7 @@ from .utils import (
     load_state_dict,
     load_state_dict_into_model,
     prepare_pinned_state_dict,
+    restore_param_group,
     save_config_file,
     save_param_groups,
     save_state_dict,
@@ -59,9 +61,6 @@ try:
     from torch.nn.modules.module import _EXTRA_STATE_KEY_SUFFIX
 except ImportError:
     _EXTRA_STATE_KEY_SUFFIX = "_extra_state"
-
-
-_MASTER_PARAM_STATE_KEY = "_colossalai_master_param"
 
 
 def _optimizer_checkpoint_states(optimizer):
@@ -800,10 +799,8 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
 
         updated_groups = []
         for old_pg, saved_pg in zip(optimizer.optim.param_groups, saved_groups):
-            # obtain updated param group
-            new_pg = copy.deepcopy(saved_pg)
-            new_pg["params"] = old_pg["params"]  # The parameters in the same group shouldn't change.
-            updated_groups.append(new_pg)
+            # The parameters in the same group shouldn't change.
+            updated_groups.append(restore_param_group(saved_pg, old_pg))
         optimizer.optim.__dict__.update({"param_groups": updated_groups})
 
         # Load saved states to optimizer.
@@ -1094,9 +1091,8 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
         updated_groups = []
         saved_groups = state_dict["param_groups"]
         for old_pg, saved_pg in zip(optimizer.optim.param_groups, saved_groups):
-            new_pg = copy.deepcopy(saved_pg)
-            new_pg["params"] = old_pg["params"]  # Only keep the parameters kept by current pipeline stage.
-            updated_groups.append(new_pg)
+            # Only keep the parameters kept by current pipeline stage.
+            updated_groups.append(restore_param_group(saved_pg, old_pg))
         optimizer.optim.__dict__.update({"param_groups": updated_groups})
 
         # Load saved states to optimizer. First discard those states not belonging to current pipeline stage.
