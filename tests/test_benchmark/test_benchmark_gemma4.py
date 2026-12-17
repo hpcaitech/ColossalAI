@@ -48,3 +48,15 @@ def test_e4b_flops(length, batch_size):
     rotary = model.model.language_model.rotary_emb
     rope = 2 * (rotary.sliding_attention_inv_freq.numel() + rotary.full_attention_inv_freq.numel())
     assert counted_flops_per_token(spec, "tiny", length, batch_size) == expected + rope / batch_size
+
+
+def test_e4b_real_config_builds_offline_on_meta_and_matches_flops():
+    spec = spec_of("transformers_gemma4_e4b_for_causal_lm")
+    with torch.device("meta"):
+        model = spec.build("e4b")
+        expected = spec.flops_fn(model, spec.seq_len)
+    assert sum(p.numel() for p in model.parameters()) == 7_941_100_832
+    assert sum(p.numel() for p in model.model.language_model.parameters()) == 7_463_013_376
+    rotary = model.model.language_model.rotary_emb
+    rope = 2 * (rotary.sliding_attention_inv_freq.numel() + rotary.full_attention_inv_freq.numel())
+    assert counted_flops_per_token(spec, "e4b", spec.seq_len, micro_batch=1) == expected + rope
