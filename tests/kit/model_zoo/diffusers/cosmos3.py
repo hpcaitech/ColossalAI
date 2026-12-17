@@ -172,6 +172,7 @@ def data_gen_cosmos3():
 # scales the list; the sequence is set by the geometry, so only micro_batch is searchable.
 
 from ...benchmark import BenchmarkSpec, HFModel
+from ...numerics.spec import NumericsSpec
 
 COSMOS3_EDGE_REPO = "nvidia/Cosmos3-Edge"
 COSMOS3_EDGE_REVISION = "344d602b128d1bbdacb43b08d0a3626f46343e29"
@@ -331,5 +332,7 @@ if _TRANSFORMER_CLS is not None:
         model_fn=TinyCosmos3OmniTransformer,
         data_gen_fn=data_gen_cosmos3,
         output_transform_fn=lambda x: x,
-        model_attribute=ModelAttribute(has_control_flow=True, benchmark=COSMOS3_EDGE_BENCHMARK),
+        model_attribute=ModelAttribute(
+            has_control_flow=True, numerics=NumericsSpec(), benchmark=COSMOS3_EDGE_BENCHMARK
+        ),
     )
