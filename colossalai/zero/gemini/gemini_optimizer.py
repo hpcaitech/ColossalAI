@@ -97,6 +97,8 @@ class GeminiOptimizer(OptimizerWrapper):
         verbose (bool, optional): Whether to print verbose information, including grad overflow info. Defaults to False.
     """
 
+    restores_master_params = True
+
     def __init__(
         self,
         optim: Optimizer,

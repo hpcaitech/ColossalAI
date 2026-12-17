@@ -65,6 +65,7 @@ class TorchFSDPCheckpointIO(GeneralCheckpointIO):
             checkpoint = load_flat(checkpoint, seperator=".", expected_kind="full")
         else:
             checkpoint = utils.load_optimizer_state(checkpoint)
+        utils.drop_master_params(checkpoint["state"])
 
         fsdp_model = optimizer.unwrap_model()
         full_optimizer_state = FSDP.full_optim_state_dict(fsdp_model, optim=optimizer, rank0_only=False)
@@ -397,6 +398,7 @@ class TorchFSDPCheckpointIO(GeneralCheckpointIO):
         checkpoint_files, _ = ckpt_index_file.get_checkpoint_filenames()
         for state_dict_shard in utils.load_state_dict_shards(checkpoint_files, True, False):
             fsdp_optim_state.update(state_dict_shard)
+        utils.drop_master_params(fsdp_optim_state)
 
         fsdp_optim_dict = dict(state=fsdp_optim_state, param_groups=saved_param_groups)
 

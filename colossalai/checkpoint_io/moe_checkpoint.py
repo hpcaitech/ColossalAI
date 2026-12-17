@@ -31,6 +31,7 @@ from colossalai.checkpoint_io.utils import (
     load_optimizer_state,
     load_param_groups,
     load_states_into_optimizer,
+    restore_param_group,
     save_config_file,
     save_param_groups,
     save_state_dict,
@@ -644,15 +645,11 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
 
         updated_groups = []
         for old_pg, saved_pg in zip(optimizer.optim.param_groups, saved_groups):
-            # obtain updated param group
-            new_pg = copy.deepcopy(saved_pg)
-            new_pg["params"] = old_pg["params"]  # The parameters in the same group shouln't change.
-            updated_groups.append(new_pg)
+            # The parameters in the same group shouldn't change.
+            updated_groups.append(restore_param_group(saved_pg, old_pg))
         # ep param groups
         if len(optimizer.optim.param_groups) == len(saved_groups) + 1:
-            new_pg = copy.deepcopy(saved_pg)
-            new_pg["params"] = optimizer.optim.param_groups[-1]["params"]
-            updated_groups.append(new_pg)
+            updated_groups.append(restore_param_group(saved_pg, optimizer.optim.param_groups[-1]))
         optimizer.optim.__dict__.update({"param_groups": updated_groups})
 
         # Read each shard once, selecting only the IDs assigned to it by the index.
@@ -996,17 +993,14 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
         updated_groups = []
         saved_groups = state_dict["param_groups"]
         for old_pg, saved_pg in zip(optimizer.optim.param_groups, saved_groups):
-            new_pg = copy.deepcopy(saved_pg)
-            new_pg["params"] = old_pg["params"]  # Only keep the parameters kept by current pipeline stage.
-            updated_groups.append(new_pg)
+            # Only keep the parameters kept by current pipeline stage.
+            updated_groups.append(restore_param_group(saved_pg, old_pg))
 
         # ep extra group
         # if MOE_MANAGER.parallel == "EP":
         if self.ep_size > 1:
-            new_pg = copy.deepcopy(saved_pg)
-            new_pg["params"] = optimizer.optim.param_groups[-1][
-                "params"
-            ]  # Only keep the parameters kept by current pipeline stage.
+            # Only keep the parameters kept by current pipeline stage.
+            new_pg = restore_param_group(saved_pg, optimizer.optim.param_groups[-1])
             for param in new_pg["params"]:
                 param.data = param.data.to(torch.float32)
             updated_groups.append(new_pg)

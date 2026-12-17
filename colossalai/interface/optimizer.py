@@ -13,7 +13,13 @@ class OptimizerWrapper:
 
     Args:
         optim (Optimizer): The optimizer to be wrapped.
+
+    Attributes:
+        restores_master_params (bool): Whether ``load_state_dict`` restores the FP32 master weights stored in a
+            checkpoint. Otherwise they have to be removed before loading.
     """
+
+    restores_master_params = False
 
     def __init__(self, optim: Optimizer):
         self.optim = optim

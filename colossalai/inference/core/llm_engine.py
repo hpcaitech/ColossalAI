@@ -21,7 +21,7 @@ from colossalai.inference.batch_bucket import BatchBucket
 from colossalai.inference.config import InferenceConfig, InputMetaData, ModelShardInferenceConfig
 from colossalai.inference.graph_runner import CUDAGraphRunner
 from colossalai.inference.modeling.policy import model_policy_map
-from colossalai.inference.sampler import search_tokens
+from colossalai.inference.sampler import get_generation_options, search_tokens
 from colossalai.inference.spec import Drafter, GlideInput
 from colossalai.inference.struct import Sequence
 from colossalai.inference.utils import get_model_size, has_index_file
@@ -608,9 +608,7 @@ class LLMEngine(BaseEngine):
 
         if prompts_token_ids is None:
             assert prompts, "When the prompts_token_ids is none, the input prompt list must be provided."
-            prompts_token_ids = self.tokenizer.batch_encode_plus(prompts, padding=self.inference_config.pad_input)[
-                "input_ids"
-            ]
+            prompts_token_ids = self.tokenizer(prompts, padding=self.inference_config.pad_input)["input_ids"]
 
         # list of torch Tensor
         if isinstance(prompts_token_ids, list):
@@ -685,10 +683,11 @@ class LLMEngine(BaseEngine):
         )
 
         batch_token_ids = None
+        generation_options = get_generation_options(self.generation_config)
         if (
-            self.generation_config.repetition_penalty != 1.0
-            or self.generation_config.no_repeat_ngram_size > 0
-            or self.generation_config.forced_eos_token_id is not None
+            generation_options["repetition_penalty"] != 1.0
+            or generation_options["no_repeat_ngram_size"] > 0
+            or generation_options["forced_eos_token_id"] is not None
         ):
             batch_token_ids = batch.batch_token_ids
 

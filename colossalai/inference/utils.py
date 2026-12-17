@@ -13,6 +13,7 @@ import torch
 from diffusers import DiffusionPipeline
 from torch import nn
 
+from colossalai._compat import get_linear_rope_factor
 from colossalai.logging import get_dist_logger
 from colossalai.testing import free_port
 
@@ -28,10 +29,7 @@ def init_to_get_rotary(self, base=10000, use_elem=False):
         use_elem : activated when using chatglm-based models
     """
     self.config.head_dim_ = self.config.hidden_size // self.config.num_attention_heads
-    if not hasattr(self.config, "rope_scaling"):
-        rope_scaling_factor = 1.0
-    else:
-        rope_scaling_factor = self.config.rope_scaling.factor if self.config.rope_scaling is not None else 1.0
+    rope_scaling_factor = get_linear_rope_factor(self.config)
 
     if hasattr(self.config, "max_sequence_length"):
         max_seq_len = self.config.max_sequence_length

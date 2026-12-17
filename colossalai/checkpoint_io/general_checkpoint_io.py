@@ -14,6 +14,7 @@ from .index_file import CheckpointIndexFile
 from .utils import (
     async_move_save_state_dict_shards,
     create_pinned_state_dict,
+    drop_master_params,
     get_model_base_filenames,
     get_optimizer_base_filenames,
     is_safetensors_available,
@@ -100,6 +101,7 @@ class GeneralCheckpointIO(CheckpointIO):
         for state_dict in load_state_dict_shards(checkpoint_files, True, False, low_cpu_mem_mode):
             if not low_cpu_mem_mode:
                 state_dict = create_pinned_state_dict(state_dict, empty=False, num_threads=num_threads)
+            drop_master_params(state_dict)
             load_states_into_optimizer(optimizer, state_dict, id_map)
 
         sharded_optimizer_loading_epilogue(optimizer)
@@ -185,6 +187,8 @@ class GeneralCheckpointIO(CheckpointIO):
         if not low_cpu_mem_mode:
             checkpoint = create_pinned_state_dict(checkpoint, empty=False, num_threads=num_threads)
         merge_optimizer_param_group_defaults(checkpoint["param_groups"], optimizer.param_groups)
+        if not getattr(optimizer, "restores_master_params", False):
+            drop_master_params(checkpoint["state"])
         optimizer.load_state_dict(checkpoint)
 
     def save_unsharded_optimizer(

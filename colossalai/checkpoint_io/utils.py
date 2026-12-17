@@ -1,5 +1,6 @@
 # coding=utf-8
 import concurrent.futures
+import copy
 import os
 import re
 import warnings
@@ -43,6 +44,9 @@ GROUP_FILE_NAME = "optimizer_group.safetensors"
 # ======================================
 # General helper functions
 # ======================================
+
+# Private entry of an optimizer state that holds the FP32 master weight of the parameter.
+_MASTER_PARAM_STATE_KEY = "_colossalai_master_param"
 
 
 def calculate_tensor_size(tensor: torch.Tensor) -> float:
@@ -545,6 +549,28 @@ def merge_optimizer_param_group_defaults(saved_groups: List[dict], current_group
         for key, value in current_group.items():
             if key != "params":
                 saved_group.setdefault(key, value)
+
+
+def restore_param_group(saved_group: dict, current_group: dict) -> dict:
+    """Build a parameter group from a checkpoint for the parameters held by this rank.
+
+    Like :func:`merge_optimizer_param_group_defaults`, but for optimizers whose groups are replaced one by one
+    because each rank only holds a part of the parameters.
+    """
+    group = {key: value for key, value in current_group.items() if key != "params"}
+    group.update(copy.deepcopy({key: value for key, value in saved_group.items() if key != "params"}))
+    group["params"] = current_group["params"]
+    return group
+
+
+def drop_master_params(states: Dict[int, dict]) -> None:
+    """Remove the FP32 master weights that ZeRO and mixed precision optimizers add to their checkpoints.
+
+    An optimizer without master weights neither uses nor updates them. If they stayed in its state, its next
+    checkpoint would still contain the old values, and ZeRO would restore them over the newer model weights.
+    """
+    for state in states.values():
+        state.pop(_MASTER_PARAM_STATE_KEY, None)
 
 
 def clean_folder(

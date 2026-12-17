@@ -2,7 +2,6 @@ import copy
 import logging
 import os
 from collections import defaultdict
-from functools import reduce
 from pathlib import Path
 from shutil import rmtree
 from typing import Dict, Iterator, Optional, OrderedDict, Tuple
@@ -17,6 +16,7 @@ from torch.utils._pytree import tree_map
 
 from colossalai.cluster import DistCoordinator
 from colossalai.interface import ModelWrapper, OptimizerWrapper
+from colossalai.interface.model import PeftUnwrapMixin
 from colossalai.tensor.padded_tensor import (
     init_as_padded_tensor,
     is_padded_tensor,
@@ -27,8 +27,10 @@ from colossalai.utils import get_current_device, get_non_persistent_buffers_set
 from colossalai.utils.safetensors import _flatten_optim_state_dict, load_flat
 
 from .general_checkpoint_io import GeneralCheckpointIO
+from .hf_weight_mapping import CheckpointNameMapping
 from .index_file import CheckpointIndexFile
 from .utils import (
+    _MASTER_PARAM_STATE_KEY,
     StateDictSharder,
     _pin_tensor,
     async_save_state_dict_shards,
@@ -46,6 +48,7 @@ from .utils import (
     load_state_dict,
     load_state_dict_into_model,
     prepare_pinned_state_dict,
+    restore_param_group,
     save_config_file,
     save_param_groups,
     save_state_dict,
@@ -59,9 +62,6 @@ try:
     from torch.nn.modules.module import _EXTRA_STATE_KEY_SUFFIX
 except ImportError:
     _EXTRA_STATE_KEY_SUFFIX = "_extra_state"
-
-
-_MASTER_PARAM_STATE_KEY = "_colossalai_master_param"
 
 
 def _optimizer_checkpoint_states(optimizer):
@@ -90,6 +90,8 @@ def _route_padded_parameter_aliases(model: nn.Module, state_dict: Dict[str, torc
     """Route shared padded weights only through padding-aware module loaders."""
     from colossalai.shardformer.layer.parallel_module import PaddingParallelModule
 
+    if isinstance(model, PeftUnwrapMixin):
+        model = model.base_model
     modules = dict(model.named_modules(remove_duplicate=False))
     aliases = defaultdict(lambda: {"managed": [], "regular": []})
     for name, param in model.named_parameters(remove_duplicate=False):
@@ -462,8 +464,8 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
         Args:
             model (nn.Module): The model to be loaded.
             checkpoint_index_file (str): Path to the index file of checkpointing folder.
-            strict (bool, optional): For name matching during loading state_dict. Defaults to False.
-                                     This argument should be manually set to False since params on same device might be stored in different files.
+            strict (bool, optional): Whether to raise an error when a weight held by this rank is not in the
+                                     checkpoint. Defaults to False, which only logs a warning.
         """
         assert isinstance(model, ModelWrapper), "Please boost the model before loading!"
         model._force_wait_all_gather()
@@ -482,18 +484,16 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
         ckpt_index_file = CheckpointIndexFile.from_file(checkpoint_index_file)
         ckpt_root_path = ckpt_index_file.root_path
         weight_map = ckpt_index_file.weight_map
-        strict = False
 
-        # Load params & buffers to model.
+        # Find out what each local tensor needs before the model is changed.
+        name_mapping = CheckpointNameMapping(model, weight_map)
+        self._check_missing_weights(name_mapping, ckpt_root_path, strict)
+
         # Keep a record of loaded files so that file will not be repeatedly loaded.
         loaded_file = set()
 
-        missing_keys = []
-        missing_file_keys = []
-
         def _load(name: str):
             if name not in weight_map:
-                missing_file_keys.append(name)
                 return
             filename = weight_map[name]
 
@@ -502,23 +502,17 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
                 return
 
             file_path = os.path.join(ckpt_root_path, filename)
-            state_dict = load_shard_state_dict(Path(file_path), use_safetensors)
+            state_dict = name_mapping.convert(load_shard_state_dict(Path(file_path), use_safetensors))
             if not low_cpu_mem_mode:
                 state_dict = create_pinned_state_dict(state_dict, empty=False, num_threads=num_threads)
 
-            load_state_dict_into_model(
-                model, state_dict, missing_keys=missing_keys, strict=strict, load_sub_module=True
-            )
+            # A file only holds a part of the model, so names can never match strictly at this level.
+            load_state_dict_into_model(model, state_dict, missing_keys=[], strict=False, load_sub_module=True)
             loaded_file.add(filename)
 
-        # Load parameters.
-        for name, _ in model.named_parameters():
-            _load(name)
-
-        # Load buffers.
-        non_persistent_buffers = get_non_persistent_buffers_set(model)
-        for name, buf in model.named_buffers():
-            if buf is not None and name not in non_persistent_buffers:
+        # Load parameters and persistent buffers.
+        for name in weight_map:
+            if name in name_mapping.required_keys:
                 _load(name)
 
         # Load extra states.
@@ -535,26 +529,33 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
         if self.verbose and self.coordinator.is_master():
             logging.info(f"The model has been successfully loaded from sharded checkpoint: {ckpt_root_path}.")
 
-        if len(missing_keys) == 0:
+        if len(loaded_file) == 0:
             raise RuntimeError(
-                "No weigth is loaded into the model. Please check the checkpoint files and the model structure."
+                "No weight is loaded into the model. Please check the checkpoint files and the model structure."
             )
 
-        remain_keys = reduce(lambda a, b: a & b, map(set, missing_keys))
-        remain_keys = remain_keys.union(set(missing_file_keys))
-        if len(remain_keys) > 0:
-            if strict:
-                error_msgs = [
-                    "Missing key(s) in state_dict: {}. ".format(", ".join('"{}"'.format(k) for k in missing_keys))
-                ]
-                raise RuntimeError(
-                    "Error(s) in loading state_dict for {}:\n\t{}".format(
-                        self.__class__.__name__, "\n\t".join(error_msgs)
-                    )
-                )
-            else:
-                if self.coordinator.is_master():
-                    logging.info(f"The following keys are not loaded from checkpoint: {remain_keys}")
+    def _check_missing_weights(self, name_mapping: CheckpointNameMapping, checkpoint: str, strict: bool) -> None:
+        """
+        Report the local weights that the checkpoint does not contain.
+
+        Only the local part of the model is checked: with pipeline parallelism a checkpoint always holds tensors that
+        this rank does not need, so unexpected names are not an error.
+        """
+        if not name_mapping.missing_keys:
+            return
+        missing_keys = name_mapping.describe_missing_keys()
+        if strict:
+            raise RuntimeError(
+                f"Error(s) in loading state_dict for {name_mapping.model_name}:\n\t"
+                f"Missing key(s) in state_dict: {missing_keys}. The checkpoint is {checkpoint}. "
+                f"Call load_model with strict=False to keep the current values of these weights. A model created "
+                f"under LazyInitContext has no valid values to keep, so create it without the context instead."
+            )
+        # Every pipeline stage holds different weights, so one rank of each stage reports.
+        if self.dp_rank == 0 and self.tp_rank == 0 and self.sp_rank == 0:
+            logging.warning(
+                f"These weights are not in checkpoint {checkpoint} and keep their current values: {missing_keys}"
+            )
 
     def save_sharded_optimizer(
         self,
@@ -800,10 +801,8 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
 
         updated_groups = []
         for old_pg, saved_pg in zip(optimizer.optim.param_groups, saved_groups):
-            # obtain updated param group
-            new_pg = copy.deepcopy(saved_pg)
-            new_pg["params"] = old_pg["params"]  # The parameters in the same group shouldn't change.
-            updated_groups.append(new_pg)
+            # The parameters in the same group shouldn't change.
+            updated_groups.append(restore_param_group(saved_pg, old_pg))
         optimizer.optim.__dict__.update({"param_groups": updated_groups})
 
         # Load saved states to optimizer.
@@ -938,15 +937,14 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
         Args:
             model (nn.Module): The model to be loaded.
             checkpoint_index_file (str): Path to the checkpoint file.
-            strict (bool, optional): For name matching during loading state_dict. Defaults to False.
-                                     This argument should be manually set to False since not all params in checkpoint are needed for each device when pipeline is enabled.
+            strict (bool, optional): Whether to raise an error when a weight held by this rank is not in the
+                                     checkpoint. Defaults to False, which only logs a warning.
         """
         if self.coordinator.is_master():
             logging.warning("Please avoid using unsharded checkpointing methods when dealing with large models!")
 
         assert isinstance(model, ModelWrapper), "Please boost the model before loading!"
         model._force_wait_all_gather()
-        strict = False
         model_before_wrapping = model
         model = model.unwrap()
 
@@ -954,10 +952,14 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
         # has been implemented by _load_from_state_dict method of ParallelModule in Shardformer,
         # model.load_state_dict can be directly called.
         state_dict = load_state_dict(checkpoint)
+        name_mapping = CheckpointNameMapping(model, state_dict)
+        self._check_missing_weights(name_mapping, checkpoint, strict)
+        state_dict = name_mapping.convert(state_dict)
         _route_padded_parameter_aliases(model, state_dict)
         if not low_cpu_mem_mode:
             state_dict = create_pinned_state_dict(state_dict, empty=False, num_threads=num_threads)
-        model.load_state_dict(state_dict, strict=strict)
+        # Strictness has been checked above. With pipeline parallelism the names can never match exactly.
+        model.load_state_dict(state_dict, strict=False)
 
         # Update master params if mixed-precision training is enabled.
         model_before_wrapping.update_master_params()
@@ -1094,9 +1096,8 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
         updated_groups = []
         saved_groups = state_dict["param_groups"]
         for old_pg, saved_pg in zip(optimizer.optim.param_groups, saved_groups):
-            new_pg = copy.deepcopy(saved_pg)
-            new_pg["params"] = old_pg["params"]  # Only keep the parameters kept by current pipeline stage.
-            updated_groups.append(new_pg)
+            # Only keep the parameters kept by current pipeline stage.
+            updated_groups.append(restore_param_group(saved_pg, old_pg))
         optimizer.optim.__dict__.update({"param_groups": updated_groups})
 
         # Load saved states to optimizer. First discard those states not belonging to current pipeline stage.

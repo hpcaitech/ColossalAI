@@ -5,6 +5,29 @@ from transformers.generation import GenerationConfig
 
 from colossalai.inference.logit_processors import get_logits_processor
 
+# Transformers v5 keeps the options that the user did not set as None and only fills them in `model.generate`,
+# which this engine does not use. These are the values `model.generate` fills in, and the defaults of v4.
+_GENERATION_DEFAULTS = {
+    "do_sample": False,
+    "num_beams": 1,
+    "temperature": 1.0,
+    "top_k": 50,
+    "top_p": 1.0,
+    "repetition_penalty": 1.0,
+    "no_repeat_ngram_size": 0,
+}
+
+
+def get_generation_options(generation_config: Union[GenerationConfig, dict]) -> dict:
+    """
+    Convert a generation config to a dict in which the unset options have their default values.
+    """
+    if isinstance(generation_config, GenerationConfig):
+        generation_config = generation_config.to_dict()
+    return {
+        name: _GENERATION_DEFAULTS.get(name) if value is None else value for name, value in generation_config.items()
+    }
+
 
 def greedy_sample(
     logprobs: torch.Tensor,
@@ -72,10 +95,8 @@ def search_tokens(
     """
     # NOTE: need to decide the granularity to process logits (sequence or batch)
 
-    # convert GenerationConfig to dict
-    # temporary fix for compatibility with the usage of RPCInferenceEngine
-    if isinstance(generation_config, GenerationConfig):
-        generation_config = generation_config.to_dict()
+    # RPCInferenceEngine passes a dict instead of a GenerationConfig
+    generation_config = get_generation_options(generation_config)
 
     if (repetition_penalty := generation_config.get("repetition_penalty", 1.0)) != 1.0:
         logits = get_logits_processor("repetition_penalty", logits, repetition_penalty, batch_token_ids)
