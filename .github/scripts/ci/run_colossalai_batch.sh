@@ -74,10 +74,13 @@ case "${BATCH}" in
         TESTS=(
             docker/torch213/test_verify_image.py
             tests/test_checkpoint_io/test_optimizer_safetensors_v2.py
+            tests/test_checkpoint_io/test_hf_weight_mapping.py
+            tests/test_checkpoint_io/test_optimizer_resume_compatibility.py
             tests/test_config/test_load_config.py
             tests/test_diffusion/test_objective.py
             tests/test_diffusion/test_categorical.py
             tests/test_infer/test_async_engine/test_request_tracer.py
+            tests/test_infer/test_transformers_configs.py
             tests/test_benchmark/test_benchmark_compare.py
             tests/test_benchmark/test_benchmark_core.py
             tests/test_benchmark/test_benchmark_search.py
@@ -249,6 +252,7 @@ case "${BATCH}" in
             tests/test_booster/test_mixed_precision/test_bf16.py
             tests/test_checkpoint_io/test_low_level_zero_master_resume.py
             tests/test_checkpoint_io/test_gemini_master_resume.py
+            tests/test_checkpoint_io/test_hybrid_parallel_resume.py
             tests/test_zero/test_gemini/test_gemini_pin_memory.py
             tests/test_zero/test_gemini/test_grad_accum_reduction.py
             tests/test_zero/test_gemini/test_static_placement_policy.py
@@ -324,6 +328,9 @@ case "${BATCH}" in
             --ignore=tests/test_booster/test_mixed_precision/test_bf16.py
             --ignore=tests/test_checkpoint_io/test_low_level_zero_master_resume.py
             --ignore=tests/test_checkpoint_io/test_gemini_master_resume.py
+            --ignore=tests/test_checkpoint_io/test_hybrid_parallel_resume.py
+            --ignore=tests/test_checkpoint_io/test_hf_weight_mapping.py
+            --ignore=tests/test_checkpoint_io/test_optimizer_resume_compatibility.py
             --ignore=tests/test_zero/test_gemini/test_gemini_pin_memory.py
             --ignore=tests/test_zero/test_gemini/test_grad_accum_reduction.py
             --ignore=tests/test_zero/test_gemini/test_placement_policy_cpu.py
@@ -354,6 +361,7 @@ case "${BATCH}" in
         PYTEST_EXTRA=(
             -m "not largedist"
             --ignore=tests/test_infer/test_async_engine/test_request_tracer.py
+            --ignore=tests/test_infer/test_transformers_configs.py
             --ignore=tests/test_infer/test_batch_bucket.py
             --ignore=tests/test_infer/test_config_and_struct.py
             --ignore=tests/test_infer/test_kvcache_manager.py
