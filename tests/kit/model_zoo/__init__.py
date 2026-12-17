@@ -46,3 +46,21 @@ IS_FAST_TEST = os.environ.get("FAST_TEST", "0") == "1"
 
 
 __all__ = ["model_zoo", "run_fwd", "run_fwd_bwd", "COMMON_MODELS", "IS_FAST_TEST"]
+
+
+def data_to_device(data, device):
+    """Move a data_gen_fn batch to the device: top-level tensors, and lists of per-sample tensors.
+
+    Packed multi-modal forwards (Cosmos3) take list-valued kwargs, one tensor per sample; a flat
+    `torch.is_tensor` sweep leaves those on the CPU. Non-tensor values pass through unchanged.
+    """
+    import torch
+
+    def _move(value):
+        if torch.is_tensor(value) or "Tensor" in value.__class__.__name__:
+            return value.to(device)
+        if isinstance(value, list) and value and all(torch.is_tensor(item) for item in value):
+            return [item.to(device) for item in value]
+        return value
+
+    return {key: _move(value) for key, value in data.items()}

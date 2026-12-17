@@ -12,7 +12,7 @@ from colossalai.booster import Booster
 from colossalai.booster.plugin import TorchDDPPlugin
 from colossalai.interface import OptimizerWrapper
 from colossalai.testing import clear_cache_before_run, rerun_if_address_is_in_use, spawn
-from tests.kit.model_zoo import COMMON_MODELS, IS_FAST_TEST, model_zoo
+from tests.kit.model_zoo import COMMON_MODELS, IS_FAST_TEST, data_to_device, model_zoo
 
 
 @clear_cache_before_run()
@@ -24,10 +24,7 @@ def run_fn(model_fn, data_gen_fn, output_transform_fn):
     criterion = lambda x: x.mean()
     data = data_gen_fn()
 
-    data = {
-        k: v.to(get_accelerator().get_current_device()) if torch.is_tensor(v) or "Tensor" in v.__class__.__name__ else v
-        for k, v in data.items()
-    }
+    data = data_to_device(data, get_accelerator().get_current_device())
 
     model, optimizer, criterion, _, _ = booster.boost(model, optimizer, criterion)
 
