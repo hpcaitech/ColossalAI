@@ -1,6 +1,5 @@
 from typing import Optional
 
-import torch
 import torch.distributed as dist
 from peft import LoraConfig
 from torch.optim import Adam
@@ -12,7 +11,7 @@ from colossalai.booster.plugin import LowLevelZeroPlugin
 
 # from colossalai.nn.optimizer import HybridAdam
 from colossalai.testing import clear_cache_before_run, parameterize, rerun_if_address_is_in_use, spawn
-from tests.kit.model_zoo import COMMON_MODELS, IS_FAST_TEST, model_zoo
+from tests.kit.model_zoo import COMMON_MODELS, IS_FAST_TEST, data_to_device, model_zoo
 
 # These models are not compatible with AMP
 _AMP_ERR_MODELS = ["timm_convit", "deepfm_interactionarch"]
@@ -37,9 +36,7 @@ def run_fn(stage, model_fn, data_gen_fn, output_transform_fn, lora_config=None) 
         criterion = lambda x: x.mean()
         data = data_gen_fn()
 
-        data = {
-            k: v.to(device) if torch.is_tensor(v) or "Tensor" in v.__class__.__name__ else v for k, v in data.items()
-        }
+        data = data_to_device(data, device)
 
         model, optimizer, criterion, _, _ = booster.boost(model, optimizer, criterion)
 
