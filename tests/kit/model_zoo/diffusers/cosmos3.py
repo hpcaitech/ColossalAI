@@ -219,6 +219,7 @@ COSMOS3_EDGE_CONFIG = {
     "vocab_size": 131072,
 }
 
+
 def _bench_pack(model, generator):
     # Resolved to the local snapshot first: the shared offline cache has no .no_exist records, and
     # transformers probes optional files (vocab.json and friends) that raise offline on a bare repo id.
