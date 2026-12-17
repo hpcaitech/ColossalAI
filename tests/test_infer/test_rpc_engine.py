@@ -55,7 +55,7 @@ def check_inference_engine(tp_size, use_engine=False, prompt_template=None, do_s
         model = AutoModelForCausalLM.from_pretrained(model).cuda()
         tokenizer.pad_token = tokenizer.eos_token
         tokenizer.pad_token_id = tokenizer.eos_token_id
-        inputs = tokenizer.batch_encode_plus(inputs, padding=True, return_tensors="pt")["input_ids"]
+        inputs = tokenizer(inputs, padding=True, return_tensors="pt")["input_ids"]
         inputs = inputs.cuda()
         generation_config = GenerationConfig(
             do_sample=do_sample,

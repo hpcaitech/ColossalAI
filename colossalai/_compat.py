@@ -203,6 +203,47 @@ def is_transformers_v5() -> bool:
     return _IS_TRANSFORMERS_V5
 
 
+def get_rope_theta(config: Any, default: float = 10000.0) -> float:
+    r"""Return the base of the rotary position embedding of a model config.
+
+    v5 replaced ``config.rope_theta`` and ``config.rope_scaling`` with the single dictionary
+    ``config.rope_parameters``; reading ``config.rope_theta`` raises ``AttributeError`` there.
+
+    Args:
+        config (Any): The config of a model with rotary position embeddings.
+        default (float): Value to use when the config does not define the base.
+
+    Returns:
+        float: The base.
+    """
+    rope_parameters = getattr(config, "rope_parameters", None)
+    if isinstance(rope_parameters, dict) and rope_parameters.get("rope_theta") is not None:
+        return float(rope_parameters["rope_theta"])
+    return float(getattr(config, "rope_theta", default))
+
+
+def get_linear_rope_factor(config: Any) -> float:
+    r"""Return the factor by which positions are divided in the rotary embedding of a model config.
+
+    Covers the unscaled and the ``linear`` RoPE. Other types change the frequencies rather than the
+    positions, so they cannot be expressed as one factor and are rejected instead of being computed wrongly.
+
+    Args:
+        config (Any): The config of a model with rotary position embeddings.
+
+    Returns:
+        float: ``1.0`` without scaling.
+    """
+    rope_scaling = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
+    # Configs written before v4.45 name the field `type`.
+    rope_type = rope_scaling.get("rope_type", rope_scaling.get("type", "default"))
+    if rope_type == "default":
+        return 1.0
+    if rope_type == "linear":
+        return float(rope_scaling["factor"])
+    raise NotImplementedError(f"Only default and linear RoPE are supported here, but the config uses {rope_type!r}.")
+
+
 def reexport_transformers_impl(namespace: Dict[str, Any], package: str, stem: str) -> None:
     r"""Fill a module namespace with the implementation matching the transformers major version.
 

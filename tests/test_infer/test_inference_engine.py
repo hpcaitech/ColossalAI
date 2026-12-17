@@ -72,7 +72,7 @@ def check_inference_engine(use_engine=False, prompt_template=None, do_sample=Tru
             inputs = [_DEFAULT_PROMPT_TEMPLATES[prompt_template].format(input_text=input_text) for input_text in inputs]
         tokenizer.pad_token = tokenizer.eos_token
         tokenizer.pad_token_id = tokenizer.eos_token_id
-        encoded = tokenizer.batch_encode_plus(inputs, padding=True, return_tensors="pt")
+        encoded = tokenizer(inputs, padding=True, return_tensors="pt")
         inputs = encoded["input_ids"].cuda()
         attention_mask = encoded["attention_mask"].cuda()
         generation_config = GenerationConfig(

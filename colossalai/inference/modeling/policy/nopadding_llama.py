@@ -1,5 +1,6 @@
 from transformers.models.llama.modeling_llama import LlamaDecoderLayer, LlamaForCausalLM, LlamaModel, LlamaRMSNorm
 
+from colossalai._compat import get_rope_theta
 from colossalai.inference.config import RPC_PARAM
 from colossalai.inference.modeling.models.nopadding_llama import (
     NopadLlamaAttention,
@@ -104,7 +105,7 @@ class NoPaddingLlamaModelInferPolicy(LlamaForCausalLMPolicy, RPC_PARAM):
         return policy
 
     def postprocess(self):
-        init_to_get_rotary(self.model.model, self.model.config.rope_theta)
+        init_to_get_rotary(self.model.model, get_rope_theta(self.model.config))
         return self.model
 
     def to_rpc_param(self) -> str:

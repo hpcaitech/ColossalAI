@@ -16,6 +16,7 @@ from transformers.models.llama.modeling_llama import (
     LlamaRMSNorm,
 )
 
+from colossalai._compat import get_rope_theta
 from colossalai.inference.config import InputMetaData, ModelShardInferenceConfig
 from colossalai.inference.flash_decoding_utils import FDIntermTensors
 from colossalai.inference.modeling.backends.attention_backend import AttentionMetaData, get_attention_backend
@@ -424,7 +425,7 @@ class NopadLlamaAttention(LlamaAttention, ParallelModule):
         self.num_key_value_heads = num_key_value_heads
         self.num_key_value_groups = self.num_heads // self.num_key_value_heads
         self.max_position_embeddings = config.max_position_embeddings
-        self.rope_theta = config.rope_theta
+        self.rope_theta = get_rope_theta(config)
         self.is_causal = True
 
         self.attention_backend = get_attention_backend(model_shard_infer_config)
