@@ -150,6 +150,43 @@ BENCH_REAL_ACTION_DIM = 8
 BENCH_TASK = "pick up the mug and place it on the shelf"
 
 
+# The published transformer configuration of nvidia/Cosmos3-Edge at the pinned revision, written out so
+# that building the size with random weights needs no download (the CI runner has no Hub access); the
+# Qwen3 entry does the same. Keys the diffusers class does not take are ignored by from_config with a
+# warning, exactly as when read from the repository.
+COSMOS3_EDGE_CONFIG = {
+    "action_dim": 64,
+    "action_gen": True,
+    "attention_bias": False,
+    "attention_dropout": 0.0,
+    "base_fps": 24,
+    "enable_fps_modulation": True,
+    "head_dim": 128,
+    "hidden_act": "relu2",
+    "hidden_size": 2048,
+    "intermediate_size": 9216,
+    "latent_channel": 48,
+    "latent_patch_size": 2,
+    "num_attention_heads": 16,
+    "num_embodiment_domains": 32,
+    "num_hidden_layers": 28,
+    "num_key_value_heads": 8,
+    "patch_latent_dim": 192,
+    "qk_norm_for_text": False,
+    "rms_norm_eps": 1e-05,
+    "rope_axes_dim": [24, 20, 20],
+    "rope_scaling": {"mrope_section": [24, 20, 20]},
+    "rope_theta": 100000000,
+    "sound_dim": None,
+    "sound_gen": False,
+    "sound_latent_fps": 25,
+    "timestep_scale": 0.001,
+    "unified_3d_mrope_reset_spatial_ids": True,
+    "unified_3d_mrope_temporal_modality_margin": 15000,
+    "use_und_k_norm_for_gen": True,
+    "vocab_size": 131072,
+}
+
 def _bench_pack(model, generator):
     # Resolved to the local snapshot first: the shared offline cache has no .no_exist records, and
     # transformers probes optional files (vocab.json and friends) that raise offline on a bare repo id.
@@ -277,6 +314,7 @@ if _TRANSFORMER_CLS is not None:
                 COSMOS3_EDGE_REPO,
                 COSMOS3_EDGE_REVISION,
                 "diffusers.Cosmos3OmniTransformer",
+                config=COSMOS3_EDGE_CONFIG,
                 subfolder="transformer",
             )
         },

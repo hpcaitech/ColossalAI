@@ -133,6 +133,10 @@ def test_flops_formulas_match_the_counted_flops():
     for (name, size), (spec, fn) in _declared().items():
         if spec.flops_fn is None:
             continue
+        if spec.count_on_device:
+            # The packed forward reads tensor values, so the meta count raises; such an entry's formula is
+            # checked against the on-device count during its measurement instead (flops_per_token).
+            continue
         with torch.device("meta"):
             formula = spec.flops_fn(fn(), spec.seq_len)
         counted = counted_flops_per_token(spec, size, spec.seq_len, micro_batch=1)
