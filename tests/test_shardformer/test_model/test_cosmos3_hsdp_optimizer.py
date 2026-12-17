@@ -53,8 +53,9 @@ def _strip_private(state):
     """Drop framework bookkeeping (the fp32 master travels as _colossalai_master_param for exact resume);
     the dense AdamW baseline has no such keys. The ZeRO-to-ZeRO roundtrip below compares them exactly."""
     if isinstance(state, dict):
-        return {k: _strip_private(v) for k, v in state.items()
-                if not (isinstance(k, str) and k.startswith("_colossalai_"))}
+        return {
+            k: _strip_private(v) for k, v in state.items() if not (isinstance(k, str) and k.startswith("_colossalai_"))
+        }
     return state
 
 
