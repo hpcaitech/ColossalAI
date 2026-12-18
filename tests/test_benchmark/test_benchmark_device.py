@@ -263,3 +263,78 @@ def test_qwen3_moe_colossalai_implementation_compares_under_gemini_bf16():
     assert checkpointed["flops"]["counted_on"] == DEVICE
     assert checkpointed["flops"]["unseen_masks"] == 0
     assert checkpointed["flops"]["hardware_flops_per_token"] > checkpointed["flops"]["model_flops_per_token"]
+
+
+def _count_on_device_sharded_gemini_gc(rank, world_size, port):
+    import torch.distributed as dist
+
+    from colossalai.booster import Booster
+    from colossalai.booster.plugin import GeminiPlugin
+    from colossalai.nn.optimizer import HybridAdam
+    from tests.kit.benchmark.config.model import enable_checkpointing
+    from tests.kit.benchmark.runner.counting import count_on_device
+
+    colossalai.launch(rank=rank, world_size=world_size, host="localhost", port=port)
+    try:
+        accelerator = get_accelerator()
+        torch.manual_seed(0)
+        # Size experts so each gate_up_proj (8 * 128 * 64 = 65,536 elements) fills its own sharded chunk,
+        # separate from self_attn, ensuring expert storage is released to size 0 during attention backward.
+        config = transformers.Qwen3MoeConfig(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            moe_intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            num_experts=8,
+            num_experts_per_tok=2,
+            attn_implementation="sdpa",
+            experts_implementation="grouped_mm",
+            use_cache=False,
+        )
+        model = use_colossalai_moe(transformers.Qwen3MoeForCausalLM(config))
+        enable_checkpointing(model, True)
+        model.train()
+        formula = moe_decoder_flops_per_token(model, 16)
+        plugin = GeminiPlugin(precision="bf16", min_chunk_size_m=0.001, search_range_m=0)
+        booster = Booster(plugin=plugin)
+        optimizer = HybridAdam(model.parameters(), lr=1e-3)
+        model, optimizer, *_ = booster.boost(model, optimizer)
+
+        sharded_chunks = [
+            chunk for group in model.chunk_manager.chunk_groups.values() for chunk in group if not chunk.keep_gathered
+        ]
+        assert len(sharded_chunks) >= 2
+        for layer in model.unwrap().model.layers:
+            expert_chunk = model.chunk_manager.get_chunk(layer.mlp.experts.gate_up_proj)
+            attn_chunk = model.chunk_manager.get_chunk(layer.self_attn.q_proj.weight)
+            assert not expert_chunk.keep_gathered
+            assert expert_chunk is not attn_chunk
+
+        device = accelerator.get_current_device()
+        generator = torch.Generator().manual_seed(rank)
+        input_ids = torch.randint(model.unwrap().config.vocab_size, (2, 16), generator=generator).to(device)
+
+        def step():
+            loss = model(input_ids=input_ids, labels=input_ids).loss
+            booster.backward(loss, optimizer)
+            optimizer.step()
+            optimizer.zero_grad()
+
+        step()
+        flops, unseen = count_on_device(step, {})
+        assert unseen == 0
+        assert flops / input_ids.numel() > formula
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    _devices() < 2 or get_accelerator().name != "cuda" or not hasattr(torch, "_grouped_mm"),
+    reason="needs two CUDA devices with torch._grouped_mm",
+)
+@rerun_if_address_is_in_use()
+def test_count_on_device_handles_sharded_gemini_with_non_reentrant_checkpointing():
+    spawn(_count_on_device_sharded_gemini_gc, 2)
