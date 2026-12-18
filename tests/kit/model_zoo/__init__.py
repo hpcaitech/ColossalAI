@@ -26,6 +26,8 @@ COMMON_MODELS = [
     "diffusers_clip_text_model",
     "diffusers_auto_encoder_kl",
     "diffusers_unet2d_model",
+    # Registered only when the installed diffusers ships Cosmos 3; absent, the keyword matches nothing.
+    "diffusers_cosmos3_omni_transformer_tiny",
     "timm_densenet",
     "timm_resnet",
     "timm_swin_transformer",
