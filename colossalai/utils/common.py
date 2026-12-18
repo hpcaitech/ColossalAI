@@ -47,9 +47,11 @@ def disposable(func: Callable) -> Callable:
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         nonlocal executed
-        if not executed:
-            executed = True
-            return func(*args, **kwargs)
+        if executed:
+            return None
+        result = func(*args, **kwargs)
+        executed = True
+        return result
 
     return wrapper
 
