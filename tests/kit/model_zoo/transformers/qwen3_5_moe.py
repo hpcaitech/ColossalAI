@@ -3,6 +3,7 @@
 from functools import partial
 
 import torch
+import torch.nn.functional as F
 
 from ..registry import ModelAttribute, model_zoo
 
@@ -102,6 +103,17 @@ def is_router(name, module):
     return name.endswith("mlp.gate")
 
 
+def qwen3_5_moe_summed_token_loss(output, batch):
+    # the model's own causal-LM loss, summed: each token is predicted from the preceding position
+    logits = output.logits[:, :-1].float()
+    labels = batch["labels"][:, 1:]
+    return F.cross_entropy(logits.reshape(-1, logits.shape[-1]), labels.reshape(-1), ignore_index=-100, reduction="sum")
+
+
+def qwen3_5_moe_valid_tokens(batch):
+    return batch["labels"][:, 1:].ne(-100).sum()
+
+
 output_transform_fn = lambda x: x
 loss_fn_for_causal_lm = lambda output: output["loss"]
 
@@ -132,11 +144,17 @@ if Qwen3_5MoeForCausalLM is not None:
     ):
         _attributes = ModelAttribute(has_control_flow=True)
         if hasattr(_attributes, "numerics"):
-            from tests.kit.numerics.spec import NumericsSpec, Routers
+            from tests.kit.numerics.spec import NumericsSpec, Routers, TokenLoss
 
             # the default scores_fn takes the router's logits; the model takes its top-k of
             # softmax(logits) and softmax is monotonic, so the selected experts are the same
-            _attributes.numerics = NumericsSpec(routers=Routers(select=is_router, top_k=SHAPES[_shape]["top_k"]))
+            _attributes.numerics = NumericsSpec(
+                routers=Routers(select=is_router, top_k=SHAPES[_shape]["top_k"]),
+                token_loss=TokenLoss(loss=qwen3_5_moe_summed_token_loss, count=qwen3_5_moe_valid_tokens),
+                # Observed on Ascend 910B2: at the default 65536 the FP16 Gemini recipe produces no gradient at
+                # all for data_parallel. Applied equally to reference and plugin; skipped updates remain failures.
+                fp16_loss_scale=1024.0,
+            )
         model_zoo.register(
             name=_name,
             model_fn=partial(tiny_qwen3_5_moe_shape, _shape),
