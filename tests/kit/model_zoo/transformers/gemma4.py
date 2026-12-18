@@ -1,10 +1,11 @@
-"""Structural Gemma 4 tiny models: dense PLE/shared KV and 26B-A4B replicated shared experts."""
+"""Gemma 4 tiny structural models and the full-size E4B text training benchmark."""
 
 from functools import partial
 
 import torch
 import torch.nn.functional as F
 
+from tests.kit.benchmark import BenchmarkSpec, HFModel
 from tests.kit.numerics import NumericsSpec, TokenLoss
 from tests.kit.numerics.spec import Routers
 
@@ -140,6 +141,147 @@ def gemma4_loss(output):
     return output["loss"]
 
 
+def prepare_e4b(model):
+    from examples.language.gemma4.train import freeze_non_text
+
+    freeze_non_text(model)
+    model.config.text_config.use_cache = False
+
+
+def e4b_text_batch(model, micro_batch, seq_len, generator):
+    # Stay below the first multimodal marker in the pinned checkpoint and exclude padding (0).
+    config = model.config
+    high = min(config.text_config.vocab_size, config.boi_token_id)
+    ids = torch.randint(1, high, (micro_batch, seq_len), generator=generator)
+    return {"input_ids": ids, "labels": ids.clone()}
+
+
+def e4b_flops_per_token(model, seq_len):
+    """Training matmuls for the dense text path, excluding checkpoint recomputation."""
+    text = model.model.language_model
+    # Each linear is applied once per token. This includes PLE projections but not lookup tables;
+    # KV-sharing layers omit their K/V linears. The tied output projection is applied once.
+    weights = sum(m.weight.numel() for m in text.modules() if isinstance(m, torch.nn.Linear))
+    weights += model.lm_head.weight.numel()
+    # QK and AV, forward and backward. Average causal keys per query follow the benchmark's
+    # triangular approximation, capped by each local layer's sliding window.
+    attention = 0
+    for layer in text.layers:
+        attn = layer.self_attn
+        window = min(seq_len, attn.sliding_window or seq_len)
+        keys = window * (1 - window / (2 * seq_len))
+        attention += 12 * attn.q_proj.out_features * keys
+    return 6 * weights + attention
+
+
+# Real E4B architecture from google/gemma-4-E4B (revision 411aa17b749aa952df1359d2dcea73917a544d9a) config.json,
+# so meta/random builds and FLOPs cross-checks work offline without contacting Hugging Face Hub.
+E4B_TEXT_CONFIG = dict(
+    vocab_size=262144,
+    vocab_size_per_layer_input=262144,
+    hidden_size=2560,
+    hidden_size_per_layer_input=256,
+    intermediate_size=10240,
+    num_hidden_layers=42,
+    num_attention_heads=8,
+    num_key_value_heads=2,
+    head_dim=256,
+    global_head_dim=512,
+    num_kv_shared_layers=18,
+    layer_types=(["sliding_attention"] * 5 + ["full_attention"]) * 7,
+    sliding_window=512,
+    max_position_embeddings=131072,
+    hidden_activation="gelu_pytorch_tanh",
+    rms_norm_eps=1e-6,
+    attention_bias=False,
+    attention_dropout=0.0,
+    attention_k_eq_v=False,
+    enable_moe_block=False,
+    use_double_wide_mlp=False,
+    final_logit_softcapping=30.0,
+    rope_parameters={
+        "full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1000000.0, "rope_type": "proportional"},
+        "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+    },
+    tie_word_embeddings=True,
+    pad_token_id=0,
+    eos_token_id=1,
+    bos_token_id=2,
+    use_cache=False,
+)
+E4B_VISION_CONFIG = dict(
+    hidden_size=768,
+    intermediate_size=3072,
+    num_hidden_layers=16,
+    num_attention_heads=12,
+    num_key_value_heads=12,
+    head_dim=64,
+    global_head_dim=64,
+    hidden_activation="gelu_pytorch_tanh",
+    rms_norm_eps=1e-6,
+    max_position_embeddings=131072,
+    attention_bias=False,
+    attention_dropout=0.0,
+    rope_parameters={"rope_theta": 100.0, "rope_type": "default"},
+    pooling_kernel_size=3,
+    patch_size=16,
+    position_embedding_size=10240,
+    default_output_length=280,
+    use_clipped_linears=True,
+    standardize=False,
+)
+E4B_AUDIO_CONFIG = dict(
+    hidden_size=1024,
+    num_hidden_layers=12,
+    num_attention_heads=8,
+    hidden_act="silu",
+    subsampling_conv_channels=[128, 32],
+    conv_kernel_size=5,
+    residual_weight=0.5,
+    attention_chunk_size=12,
+    attention_context_left=13,
+    attention_context_right=0,
+    attention_logit_cap=50.0,
+    attention_invalid_logits_value=-1e9,
+    use_clipped_linears=True,
+    rms_norm_eps=1e-6,
+    gradient_clipping=1e10,
+    output_proj_dims=1536,
+)
+E4B_CONFIG = dict(
+    text_config=E4B_TEXT_CONFIG,
+    vision_config=E4B_VISION_CONFIG,
+    audio_config=E4B_AUDIO_CONFIG,
+    boi_token_id=255999,
+    boa_token_id=256000,
+    image_token_id=258880,
+    audio_token_id=258881,
+    eoi_token_id=258882,
+    eoa_token_id=258883,
+    eoa_token_index=258883,
+    video_token_id=258884,
+    vision_soft_tokens_per_image=280,
+    tie_word_embeddings=True,
+)
+
+
+E4B_BENCHMARK = BenchmarkSpec(
+    models={
+        "e4b": HFModel(
+            repo="google/gemma-4-E4B",
+            revision="411aa17b749aa952df1359d2dcea73917a544d9a",
+            model_class="transformers.Gemma4ForConditionalGeneration",
+            config=E4B_CONFIG,
+            config_overrides={"attn_implementation": "sdpa"},
+        )
+    },
+    seq_len=512,
+    prepare_fn=prepare_e4b,
+    batch_fn=e4b_text_batch,
+    flops_fn=e4b_flops_per_token,
+)
+
+
 if Gemma4ForCausalLM is not None:
     model_zoo.register(
         "transformers_gemma4_26b_a4b_for_causal_lm",
@@ -170,6 +312,7 @@ if Gemma4ForCausalLM is not None:
             gemma4_loss,
             ModelAttribute(
                 has_control_flow=True,
+                benchmark=E4B_BENCHMARK if variant == "e4b" else None,
                 numerics=NumericsSpec(
                     prepare_fn=gemma4_numerics_prepare,
                     token_loss=TokenLoss(loss=gemma4_summed_token_loss, count=gemma4_valid_tokens),

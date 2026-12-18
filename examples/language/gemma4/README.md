@@ -30,6 +30,28 @@ The input is deterministic tokenized raw text; no chat template or additional da
 resume of the real checkpoint. A first training step allocates optimizer states; measuring only model load/forward
 is insufficient for a capacity claim. The tiny resume tests below explicitly check FP32 master preservation.
 
+## E4B text training benchmark
+
+The benchmark on the E4B model zoo entry loads the original pretrained conditional generation model at revision
+`411aa17b749aa952df1359d2dcea73917a544d9a`. It trains the text backbone (including PLE) and tied head with SDPA,
+freezes the other branches and disables the text KV cache. Synthetic batches exclude padding and multimodal markers.
+The tiny numerics profile is unchanged. The benchmark measures training speed, not convergence.
+
+With the pinned snapshot in the Hugging Face cache, one allocated GPU and a writable personal results directory:
+
+```bash
+python -m tests.kit.benchmark.run --entry transformers_gemma4_e4b_for_causal_lm --size e4b \
+    --config zero2_bf16_offload --weights pretrained --gradient-checkpointing \
+    --seq-len 512 --micro-batch 1 --out "$RESULTS/e4b.json"
+```
+
+Use a fresh output name for each run. For a sequence length search, add `--search seq_len --upper 131072`
+because the context limit is under `text_config`. Use `--search micro_batch` separately at a fixed sequence length.
+The [shared benchmark guide](../../../tests/kit/benchmark/README.md) describes scaling, comparisons and the
+meta-device cross-check of the MFU formula. The formula counts text projections (including PLE projections),
+the tied output head, and causal attention with each layer's window. It excludes embedding lookups and checkpoint
+recomputation. CPU offload uses HybridAdam and can require a writable extension cache.
+
 ## Tests
 
 ```bash
