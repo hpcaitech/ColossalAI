@@ -193,5 +193,37 @@ def test_flash_decoding(
     numpy_allclose(out_torch, out_triton, atol=1e-3, rtol=rtol)
 
 
+@pytest.mark.skipif(not (HAS_TRITON and TRITON_CUDA_SUPPORT), reason="requires triton")
+@pytest.mark.parametrize("use_alibi_slopes", [False, True])
+def test_flash_decoding_avoids_fp16_reduction_overflow(use_alibi_slopes: bool):
+    """q * k and v * p reductions must run in fp32 so fp16 inputs cannot overflow to NaN."""
+    device = get_current_device()
+    num_heads = 4
+    block_size = 16
+    seq_len = block_size
+    q = torch.full((1, num_heads, HEAD_DIM), 25.0, dtype=torch.float16, device=device)
+    k_cache = torch.full((1, num_heads, block_size, HEAD_DIM), 25.0, dtype=torch.float16, device=device)
+    v_cache = torch.ones((1, num_heads, block_size, HEAD_DIM), dtype=torch.float16, device=device)
+    kv_seq_len = torch.tensor([seq_len], dtype=torch.int32, device=device)
+    block_tables = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    alibi_slopes = get_alibi_slopes(num_heads, device) if use_alibi_slopes else None
+
+    out = flash_decoding_attention(
+        q,
+        k_cache,
+        v_cache,
+        kv_seq_len,
+        block_tables,
+        block_size,
+        alibi_slopes=alibi_slopes,
+        sm_scale=1.0 / (HEAD_DIM**0.5),
+        kv_group_num=1,
+        q_len=1,
+    )
+
+    assert not torch.isnan(out).any()
+    numpy_allclose(out, torch.ones_like(out), atol=1e-3, rtol=1e-4)
+
+
 if __name__ == "__main__":
     test_flash_decoding(16, 32, 32, 16, 1, True, 1, use_alibi_slopes=False, use_new_kcache_layout=True)
