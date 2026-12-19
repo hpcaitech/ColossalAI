@@ -133,12 +133,57 @@ def exam_zero_1_grad_acc(sync):
         assert_close(p.data, z1p.data)
 
 
+def exam_zero_1_overlap_no_sync_dynamic_branch():
+    local_rank = torch.distributed.get_rank()
+    seed_all(2024)
+    device = get_accelerator().get_current_device()
+
+    class TwoBranchModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.branch_a = nn.Linear(16, 16, bias=False)
+            self.branch_b = nn.Linear(16, 16, bias=False)
+
+        def forward(self, x, use_a: bool):
+            return self.branch_a(x) if use_a else self.branch_b(x)
+
+    zero_model = TwoBranchModel().to(device)
+    ref_model = copy.deepcopy(zero_model)
+    zero_opt = LowLevelZeroOptimizer(
+        torch.optim.AdamW(zero_model.parameters(), lr=1e-2, weight_decay=0.1),
+        overlap_communication=True,
+        partition_grad=False,
+        master_weights=True,
+    )
+    ref_opt = LowLevelZeroOptimizer(
+        torch.optim.AdamW(ref_model.parameters(), lr=1e-2, weight_decay=0.1),
+        overlap_communication=False,
+        partition_grad=False,
+        master_weights=True,
+    )
+
+    seed_all(2025 + local_rank)
+    x1 = torch.randn(4, 16, device=device)
+    x2 = torch.randn(4, 16, device=device)
+
+    for model, opt in ((zero_model, zero_opt), (ref_model, ref_opt)):
+        opt.zero_grad(set_to_none=True)
+        with opt.no_sync():
+            opt.backward(model(x1, use_a=True).square().sum() / 2)
+        opt.backward(model(x2, use_a=False).square().sum() / 2)
+        opt.step()
+
+    for zp, rp in zip(zero_model.parameters(), ref_model.parameters()):
+        assert_close(zp.data, rp.data)
+
+
 def run_dist(rank, world_size, port):
     colossalai.launch(rank=rank, world_size=world_size, port=port, host="localhost")
 
     exam_zero_1_grad_acc(sync=True)
     exam_zero_1_grad_acc(sync=False)
     exam_zero_1_2_grad_acc()
+    exam_zero_1_overlap_no_sync_dynamic_branch()
 
 
 @pytest.mark.dist
