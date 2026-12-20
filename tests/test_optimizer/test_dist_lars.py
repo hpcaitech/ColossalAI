@@ -7,16 +7,15 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import nn
-from colossalai.cluster import ProcessGroupMesh
+
 from colossalai.accelerator import get_accelerator, set_accelerator
+from colossalai.cluster import ProcessGroupMesh
 from colossalai.nn.optimizer import DistributedLars, Lars
+from colossalai.tensor.d_tensor import is_distributed_tensor, shard_colwise, sharded_tensor_to_param
 from colossalai.utils.distributed import destroy_worker_process_group
 from colossalai.zero import LowLevelZeroOptimizer
-from colossalai.tensor.d_tensor import (
-    is_distributed_tensor,
-    shard_colwise,
-    sharded_tensor_to_param,
-)
+
+
 def _check_dist_lars_tp(rank, store):
     torch.set_num_threads(1)
 
@@ -74,9 +73,7 @@ def _check_dist_lars_tp(rank, store):
             reference_optimizer.step()
             distributed_optimizer.step()
 
-            expected_local = reference_param.detach()[
-                :, rank * 2 : (rank + 1) * 2
-            ]
+            expected_local = reference_param.detach()[:, rank * 2 : (rank + 1) * 2]
 
             torch.testing.assert_close(
                 distributed_param.detach(),
@@ -98,6 +95,8 @@ def test_dist_lars_tp_matches_reference(tmp_path):
         args=((tmp_path / "tp_store").as_uri(),),
         nprocs=2,
     )
+
+
 def _check_dist_lars_zero(rank, store):
     torch.set_num_threads(1)
     set_accelerator("cpu")
@@ -204,6 +203,8 @@ def test_dist_lars_zero2_matches_reference(tmp_path):
         args=((tmp_path / "store").as_uri(),),
         nprocs=2,
     )
+
+
 def _check_dist_lars_tp_zero(rank, store):
     torch.set_num_threads(1)
     set_accelerator("cpu")
@@ -230,9 +231,7 @@ def _check_dist_lars_tp_zero(rank, store):
             patch.object(accelerator, "stream", return_value=nullcontext()),
             patch.object(LowLevelZeroOptimizer, "_sanity_checks"),
         ):
-            initial = torch.arange(
-                1, 17, dtype=torch.float32
-            ).reshape(4, 4)
+            initial = torch.arange(1, 17, dtype=torch.float32).reshape(4, 4)
 
             reference_param = nn.Parameter(initial.clone())
             reference_optimizer = Lars(
@@ -276,15 +275,9 @@ def _check_dist_lars_tp_zero(rank, store):
             )
 
             for step in range(3):
-                full_grad = (
-                    torch.arange(1, 17, dtype=torch.float32)
-                    .reshape(4, 4) / 10
-                    + step * 0.05
-                )
+                full_grad = torch.arange(1, 17, dtype=torch.float32).reshape(4, 4) / 10 + step * 0.05
 
-                grad_shard = shard_colwise(
-                    full_grad.clone(), tp_group
-                )
+                grad_shard = shard_colwise(full_grad.clone(), tp_group)
 
                 # Generate local TP-shard gradients.
                 zero.backward((working_param * grad_shard).sum())
@@ -297,9 +290,7 @@ def _check_dist_lars_tp_zero(rank, store):
 
                 tp_rank = dist.get_rank(tp_group)
 
-                expected_local = reference_param.detach()[
-                    :, tp_rank * 2 : (tp_rank + 1) * 2
-                ]
+                expected_local = reference_param.detach()[:, tp_rank * 2 : (tp_rank + 1) * 2]
 
                 torch.testing.assert_close(
                     working_param.detach(),

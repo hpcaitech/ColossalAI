@@ -2,6 +2,7 @@ from typing import Dict, Optional
 
 import torch
 import torch.distributed as dist
+
 from colossalai.accelerator import get_accelerator
 from colossalai.interface.optimizer import DistributedOptim
 from colossalai.tensor.d_tensor import is_distributed_tensor
@@ -111,9 +112,7 @@ class DistributedLars(DistributedOptim):
         if self.tp_size > 1 and (self.is_dist.get(p, False) or self.is_zero):
             # TP collective may use a different backend/device from DP.
             tp_device = self._collective_device(self.tp_group)
-            sums = torch.stack(
-                (param_sum.to(tp_device), grad_sum.to(tp_device))
-            )
+            sums = torch.stack((param_sum.to(tp_device), grad_sum.to(tp_device)))
             dist.all_reduce(sums, group=self.tp_group)
             param_sum, grad_sum = sums.unbind()
 
@@ -121,9 +120,7 @@ class DistributedLars(DistributedOptim):
         g_norm = grad_sum.sqrt()
 
         if w_norm.item() > 0 and g_norm.item() > 0:
-            trust_ratio = eeta * w_norm / (
-                g_norm + weight_decay * w_norm + epsilon
-            )
+            trust_ratio = eeta * w_norm / (g_norm + weight_decay * w_norm + epsilon)
         else:
             trust_ratio = torch.ones_like(w_norm)
 
@@ -155,9 +152,7 @@ class DistributedLars(DistributedOptim):
                 scaled_lr = lr
 
                 if lars:
-                    trust_ratio = self._get_trust_ratio(
-                        p, grad, eeta, weight_decay, epsilon
-                    )
+                    trust_ratio = self._get_trust_ratio(p, grad, eeta, weight_decay, epsilon)
                     scaled_lr *= trust_ratio
 
                     if weight_decay != 0:
