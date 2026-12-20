@@ -177,3 +177,38 @@ def test_booster_training_step(recipe, world_size):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires {world_size} GPUs")
     spawn(_booster_step, world_size, recipe=recipe)
+
+
+@pytest.mark.parametrize("micro_batch", [1, 2])
+@pytest.mark.parametrize(
+    "size, seq_len, rows, parameters",
+    [
+        ("tiny", 17, (3, 6, 8), 42_984),
+        ("33b", 5912, (170, 414, 5328), 33_122_992_896),
+    ],
+)
+def test_h3_benchmark_flops(size, seq_len, rows, parameters, micro_batch):
+    from tests.kit.benchmark.metrics.compute import count_flops
+    from tests.kit.model_zoo.diffusers.minimax_h3 import benchmark
+
+    with torch.device("meta"):
+        model = benchmark.build(size)
+    assert sum(p.numel() for p in model.parameters()) == parameters
+    batch = benchmark.batch_fn(model, micro_batch, seq_len, torch.Generator().manual_seed(0))
+    assert tuple(batch[name + "_indices"].numel() for name in ("text", "audio", "video")) == rows
+    assert batch["timestep"].numel() == 2
+    assert benchmark.tokens_fn(batch) == micro_batch * seq_len
+    info = count_flops(benchmark, size, seq_len, micro_batch)
+    assert info["unseen_masks"] == 0
+    assert info["per_token"] == pytest.approx(benchmark.flops_fn(model, seq_len, micro_batch), rel=1e-6)
+
+
+def test_h3_benchmark_configuration():
+    from tests.kit.benchmark.config.setup import Setup
+
+    for config in ("h3_fsdp_bf16", "h3_pytorch_fsdp2_bf16"):
+        Setup("diffusers_minimax_h3", "33b", config, 5912, 1)
+        with pytest.raises(ValueError, match="MiniMax-H3 33B"):
+            Setup("other", "33b", config, 5912, 1)
+    with pytest.raises(ValueError, match="MiniMax-H3 33B"):
+        Setup("diffusers_minimax_h3", "33b", "fsdp_bf16", 5912, 1)

@@ -37,6 +37,11 @@ class Setup:
     def __post_init__(self):
         if self.config not in CONFIGS:
             raise ValueError(f"unknown config {self.config!r}; known: {sorted(CONFIGS)}")
+        # Only the H3 wrappers initialize the meta ranks from the 33B checkpoint on rank zero.
+        if (self.entry == "diffusers_minimax_h3" and self.size == "33b") != (
+            self.config in ("h3_fsdp_bf16", "h3_pytorch_fsdp2_bf16")
+        ):
+            raise ValueError("Use h3_fsdp_bf16 or h3_pytorch_fsdp2_bf16 exclusively with MiniMax-H3 33B")
         if self.weights not in WEIGHTS:
             raise ValueError(f"weights are one of {WEIGHTS}, not {self.weights!r}")
         if self.optimizer not in OPTIMIZERS:
