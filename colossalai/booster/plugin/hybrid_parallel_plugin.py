@@ -1518,7 +1518,8 @@ class HybridParallelPlugin(PipelinePluginBase):
             if isinstance(optim, DistributedOptim):
                 shard_to_param = optimizer.get_master_to_working_map() if is_zero else {}
                 padding_map = optimizer.get_param_padding_map() if is_zero else defaultdict(int)
-                optim.setup_distributed(self.tp_group, self.dp_group, shard_to_param, padding_map, is_zero)
+                group = self.shard_group if is_zero else self.dp_group
+                optim.setup_distributed(self.tp_group, group, shard_to_param, padding_map, is_zero)
 
         return model, optimizer, criterion, dataloader, lr_scheduler
 
