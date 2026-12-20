@@ -1,9 +1,12 @@
 import pytest
 import torch
 import torch.distributed as dist
+from torch import nn
 from torch.testing import assert_close
 
 import colossalai
+from colossalai.booster import Booster
+from colossalai.booster.plugin import LowLevelZeroPlugin
 from colossalai.cluster import ProcessGroupMesh
 from colossalai.logging import disable_existing_loggers
 from colossalai.nn.optimizer.came import CAME
@@ -343,12 +346,49 @@ def exam_bert_test_on_hybrid_plugin(test_config):
     print(f"HybridParallelPlugin + Bert Model Zoo Test Passed")
 
 
+@parameterize("in_out_dim", [(3, 4), (4, 3)])
+def exam_dist_came_zero_base_factor(in_out_dim):
+    in_dim, out_dim = in_out_dim
+    dp_size = dist.get_world_size()
+    local_rank = dist.get_rank()
+
+    torch.manual_seed(0)
+    base_model = nn.Linear(in_dim, out_dim).to(local_rank)
+    base_optim = CAME(base_model.parameters(), lr=1e-2)
+
+    torch.manual_seed(0)
+    model = nn.Linear(in_dim, out_dim).to(local_rank)
+    optim = CAME(model.parameters(), lr=1e-2)
+    booster = Booster(plugin=LowLevelZeroPlugin(stage=2, precision="fp32", overlap_communication=False))
+    model, optim, _, _, _ = booster.boost(model, optim)
+
+    gen = torch.Generator().manual_seed(1000)
+    x = torch.randn(8, in_dim, generator=gen).to(local_rank)
+    y = torch.randn(8, out_dim, generator=gen).to(local_rank)
+
+    base_optim.zero_grad()
+    ((base_model(x) - y) ** 2).mean().backward()
+    base_optim.step()
+
+    optim.zero_grad()
+    booster.backward(((model(x.chunk(dp_size)[local_rank]) - y.chunk(dp_size)[local_rank]) ** 2).mean(), optim)
+    optim.step()
+
+    for key in ("exp_avg_sq_col", "exp_avg_res_col"):
+        base_stat = base_optim.state[base_model.weight][key]
+        dist_stat = [s[key] for s in optim.optim.state.values() if s and key in s][0]
+        assert_close(dist_stat, base_stat, rtol=1e-4, atol=1e-9)
+
+    correctness_verify(base_model.weight, model.module.weight)
+
+
 def run_dist(rank, world_size, port):
     disable_existing_loggers()
     colossalai.launch(rank=rank, world_size=world_size, host="localhost", port=port, backend="nccl")
     exam_bert_test_on_lowlevelzero_plugin()  # err in TODO layer
     exam_bert_test_on_hybrid_plugin()  # pass
     exam_dist_came_base()  # pass
+    exam_dist_came_zero_base_factor()
 
 
 @pytest.mark.dist

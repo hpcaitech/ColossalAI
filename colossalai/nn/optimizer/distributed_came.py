@@ -242,9 +242,6 @@ class DistributedCAME(DistributedOptim):
                 exp_avg_sq_col = state_col  # [W]
                 exp_avg_sq_row.mul_(beta2t).add_(update_reshape.mean(dim=-1), alpha=(1.0 - beta2t))
                 exp_avg_sq_col.mul_(beta2t).add_(update_reshape.mean(dim=-2), alpha=(1.0 - beta2t))
-                # reduce col
-                dist.all_reduce(exp_avg_sq_col, group=self.tp_group)
-                exp_avg_sq_col.div_(self.tp_size)
                 update_reshape = self._approx_sq_grad(exp_avg_sq_row, exp_avg_sq_col)
                 update_reshape.mul_(grad_reshape)
                 update = _split(input_=update_reshape.view(-1), dim=-1, process_group=self.dp_group)
@@ -257,10 +254,13 @@ class DistributedCAME(DistributedOptim):
                 exp_avg_sq_col = state_col  # [W]
                 exp_avg_sq_row.mul_(beta2t).add_(update_reshape.mean(dim=-1), alpha=(1.0 - beta2t))
                 exp_avg_sq_col.mul_(beta2t).add_(update_reshape.mean(dim=-2), alpha=(1.0 - beta2t))
-                # reduce col
-                dist.all_reduce(exp_avg_sq_col, group=self.tp_group)
-                exp_avg_sq_col.div_(self.tp_size)
-                update_reshape = self._approx_sq_grad(exp_avg_sq_row, exp_avg_sq_col)
+                # each rank holds H/dp rows: average the column and row means over the ZeRO group
+                dist.all_reduce(exp_avg_sq_col, group=self.dp_group)
+                exp_avg_sq_col.div_(self.dp_size)
+                sq_row_mean = exp_avg_sq_row.mean(dim=-1, keepdim=True)
+                dist.all_reduce(sq_row_mean, group=self.dp_group)
+                sq_row_mean.div_(self.dp_size)
+                update_reshape = self._approx_sq_grad_row_parallel(exp_avg_sq_row, exp_avg_sq_col, sq_row_mean)
                 update_reshape.mul_(grad_reshape)
                 update = update_reshape.view(-1)
         else:
@@ -295,9 +295,6 @@ class DistributedCAME(DistributedOptim):
                 exp_avg_sq_col = state_col  # [W]
                 exp_avg_sq_row.mul_(beta2t).add_(res_reshape.mean(dim=-1), alpha=(1.0 - beta2t))
                 exp_avg_sq_col.mul_(beta2t).add_(res_reshape.mean(dim=-2), alpha=(1.0 - beta2t))
-                # reduce col
-                dist.all_reduce(exp_avg_sq_col, group=self.tp_group)
-                exp_avg_sq_col.div_(self.tp_size)
                 res_reshape = self._approx_sq_grad(exp_avg_sq_row, exp_avg_sq_col)
                 res_reshape.mul_(exp_avg_reshape)
                 res = _split(input_=res_reshape.view(-1), dim=-1, process_group=self.dp_group)
@@ -310,10 +307,13 @@ class DistributedCAME(DistributedOptim):
                 exp_avg_sq_col = state_col  # [W]
                 exp_avg_sq_row.mul_(beta2t).add_(res_reshape.mean(dim=-1), alpha=(1.0 - beta2t))
                 exp_avg_sq_col.mul_(beta2t).add_(res_reshape.mean(dim=-2), alpha=(1.0 - beta2t))
-                # reduce col
-                dist.all_reduce(exp_avg_sq_col, group=self.tp_group)
-                exp_avg_sq_col.div_(self.tp_size)
-                res_reshape = self._approx_sq_grad(exp_avg_sq_row, exp_avg_sq_col)
+                # each rank holds H/dp rows: average the column and row means over the ZeRO group
+                dist.all_reduce(exp_avg_sq_col, group=self.dp_group)
+                exp_avg_sq_col.div_(self.dp_size)
+                sq_row_mean = exp_avg_sq_row.mean(dim=-1, keepdim=True)
+                dist.all_reduce(sq_row_mean, group=self.dp_group)
+                sq_row_mean.div_(self.dp_size)
+                res_reshape = self._approx_sq_grad_row_parallel(exp_avg_sq_row, exp_avg_sq_col, sq_row_mean)
                 res_reshape.mul_(exp_avg_reshape)
                 res = res_reshape.view(-1)
         else:

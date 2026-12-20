@@ -5,6 +5,8 @@ from torch import nn
 from torch.testing import assert_close
 
 import colossalai
+from colossalai.booster import Booster
+from colossalai.booster.plugin import LowLevelZeroPlugin
 from colossalai.cluster import ProcessGroupMesh
 from colossalai.logging import disable_existing_loggers
 from colossalai.nn.optimizer.adafactor import Adafactor
@@ -453,11 +455,57 @@ def exam_bert_test_on_hybrid_plugin(test_config):
     print(f"Bert Model Zoo Test Passed")
 
 
+@parameterize("in_out_dim", [(3, 4), (4, 3)])
+def exam_dist_adafactor_zero_base_factor(in_out_dim):
+    in_dim, out_dim = in_out_dim
+    dp_size = dist.get_world_size()
+    local_rank = dist.get_rank()
+
+    torch.manual_seed(0)
+    base_model = nn.Linear(in_dim, out_dim).to(local_rank)
+    base_optim = Adafactor(base_model.parameters(), lr=1e-2)
+
+    torch.manual_seed(0)
+    model = nn.Linear(in_dim, out_dim).to(local_rank)
+    optim = Adafactor(model.parameters(), lr=1e-2)
+    booster = Booster(plugin=LowLevelZeroPlugin(stage=2, precision="fp32", overlap_communication=False))
+    model, optim, _, _, _ = booster.boost(model, optim)
+
+    for step in range(30):
+        gen = torch.Generator().manual_seed(1000 + step)
+        x = torch.randn(8, in_dim, generator=gen).to(local_rank)
+        y = torch.randn(8, out_dim, generator=gen).to(local_rank)
+
+        base_optim.zero_grad()
+        ((base_model(x) - y) ** 2).mean().backward()
+        base_optim.step()
+
+        optim.zero_grad()
+        booster.backward(((model(x.chunk(dp_size)[local_rank]) - y.chunk(dp_size)[local_rank]) ** 2).mean(), optim)
+        optim.step()
+
+        if step == 0:
+            base_col = base_optim.state[base_model.weight]["exp_avg_sq_col"]
+            dist_col = [s["exp_avg_sq_col"] for s in optim.optim.state.values() if s and "exp_avg_sq_col" in s][0]
+            assert_close(dist_col, base_col, rtol=1e-4, atol=1e-9)
+
+            base_row = base_optim.state[base_model.weight]["exp_avg_sq_row"]
+            dist_row = [s["exp_avg_sq_row"] for s in optim.optim.state.values() if s and "exp_avg_sq_row" in s][0]
+            if dist_row.shape == base_row.shape:
+                assert_close(dist_row, base_row, rtol=1e-4, atol=1e-9)
+            else:
+                assert_close(dist_row, base_row.chunk(dp_size)[local_rank], rtol=1e-4, atol=1e-9)
+
+    correctness_verify(base_model.weight, model.module.weight)
+    correctness_verify(base_model.bias, model.module.bias)
+
+
 def run_dist(rank, world_size, port):
     disable_existing_loggers()
     colossalai.launch(rank=rank, world_size=world_size, host="localhost", port=port, backend="nccl")
     exam_dist_adafactor_base()
     exam_dist_adafactor_zero()
+    exam_dist_adafactor_zero_base_factor()
     exam_bert_test_on_lowlevelzero_plugin()
     exam_bert_test_on_hybrid_plugin()
 
