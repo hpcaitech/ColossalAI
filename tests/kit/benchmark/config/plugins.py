@@ -73,6 +73,35 @@ def fsdp2_bf16(model: nn.Module, device: torch.device) -> nn.Module:
     return model
 
 
+def h3_fsdp_bf16(model, device):
+    from colossalai.booster import Booster
+    from examples.images.minimax_h3.train import fsdp_plugin
+
+    # Wrap first so AdamW never holds the full 33B parameters alive during sharding.
+    return Booster(plugin=fsdp_plugin(model)).boost(model)[0]
+
+
+def h3_fsdp2_bf16(model, device):
+    import torch.distributed as dist
+    from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
+
+    fully_shard, MixedPrecisionPolicy = _fsdp2()
+    state = model.state_dict() if dist.get_rank() == 0 else {}
+    # Match the training example's units, FP32 root and AdaLN input precision.
+    for block in (*model.transformer_blocks, model.token_refiner, model.norm_out, model.context_embedder):
+        policy = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=block is model.context_embedder
+        )
+        fully_shard(block, mp_policy=policy)
+    fully_shard(model)
+    if dist.get_rank() != 0:
+        model.to_empty(device=device)
+    set_model_state_dict(model, state, options=StateDictOptions(full_state_dict=True, broadcast_from_rank0=True))
+    # RoPE frequencies are non-persistent and absent from the checkpoint.
+    dist.broadcast(model.rope.inv_freq, src=0)
+    return model
+
+
 FSDP_BF16 = MixedPrecision(param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16, buffer_dtype=torch.bfloat16)
 # The names match the configurations of tests/kit/numerics/acceptance.py, so a model's alignment and benchmark reports
 # refer to the same setups.
@@ -96,6 +125,9 @@ CONFIGS: Dict[str, PluginConfig] = {
     "hybrid_zero2_bf16": PluginConfig(
         partial(HybridParallelPlugin, tp_size=1, pp_size=1, zero_stage=2, precision="bf16"), "bf16", takes_policy=True
     ),
+    # Matched sharding boundaries and FP32 root for the mixed-precision H3 transformer.
+    "h3_fsdp_bf16": PluginConfig(None, "bf16", wrap_fn=h3_fsdp_bf16),
+    "h3_pytorch_fsdp2_bf16": PluginConfig(None, "bf16", wrap_fn=h3_fsdp2_bf16),
     # the built-in baseline, without ColossalAI
     "pytorch_fsdp2_bf16": PluginConfig(None, "bf16", wrap_fn=fsdp2_bf16),
 }

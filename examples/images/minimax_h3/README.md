@@ -51,4 +51,17 @@ python -m tests.kit.benchmark.run --entry diffusers_minimax_h3 --size tiny --wei
     --compare implementation=default --out h3-benchmark.json
 ```
 
-The numerical entry uses the real model loss and native Diffusers reference with identical weights, inputs, noise and deterministic reductions. Use two GPUs for data-parallel checks. The targeted operator test records the FA3 call and compares forward and backward against the native block. The tiny benchmark compares two implementations at identical packed sequence length, precision and plugin settings. Measure the full-size workload separately for production throughput.
+The numerical entry uses the real model loss and native Diffusers reference with identical weights, inputs, noise and deterministic reductions. Use two GPUs for data-parallel checks. The targeted operator test records the FA3 call and compares forward and backward against the native block. The tiny benchmark compares two implementations at identical packed sequence length, precision and plugin settings.
+
+### Pretrained 33.1B throughput
+
+Run on eight idle H20 GPUs with the published transformer checkpoint cached on the host.
+
+```bash
+python -m tests.kit.benchmark.run --entry diffusers_minimax_h3 --size 33b --weights pretrained \
+    --config h3_fsdp_bf16 --compare config=h3_pytorch_fsdp2_bf16 --optimizer adamw_no_foreach \
+    --devices 8 --gradient-checkpointing \
+    --seq-len 5912 --micro-batch 1 --warmup-steps 5 --timed-steps 20 --repeats 2
+```
+
+Both paths use native Diffusers attention, the same BF16 blocks, FP32 root and gradient reduction, and AdamW created after sharding. Only the ColossalAI path uses Booster. Rank zero loads the weights. Each rank reuses one seeded synthetic batch with 5,328 video patches (37 × 12 × 12), 414 stereo audio rows and 170 text rows. Throughput counts all 5,912 rows and excludes encoding, data loading and checkpoint I/O. The default 17-row layout is for smoke tests. Use one sample per device for MFU. The formula counts a separate timestep table per sample, while a larger batch shares that table.
