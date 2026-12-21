@@ -12,6 +12,7 @@ function of the parameters and the learning rate; one that needs parameter group
 weights and AdamW on the rest) builds them inside that function.
 """
 
+from functools import partial
 from typing import Callable, Dict, Iterable
 
 import torch
@@ -21,6 +22,7 @@ DEFAULT_OPTIMIZER = "adamw"
 
 OPTIMIZERS: Dict[str, Callable[..., torch.optim.Optimizer]] = {
     DEFAULT_OPTIMIZER: torch.optim.AdamW,
+    "adamw_no_foreach": partial(torch.optim.AdamW, foreach=False),
 }
 
 
