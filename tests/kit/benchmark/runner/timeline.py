@@ -209,8 +209,8 @@ def profile(device: str, run_steps: Callable[[], None]) -> Optional[Dict[str, An
         path = os.path.join(directory, "trace.json")
         options = {"activities": activities}
         if device == "npu":
-            # The default NPU profiler writes raw data under cwd/export_only_prof_dir. Select our per-rank directory
-            # through its public handler; analysis is done once by the explicit Chrome export after stop.
+            # Explicitly select the raw profiler output directory; retain or clean it up
+            # together with the exported trace.
             options["on_trace_ready"] = profiler_api.tensorboard_trace_handler(directory, analyse_flag=False)
         # Ascend parses raw data when the profiler context exits; export afterwards on both devices.
         with profiler_api.profile(**options) as profiler:
