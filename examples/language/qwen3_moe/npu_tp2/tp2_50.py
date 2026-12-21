@@ -325,7 +325,7 @@ def main():
     check_single_step(args.proof, mode)
     import torch
     import torch.distributed as dist
-    from checkpoint_tp2 import export_model  # validate the staged export dependency before any training
+    from checkpoint_tp2 import export_model
 
     from colossalai.utils.distributed import destroy_worker_process_group
 

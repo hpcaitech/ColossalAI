@@ -271,9 +271,7 @@ def _address_ir_fixture(base="wide", tail="bounded"):
         prefix += "%slot = arith.select %condition, %zero, %seven : i32\n"
     else:
         prefix += "%slot = tt.load %Indices : !tt.ptr<i32>\n"
-    return (
-        prefix
-        + """
+    return prefix + """
       %slots_base = tt.addptr %Slots, %base : !tt.ptr<bf16>, i64
       %indices_base = tt.addptr %Indices, %base : !tt.ptr<i64>, i64
       %weights_base = tt.addptr %Weights, %base : !tt.ptr<bf16>, i64
@@ -281,7 +279,6 @@ def _address_ir_fixture(base="wide", tail="bounded"):
       %output_base = tt.addptr %Output, %base : !tt.ptr<bf16>, i64
     }
     """
-    )
 
 
 def test_ir_audit_accepts_wide_bases_and_bounded_slot_offsets():
