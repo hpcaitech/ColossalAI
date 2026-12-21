@@ -24,7 +24,7 @@ def moe_backend(accelerator):
 def init_device(accelerator, rank, world):
     """Bind a DP rank within one or two visible devices; DP1 uses logical device 0."""
     if accelerator == "npu":
-        import torch_npu  # noqa: F401 -- registers torch.npu
+        import torch_npu
 
     from colossalai.accelerator import set_accelerator
 

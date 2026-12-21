@@ -462,7 +462,7 @@ def _run_native_qwen3_moe_multi_impl(rank, world_size, port):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Gemini requires CUDA")
 def test_composite_param_op_native_qwen3_moe_multi_impl():
     pytest.importorskip("transformers")
-    from transformers.models import qwen3_moe  # noqa: F401
+    from transformers.models import qwen3_moe
 
     world_size = 2 if torch.cuda.device_count() >= 2 else 1
     spawn(_run_native_qwen3_moe_multi_impl, world_size)

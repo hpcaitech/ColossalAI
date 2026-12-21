@@ -26,8 +26,7 @@ class CpuTracebackTests(unittest.TestCase):
         return result, [path.read_text() for path in logs.glob("*.log")]
 
     def test_spawned_worker_has_its_own_stack_log(self):
-        result, logs = self.run_script(
-            """
+        result, logs = self.run_script("""
             import multiprocessing as mp
             import time
 
@@ -39,8 +38,7 @@ class CpuTracebackTests(unittest.TestCase):
                 worker.start()
                 worker.join()
                 raise SystemExit(worker.exitcode)
-            """
-        )
+            """)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(any("wait_in_worker" in log for log in logs), logs)
         self.assertTrue(any("join" in log for log in logs), logs)
