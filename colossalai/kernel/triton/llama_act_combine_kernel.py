@@ -131,7 +131,7 @@ if HAS_TRITON:
             assert x_gate1.shape == x_gate2.shape == x_up.shape
 
             # add ctx for backward
-            if x_gate.requires_grad:
+            if x_gate.requires_grad or x_up.requires_grad:
                 ctx.save_for_backward(x_gate1, x_gate2, x_up)
 
             # allocate output
@@ -161,7 +161,7 @@ if HAS_TRITON:
             M, N, BLOCK_SIZE, num_warps = ctx.M, ctx.N, ctx.BLOCK_SIZE, ctx.num_warps
 
             # init grad
-            y_grad = grad_outputs[0]
+            y_grad = grad_outputs[0].contiguous()
             x_gate1_grad, x_gate2_grad, x_up_grad = (
                 torch.empty_like(x_gate1),
                 torch.empty_like(x_gate2),
