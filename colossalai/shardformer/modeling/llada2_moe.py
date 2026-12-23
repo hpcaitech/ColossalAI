@@ -1,9 +1,85 @@
-"""HF5 checkpoint metadata for the official LLaDA2.1/2.2 MoE models."""
+"""HF5 checkpoint metadata and optional expert parallelism for LLaDA2.1/2.2."""
 
 import sys
 from functools import lru_cache
 
-__all__ = ["get_llada2_model_class"]
+import torch
+import torch.distributed as dist
+from torch import nn
+
+__all__ = ["get_llada2_model_class", "convert_llada2_moe"]
+
+
+class _LLaDA2SparseBlock(nn.Module):
+    """Keep the native group/block router and always-on experts on each rank."""
+
+    def __init__(self, block, ep_group, grouped_mm):
+        # The default HF adapter does not need the expert backends.
+        from colossalai.moe import EPMoELayer, GroupedMMExperts, NCCLAllToAllDispatcher, ReferenceExperts
+
+        super().__init__()
+        self.gate = block.gate
+        self.shared_experts = getattr(block, "shared_experts", None)
+        first = block.experts[0]
+        weight = first.gate_proj.weight
+        num_experts = len(block.experts)
+        backend = GroupedMMExperts if grouped_mm else ReferenceExperts
+        # Preserve the two independent BF16 rounding points in the official backward:
+        # separate gate/up projections and a reduction across the token's top-k slots.
+        self.experts = EPMoELayer(
+            num_experts,
+            first.hidden_size,
+            first.intermediate_size,
+            ep_group=ep_group,
+            dispatcher=NCCLAllToAllDispatcher(num_experts, ep_group, reduce_grad_by_slot=True),
+            act_fn=first.act_fn,
+            experts=backend(split_gate_up=True),
+            device=weight.device,
+            dtype=weight.dtype,
+        )
+        # Copy only local experts. Do not allocate an unsharded fused weight on every rank.
+        with torch.no_grad():
+            for local, index in enumerate(self.experts.local_expert_range):
+                expert = block.experts[index]
+                gate, up = self.experts.gate_up_proj[local].chunk(2)
+                gate.copy_(expert.gate_proj.weight)
+                up.copy_(expert.up_proj.weight)
+                self.experts.down_proj[local].copy_(expert.down_proj.weight)
+        self.experts.requires_grad_(weight.requires_grad)
+        self.train(block.training)
+
+    def forward(self, hidden_states):
+        """Return the combined output and the native router diagnostics."""
+        indices, weights, logits = self.gate(hidden_states)
+        output = self.experts(hidden_states, indices, weights)
+        if self.shared_experts is not None:
+            output = output + self.shared_experts(hidden_states)
+        shape = (*hidden_states.shape[:-1], -1)
+        return output, (logits.view(shape), indices.view(shape))
+
+
+def convert_llada2_moe(model, *, ep_group=None, grouped_mm=True):
+    """Convert materialized LLaDA2.1/2.2 routed experts in place before optimizer creation.
+
+    Load the HF checkpoint first. The converted model stores fused expert parameters
+    in ColossalAI format. Pass an explicit EP group in a multi-rank job and average
+    replicated gradients separately. Use grouped_mm=False for the CPU/FP32 oracle.
+    """
+    if dist.is_initialized() and dist.get_world_size() > 1 and ep_group is None:
+        raise ValueError("Pass an explicit ep_group to avoid sharding across unrelated ranks")
+    blocks = [layer for layer in model.model.layers if type(layer.mlp).__name__ == "LLaDA2MoeSparseMoeBlock"]
+    if not blocks:
+        raise ValueError("Expected unconverted LLaDA2 sparse blocks")
+    # Validate all layers before replacing any of them.
+    for layer in blocks:
+        experts = layer.mlp.experts
+        if any(p.is_meta for p in experts.parameters()):
+            raise ValueError("Load LLaDA2 expert weights before conversion")
+        if len({p.requires_grad for p in experts.parameters()}) != 1:
+            raise ValueError("Cannot fuse partially frozen LLaDA2 experts")
+    for layer in blocks:
+        layer.mlp = _LLaDA2SparseBlock(layer.mlp, ep_group, grouped_mm)
+    return model
 
 
 @lru_cache(maxsize=None)

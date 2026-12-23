@@ -90,7 +90,7 @@ versions pending regression testing.
   weights. Accept the HF5 tie_weights signature; LLaDA's tied output directly
   uses its input embedding, so no extra state_dict alias is introduced.
 - LLaDA2.1/2.2: declare the HF5 target-to-source tied-weight mapping instead
-  of the old list. Keep the official MoE, routing and same-position label loss.
+  of the old list. The default path keeps the official MoE, routing and same-position label loss.
 - Ouro: construct compatible RotaryEmbedding / Model / LM subclasses;
   provide the standard full-head RoPE initialization protocol; build the HF5
   causal mask before passing it to the official forward's existing mask-map
@@ -147,6 +147,47 @@ AutoModel alone still selects the original remote class, not this adapter.
 Use save_pretrained/state_dict, not whole-model Python pickling.
 The initial 2D1 validation used tiny sharded safetensors roundtrips to test
 construction/loading and parameter keys. See the Ouro 2D4 section below for original-weight checks.
+
+### Optional LLaDA2 routed experts
+
+For the pinned LLaDA2.1-mini and LLaDA2.2-mini models, load the official
+weights and apply the native policy first. Then convert **before** creating
+the optimizer. Packing per-expert projections creates new parameters.
+
+```python
+import torch
+
+from colossalai.shardformer import ShardConfig, ShardFormer
+from colossalai.shardformer.modeling.llada2_moe import convert_llada2_moe
+
+model, _ = ShardFormer(ShardConfig(enable_tensor_parallelism=False)).optimize(model)
+convert_llada2_moe(model, ep_group=expert_group)
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+```
+
+This step is separate from the policy. Leave ShardConfig's EP setting
+disabled and pass the expert process group directly to the converter. The caller
+must synchronize replicated gradients separately, including those of the
+router and always-on shared experts. The shared `EPMoELayer` handles routed
+experts only. It keeps 2.1 group selection and 2.2 block selection in the
+original routers, with FP32 weighted combination. Use `grouped_mm=False`
+for CPU or FP32 reference checks. The default uses grouped matrix multiplies
+for BF16 GPU execution.
+
+The converter enables two options to match LLaDA2 training in BF16.
+`reduce_grad_by_slot` sums each token's expert gradients across its top-k
+slots, which requires a temporary gradient of shape [tokens, top_k, hidden].
+`split_gate_up` evaluates the packed gate and up weights in separate matrix
+multiplications so their input gradients round independently. This adds
+one grouped matrix multiplication per block. Both options default to off
+for other users of the shared MoE layer. For comparisons, keep each rank's
+batch shape identical on the reference and converted paths. Expert weight
+gradients may still differ when combining rows from different ranks.
+
+Converted state dictionaries use fused `gate_up_proj` and `down_proj` tensors.
+Reload into a converted model with matching sharding. The HF roundtrip
+instructions above apply to the original layout. This explicit conversion
+does not enable automatic optimizer remapping or HF export.
 
 ### Support boundaries and evidence
 
