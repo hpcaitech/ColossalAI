@@ -39,9 +39,9 @@ def model_pair(key):
     return ref, candidate
 
 
-def native_layout(model, gradients=False):
+def native_layout(model, gradients=False, packed_type=EPMoELayer):
     """Expose fused local experts under their original global HF names."""
-    layers = {name: m for name, m in model.named_modules() if isinstance(m, EPMoELayer)}
+    layers = {name: m for name, m in model.named_modules() if isinstance(m, packed_type)}
     for name, param in model.named_parameters():
         tensor = param.grad if gradients else param.detach()
         assert tensor is not None, name
@@ -49,7 +49,9 @@ def native_layout(model, gradients=False):
         if prefix not in layers:
             yield name, tensor
             continue
-        for local, index in enumerate(layers[prefix].local_expert_range):
+        layer = layers[prefix]
+        indices = layer.local_expert_range if isinstance(layer, EPMoELayer) else range(len(layer))
+        for local, index in enumerate(indices):
             if field == "gate_up_proj":
                 gate, up = tensor[local].chunk(2)
                 yield f"{prefix}.{index}.gate_proj.weight", gate
@@ -57,6 +59,71 @@ def native_layout(model, gradients=False):
             else:
                 assert field == "down_proj"
                 yield f"{prefix}.{index}.down_proj.weight", tensor[local]
+
+
+@pytest.mark.parametrize("key", ["llada21", "llada22"])
+def test_llada2_numerics_entry(key):
+    """The packed reference must preserve the untouched HF model's logits and every gradient."""
+    from tests.kit.model_zoo import model_zoo
+    from tests.kit.model_zoo.transformers.llada2 import _OfficialExperts
+
+    official, _ = model_pair(key)
+    factory, data, transform, criterion, attribute = model_zoo[f"transformers_{key}_moe"]
+    spec = attribute.numerics
+    candidate = factory()
+    assert isinstance(candidate.model.layers[1].mlp.experts, EPMoELayer)
+    reference = spec.reference_fn()
+    reference.load_state_dict(candidate.state_dict(), strict=True)
+    state = dict(native_layout(candidate))
+    buffers = dict(candidate.named_buffers())
+    state.update({k: v for k, v in candidate.state_dict().items() if k in buffers})
+    official.load_state_dict(state, strict=True)
+    batch = data()
+    assert batch["labels"][:, 8:].eq(-100).all()
+    expected = official(**batch)
+    actual = reference(**batch)
+    torch.testing.assert_close(transform(actual), transform(expected), rtol=0, atol=0)
+    loss = criterion(transform(actual))
+    torch.testing.assert_close(spec.token_loss.loss(actual, batch) / spec.token_loss.count(batch), loss)
+    expected.loss.backward()
+    loss.backward()
+    gradients = dict(native_layout(reference, gradients=True, packed_type=_OfficialExperts))
+    torch.testing.assert_close(gradients, dict(native_layout(official, gradients=True)), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("key", ["llada21", "llada22"])
+def test_llada2_replicated_hf_reload(key, tmp_path):
+    """HF must restore the replicated layout and values without affecting native configs."""
+    _, model = model_pair(key)
+    config = model.config
+    convert_llada2_moe(model, local_only=True, grouped_mm=False)
+    assert not hasattr(config, "colossalai_local_experts")
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    inputs, labels = batch_for(177)
+    masked_token_cross_entropy(model(**inputs).logits[:, : labels.size(1)], labels).backward()
+    optimizer.step()
+    model.save_pretrained(tmp_path)
+    # HF chooses an attention backend again on reload. Match the eager tiny fixture.
+    loaded = type(model).from_pretrained(tmp_path, local_files_only=True, attn_implementation="eager").train()
+    assert isinstance(loaded.model.layers[1].mlp.experts, EPMoELayer)
+    torch.testing.assert_close(loaded.state_dict(), model.state_dict(), rtol=0, atol=0)
+    with torch.no_grad():
+        torch.testing.assert_close(loaded(**inputs).logits, model(**inputs).logits, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("key", ["llada21", "llada22"])
+def test_llada2_grouped_autocast(key):
+    """An FP32 residual stream still needs three BF16 GEMMs under AMP."""
+    if not hasattr(torch, "_grouped_mm"):
+        pytest.skip("requires torch._grouped_mm")
+    _, model = model_pair(key)
+    convert_llada2_moe(model, local_only=True)
+    inputs, _ = batch_for(177)
+    with patch.object(torch, "_grouped_mm", wraps=torch._grouped_mm) as mm, torch.autocast("cpu", dtype=torch.bfloat16):
+        model(**inputs)
+    assert mm.call_count == 3
+    for call in mm.call_args_list:
+        assert call.args[0].dtype == call.args[1].dtype == torch.bfloat16
 
 
 def batch_for(seed):

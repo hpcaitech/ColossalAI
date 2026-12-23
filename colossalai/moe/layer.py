@@ -56,7 +56,8 @@ class EPMoELayer(nn.Module):
         num_experts: total number of routed experts.
         hidden_size: model hidden size.
         intermediate_size: hidden size of each expert MLP.
-        ep_group: expert parallel group; ``None`` means the default group.
+        ep_group: expert parallel group; ``None`` means the default group unless
+            the dispatcher explicitly requests local-only experts for data parallelism.
         act_fn: activation on the gate projection (SwiGLU: ``act_fn(gate) * up``).
         dispatcher: defaults to :class:`~colossalai.moe.dispatcher.NCCLAllToAllDispatcher`.
         experts: defaults to :class:`~colossalai.moe.experts.GroupedMMExperts`.
@@ -98,11 +99,15 @@ class EPMoELayer(nn.Module):
         ):
             raise ValueError("An explicit hf_eager combine_mode requires a dispatcher with combine_mode='hf_eager'")
         self.backend = backend
-        if ep_group is None and dist.is_initialized():
+        local_only = getattr(dispatcher, "local_only", False)
+        if local_only and ep_group is not None:
+            raise ValueError("local_only dispatch cannot use an expert parallel group")
+        distributed = dist.is_initialized() and not local_only
+        if ep_group is None and distributed:
             ep_group = dist.group.WORLD
         self.ep_group = ep_group
-        self.ep_size = dist.get_world_size(ep_group) if dist.is_initialized() else 1
-        self.ep_rank = dist.get_rank(ep_group) if dist.is_initialized() else 0
+        self.ep_size = dist.get_world_size(ep_group) if distributed else 1
+        self.ep_rank = dist.get_rank(ep_group) if distributed else 0
         self.tp_group = tp_group
         self.tp_size = dist.get_world_size(tp_group) if tp_group is not None else 1
         if self.tp_size > 1 and (self.tp_size != 2 or self.ep_size != 1):
@@ -145,9 +150,10 @@ class EPMoELayer(nn.Module):
             param = getattr(self, name)
             if self.tp_size > 1:
                 shard_expert_parameter(param, self.tp_group, fused=(name == "gate_up_proj"))
-            set_moe_tensor_ep_group(param, ep_group)
-            set_moe_tensor_ep_fused(param)
-            set_expert_grad_scale(param, self.expert_grad_scale)
+            if not local_only:
+                set_moe_tensor_ep_group(param, ep_group)
+                set_moe_tensor_ep_fused(param)
+                set_expert_grad_scale(param, self.expert_grad_scale)
         self.register_load_state_dict_pre_hook(self._slice_full_experts)
 
     @property

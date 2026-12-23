@@ -78,6 +78,7 @@ class NCCLAllToAllDispatcher:
         self.reduce_grad_by_slot = reduce_grad_by_slot
         if local_only and ep_group is not None:
             raise ValueError("local_only dispatch cannot use an expert parallel group")
+        self.local_only = local_only
         self.ep_group = ep_group
         self.ep_size = dist.get_world_size(ep_group) if dist.is_initialized() and not local_only else 1
         if num_experts % self.ep_size != 0:

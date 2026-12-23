@@ -1,6 +1,7 @@
 """HF5 checkpoint metadata and optional expert parallelism for LLaDA2.1/2.2."""
 
 import sys
+from copy import copy
 from functools import lru_cache
 
 import torch
@@ -13,7 +14,7 @@ __all__ = ["get_llada2_model_class", "convert_llada2_moe"]
 class _LLaDA2SparseBlock(nn.Module):
     """Keep the native group/block router and always-on experts on each rank."""
 
-    def __init__(self, block, ep_group, grouped_mm):
+    def __init__(self, block, ep_group, grouped_mm, local_only=False):
         # The default HF adapter does not need the expert backends.
         from colossalai.moe import EPMoELayer, GroupedMMExperts, NCCLAllToAllDispatcher, ReferenceExperts
 
@@ -31,7 +32,7 @@ class _LLaDA2SparseBlock(nn.Module):
             first.hidden_size,
             first.intermediate_size,
             ep_group=ep_group,
-            dispatcher=NCCLAllToAllDispatcher(num_experts, ep_group, reduce_grad_by_slot=True),
+            dispatcher=NCCLAllToAllDispatcher(num_experts, ep_group, local_only=local_only, reduce_grad_by_slot=True),
             act_fn=first.act_fn,
             experts=backend(split_gate_up=True),
             device=weight.device,
@@ -58,28 +59,39 @@ class _LLaDA2SparseBlock(nn.Module):
         return output, (logits.view(shape), indices.view(shape))
 
 
-def convert_llada2_moe(model, *, ep_group=None, grouped_mm=True):
+def convert_llada2_moe(model, *, ep_group=None, grouped_mm=True, local_only=False):
     """Convert materialized LLaDA2.1/2.2 routed experts in place before optimizer creation.
 
     Load the HF checkpoint first. The converted model stores fused expert parameters
-    in ColossalAI format. Pass an explicit EP group in a multi-rank job and average
-    replicated gradients separately. Use grouped_mm=False for the CPU/FP32 oracle.
+    in ColossalAI format. For expert parallelism pass an explicit EP group and
+    average replicated gradients separately. For pure data parallelism select
+    local_only=True to keep all experts on each rank as ordinary DP parameters.
+    Reload these replicated checkpoints with the same HF5 adapter class.
+    Use grouped_mm=False for the CPU/FP32 oracle.
     """
-    if dist.is_initialized() and dist.get_world_size() > 1 and ep_group is None:
+    if not local_only and dist.is_initialized() and dist.get_world_size() > 1 and ep_group is None:
         raise ValueError("Pass an explicit ep_group to avoid sharding across unrelated ranks")
+    _replace_experts(model, ep_group, grouped_mm, local_only)
+    if local_only:
+        # The caller may reuse the original config to construct a native HF reference.
+        model.config = copy(model.config)
+        model.config.colossalai_local_experts = "grouped_mm" if grouped_mm else "reference"
+    return model
+
+
+def _replace_experts(model, ep_group, grouped_mm, local_only, *, loading=False):
     blocks = [layer for layer in model.model.layers if type(layer.mlp).__name__ == "LLaDA2MoeSparseMoeBlock"]
     if not blocks:
         raise ValueError("Expected unconverted LLaDA2 sparse blocks")
     # Validate all layers before replacing any of them.
     for layer in blocks:
         experts = layer.mlp.experts
-        if any(p.is_meta for p in experts.parameters()):
+        if not loading and any(p.is_meta for p in experts.parameters()):
             raise ValueError("Load LLaDA2 expert weights before conversion")
         if len({p.requires_grad for p in experts.parameters()}) != 1:
             raise ValueError("Cannot fuse partially frozen LLaDA2 experts")
     for layer in blocks:
-        layer.mlp = _LLaDA2SparseBlock(layer.mlp, ep_group, grouped_mm)
-    return model
+        layer.mlp = _LLaDA2SparseBlock(layer.mlp, ep_group, grouped_mm, local_only)
 
 
 @lru_cache(maxsize=None)
@@ -103,6 +115,13 @@ def get_llada2_model_class(original_class):
             if __version__ != "5.17.0":
                 raise NotImplementedError("LLaDA2 compatibility is validated on transformers==5.17.0")
             super().__init__(config)
+            # from_pretrained constructs on meta first. Match the saved parameter
+            # layout before HF matches names and materializes checkpoint tensors.
+            backend = getattr(config, "colossalai_local_experts", None)
+            if backend is not None:
+                if backend not in ("grouped_mm", "reference"):
+                    raise ValueError(f"Unknown LLaDA2 local expert backend: {backend!r}")
+                _replace_experts(self, None, backend == "grouped_mm", local_only=True, loading=True)
 
     LLaDA2MoeModelLM.__qualname__ = "LLaDA2MoeModelLM"
     return LLaDA2MoeModelLM

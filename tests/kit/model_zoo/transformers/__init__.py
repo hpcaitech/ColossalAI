@@ -10,6 +10,7 @@ from .falcon import *
 from .gemma4 import *
 from .gpt import *
 from .gptj import *
+from .llada2 import *
 from .llama import *
 from .mistral import *
 from .mixtral import *

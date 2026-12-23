@@ -3,12 +3,13 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from colossalai.moe import EPMoELayer, ReferenceExperts
+from colossalai.moe import EPMoELayer, NCCLAllToAllDispatcher, ReferenceExperts
 from colossalai.tensor.moe_tensor.api import (
     ExpertGradScale,
     get_ep_group,
     get_ep_size,
     get_expert_grad_scale,
+    is_moe_tensor,
     is_moe_tensor_ep_fused,
 )
 from colossalai.testing import rerun_if_address_is_in_use, spawn
@@ -62,6 +63,26 @@ def test_ep_moe_layer_marks_experts_ep_fused():
     """``MoECheckpointIO`` gathers the experts of all EP ranks only for parameters marked ``ep_fused``."""
     layer = _ep_layer(None)
     assert all(is_moe_tensor_ep_fused(param) for param in layer.parameters())
+
+
+def _run_replicated_experts(rank, world_size, port):
+    ep_group = _init_gloo(rank, world_size, port)
+    try:
+        dispatcher = NCCLAllToAllDispatcher(NUM_EXPERTS, local_only=True)
+        layer = EPMoELayer(NUM_EXPERTS, HIDDEN, INTERMEDIATE, dispatcher=dispatcher, device="cpu")
+        assert layer.ep_group is None
+        assert layer.ep_size == dispatcher.ep_size == 1
+        assert layer.local_expert_range == range(NUM_EXPERTS)
+        assert all(not is_moe_tensor(p) and not is_moe_tensor_ep_fused(p) for p in layer.parameters())
+        with pytest.raises(ValueError, match="local_only"):
+            EPMoELayer(NUM_EXPERTS, HIDDEN, INTERMEDIATE, ep_group=ep_group, dispatcher=dispatcher)
+    finally:
+        destroy_worker_process_group()
+
+
+@rerun_if_address_is_in_use()
+def test_replicated_experts_in_data_parallel_group():
+    spawn(_run_replicated_experts, 2)
 
 
 def _run_load_full_experts(rank, world_size, port):
