@@ -9,9 +9,9 @@ from torch import nn
 from transformers import __version__
 
 from colossalai.nn.diffusion import prepare_block_diffusion_inputs, sample_masked_tokens
-from colossalai.shardformer.modeling.llada2_moe import convert_llada2_moe
+from colossalai.shardformer.modeling.llada2_moe import convert_llada2_moe, get_llada2_model_class
 from tests.kit.numerics import NumericsSpec, Routers, TokenLoss
-from tests.kit.remote_models import build_remote_model, tiny_config
+from tests.kit.remote_models import build_remote_model, load_remote_classes, tiny_config
 
 from ..registry import ModelAttribute, model_zoo
 
@@ -50,12 +50,13 @@ def _model(key, reference=False):
     config = tiny_config(key)
     if key == "llada22":
         config.expert_capacity = 3  # keep block filtering active before token top-2
-    model = build_remote_model(key, adapted=not reference, config=config)
     if reference:
+        model = build_remote_model(key, adapted=False, config=config)
         block = model.model.layers[1].mlp
         block.experts = _OfficialExperts(block.experts)
         return model
-    return convert_llada2_moe(model, local_only=True)
+    _, _, original = load_remote_classes(key)
+    return convert_llada2_moe(get_llada2_model_class(original)(config), local_only=True)
 
 
 def _batch():

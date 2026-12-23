@@ -184,18 +184,32 @@ for other users of the shared MoE layer. For comparisons, keep each rank's
 batch shape identical on the reference and converted paths. Expert weight
 gradients may still differ when combining rows from different ranks.
 
+For data parallel training call `convert_llada2_moe(model, local_only=True)`.
+Each rank keeps all experts, including when the default process group already
+exists. This is also the mode used by the two tiny model zoo entries.
+It supports random initialization inside `LazyInitContext`. For pretrained
+models, load the original weights before conversion. Do not apply conversion
+again to a packed checkpoint.
+
 Converted state dictionaries use fused `gate_up_proj` and `down_proj` tensors.
-Reload into a converted model with matching sharding. The HF roundtrip
-instructions above apply to the original layout. This explicit conversion
-does not enable automatic optimizer remapping or HF export.
+The replicated mode records the layout in the config. Reload it through the
+same HF5 adapter class with eager attention. For EP, use a converted model
+with matching sharding. To export one projection per expert, call
+`export_llada2_moe(model, output_directory)` from
+`colossalai.shardformer.modeling.llada2_moe` on an unwrapped model. If the
+model is sharded, supply a gathered `state_dict` on the writer rank. Export
+does no distributed gathering and includes no optimizer state. Reload the
+export with the pinned adapter as above. It constructs native expert lists.
+For the untied tiny models the tests also load the exported sharded checkpoint
+using the original remote model class directly.
 
 ### Support boundaries and evidence
 
 The policies admit the native path with enable_tensor_parallelism=False and
 all optional optimizations disabled. They intentionally perform no kernel
 replacement. TP/PP/SP/EP, flash/JIT/fused/fp8 paths and extra_kwargs remain
-rejected before policy mutation. LLaDA/LLaDA2 still reject gradient checkpointing.
-Ouro accepts HF non-reentrant per-layer checkpointing; ShardFormer checkpoint
+rejected before policy mutation. LLaDA-8B still rejects gradient checkpointing.
+LLaDA2 and Ouro support HF non-reentrant per-layer checkpointing. ShardFormer checkpoint
 configuration, reentrant checkpointing, partial-layer selection and activation
 offload remain unsupported. Data parallelism is supplied by Booster plugins,
 not by these native policies.
@@ -210,8 +224,18 @@ is covered separately by 2D4; this does not extend LLaDA/LLaDA2 acceptance.
 
 tests/kit/remote_models.py provides lazy, offline tiny factories for all five
 snapshots without importing the unrelated full model zoo. Ouro now has two
-model_zoo entries and dedicated Booster tests. LLaDA/LLaDA2 remain outside the
-broad distributed matrix; the two LLaDA2 versions remain separate fixtures.
+model_zoo entries and dedicated Booster tests. LLaDA2 entries
+`transformers_llada21_moe` and `transformers_llada22_moe` use separate pinned
+fixtures, a two-layer block diffusion batch and the shared expert layer.
+The reference executes the official per-expert MLPs with packed weight views.
+Under autocast it widens the output to the input dtype before the official
+indexed assignment. FP32 tests compare all reference gradients against the
+unchanged model. Run the checks for each entry, for example
+
+```bash
+python -m tests.kit.numerics.acceptance --entry transformers_llada21_moe \
+    --configs ddp_bf16,zero1_bf16,zero2_bf16,gemini_bf16,fsdp_bf16 --steps 3
+```
 
 tests/test_shardformer/test_model/test_shard_remote_models.py checks actual
 ShardFormer auto/explicit policy entry, output/loss, every available parameter

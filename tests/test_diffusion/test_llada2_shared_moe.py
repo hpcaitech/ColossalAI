@@ -13,9 +13,9 @@ from colossalai.moe import EPMoELayer
 from colossalai.nn.diffusion import prepare_block_diffusion_inputs, sample_masked_tokens
 from colossalai.nn.loss.diffusion import masked_token_cross_entropy
 from colossalai.shardformer import ShardConfig, ShardFormer
-from colossalai.shardformer.modeling.llada2_moe import convert_llada2_moe
+from colossalai.shardformer.modeling.llada2_moe import convert_llada2_moe, export_llada2_moe
 from tests.kit.numerics import Trace, assert_aligned
-from tests.kit.remote_models import build_remote_model, tiny_config
+from tests.kit.remote_models import build_remote_model, load_remote_classes, tiny_config
 
 pytestmark = pytest.mark.skipif(transformers.__version__ != "5.17.0", reason="Pinned HF5 compatibility")
 
@@ -109,6 +109,32 @@ def test_llada2_replicated_hf_reload(key, tmp_path):
     torch.testing.assert_close(loaded.state_dict(), model.state_dict(), rtol=0, atol=0)
     with torch.no_grad():
         torch.testing.assert_close(loaded(**inputs).logits, model(**inputs).logits, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("key", ["llada21", "llada22"])
+def test_llada2_hf_export(key, tmp_path):
+    """Unpack a trained checkpoint, including the router buffer, and reject single-rank slices."""
+    _, model = model_pair(key)
+    convert_llada2_moe(model, local_only=True)
+    inputs, labels = batch_for(177)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    masked_token_cross_entropy(model(**inputs).logits[:, : labels.size(1)], labels).backward()
+    optimizer.step()
+    partial = model.state_dict()
+    name = "model.layers.1.mlp.experts.gate_up_proj"
+    partial[name] = partial[name][:2]
+    with pytest.raises(ValueError, match="Gather all shards"):
+        export_llada2_moe(model, tmp_path, state_dict=partial)
+    export_llada2_moe(model, tmp_path, max_shard_size="100KB")
+    _, _, original_class = load_remote_classes(key)
+    native = original_class.from_pretrained(tmp_path, local_files_only=True, attn_implementation="eager").train()
+    assert isinstance(native.model.layers[1].mlp.experts, torch.nn.ModuleList)
+    assert not hasattr(native.config, "colossalai_local_experts")
+    assert model.config.colossalai_local_experts == "grouped_mm"
+    torch.testing.assert_close(dict(native.named_parameters()), dict(native_layout(model)), rtol=0, atol=0)
+    torch.testing.assert_close(native.model.layers[1].mlp.gate.expert_bias, model.model.layers[1].mlp.gate.expert_bias)
+    with torch.no_grad():
+        torch.testing.assert_close(native(**inputs).logits, model(**inputs).logits, atol=3e-6, rtol=3e-5)
 
 
 @pytest.mark.parametrize("key", ["llada21", "llada22"])

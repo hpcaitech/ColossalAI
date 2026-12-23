@@ -8,7 +8,9 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-__all__ = ["get_llada2_model_class", "convert_llada2_moe"]
+from colossalai.lazy import LazyTensor
+
+__all__ = ["get_llada2_model_class", "convert_llada2_moe", "export_llada2_moe"]
 
 
 class _LLaDA2SparseBlock(nn.Module):
@@ -38,14 +40,22 @@ class _LLaDA2SparseBlock(nn.Module):
             device=weight.device,
             dtype=weight.dtype,
         )
-        # Copy only local experts. Do not allocate an unsharded fused weight on every rank.
+        # Indexing a LazyTensor materializes it immediately. Record whole-tensor
+        # copies instead, only for the replicated lazy model.
         with torch.no_grad():
-            for local, index in enumerate(self.experts.local_expert_range):
-                expert = block.experts[index]
-                gate, up = self.experts.gate_up_proj[local].chunk(2)
-                gate.copy_(expert.gate_proj.weight)
-                up.copy_(expert.up_proj.weight)
-                self.experts.down_proj[local].copy_(expert.down_proj.weight)
+            if local_only and isinstance(weight, LazyTensor):
+                self.experts.gate_up_proj.copy_(
+                    torch.stack([torch.cat((e.gate_proj.weight, e.up_proj.weight)) for e in block.experts])
+                )
+                self.experts.down_proj.copy_(torch.stack([e.down_proj.weight for e in block.experts]))
+            else:
+                # Avoid allocating a full fused checkpoint on every EP rank.
+                for local, index in enumerate(self.experts.local_expert_range):
+                    expert = block.experts[index]
+                    gate, up = self.experts.gate_up_proj[local].chunk(2)
+                    gate.copy_(expert.gate_proj.weight)
+                    up.copy_(expert.up_proj.weight)
+                    self.experts.down_proj[local].copy_(expert.down_proj.weight)
         self.experts.requires_grad_(weight.requires_grad)
         self.train(block.training)
 
@@ -60,12 +70,13 @@ class _LLaDA2SparseBlock(nn.Module):
 
 
 def convert_llada2_moe(model, *, ep_group=None, grouped_mm=True, local_only=False):
-    """Convert materialized LLaDA2.1/2.2 routed experts in place before optimizer creation.
+    """Convert LLaDA2.1/2.2 routed experts in place before optimizer creation.
 
     Load the HF checkpoint first. The converted model stores fused expert parameters
     in ColossalAI format. For expert parallelism pass an explicit EP group and
     average replicated gradients separately. For pure data parallelism select
     local_only=True to keep all experts on each rank as ordinary DP parameters.
+    This also supports lazy random initialization inside LazyInitContext for local experts.
     Reload these replicated checkpoints with the same HF5 adapter class.
     Use grouped_mm=False for the CPU/FP32 oracle.
     """
@@ -86,12 +97,49 @@ def _replace_experts(model, ep_group, grouped_mm, local_only, *, loading=False):
     # Validate all layers before replacing any of them.
     for layer in blocks:
         experts = layer.mlp.experts
-        if not loading and any(p.is_meta for p in experts.parameters()):
+        if not loading and any(
+            p.is_meta and not (local_only and isinstance(p, LazyTensor)) for p in experts.parameters()
+        ):
             raise ValueError("Load LLaDA2 expert weights before conversion")
         if len({p.requires_grad for p in experts.parameters()}) != 1:
             raise ValueError("Cannot fuse partially frozen LLaDA2 experts")
     for layer in blocks:
         layer.mlp = _LLaDA2SparseBlock(layer.mlp, ep_group, grouped_mm, local_only)
+
+
+def export_llada2_moe(model, save_directory, *, state_dict=None, **kwargs):
+    """Save the original HF per-expert layout from a converted, unwrapped LLaDA2 model.
+
+    Call once on the writer rank. For sharded training, supply an already gathered
+    full state dict. This function performs no collectives and exports no optimizer state.
+    Load the result with the pinned HF5 adapter and eager attention.
+    """
+    state = dict(model.state_dict() if state_dict is None else state_dict)
+    blocks = [(name, block) for name, block in model.named_modules() if isinstance(block, _LLaDA2SparseBlock)]
+    if not blocks:
+        raise ValueError("Expected converted LLaDA2 sparse blocks")
+    for name, block in blocks:
+        prefix = f"{name}.experts"
+        fused = state.pop(f"{prefix}.gate_up_proj")
+        down = state.pop(f"{prefix}.down_proj")
+        experts = block.experts
+        n, h, i = experts.num_experts, experts.hidden_size, experts.intermediate_size
+        if fused.shape != (n, 2 * i, h) or down.shape != (n, h, i):
+            raise ValueError(f"Expected full expert weights at {prefix}. Gather all shards before exporting.")
+        for index in range(n):
+            gate, up = fused[index].chunk(2)
+            state[f"{prefix}.{index}.gate_proj.weight"] = gate
+            state[f"{prefix}.{index}.up_proj.weight"] = up
+            state[f"{prefix}.{index}.down_proj.weight"] = down[index]
+
+    config = copy(model.config)
+    if hasattr(config, "colossalai_local_experts"):
+        del config.colossalai_local_experts
+    # Validate all keys and shapes without initializing a second model's worth of weights.
+    with torch.device("meta"):
+        native = type(model)(config)
+    native.load_state_dict(state, strict=True, assign=True)
+    native.save_pretrained(save_directory, **kwargs)
 
 
 @lru_cache(maxsize=None)

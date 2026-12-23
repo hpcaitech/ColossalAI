@@ -247,6 +247,8 @@ case "${BATCH}" in
             tests/test_diffusiongemma/test_cuda_distributed.py
             tests/test_booster/test_plugin/test_gemma4_alignment.py
             tests/test_booster/test_plugin/test_ouro.py
+            tests/test_booster/test_plugin/test_llada2.py
+            tests/test_model_zoo/test_llada2_model_zoo.py
             tests/test_model_zoo/test_ouro_model_zoo.py
             tests/test_checkpoint_io/test_gemini_offload_export.py
             tests/test_booster/test_mixed_precision/test_bf16.py
