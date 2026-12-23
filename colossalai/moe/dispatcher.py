@@ -61,6 +61,8 @@ class NCCLAllToAllDispatcher:
         ep_group: expert parallel group; experts are split evenly and contiguously over its ranks.
         local_only: keep every expert on this rank, even inside a data-parallel process group. No EP collectives.
         combine_mode: ``"fp32"`` (default) or the differentiable ``"hf_eager"`` compatibility path.
+        reduce_grad_by_slot: sum input gradients over the top-k dimension as in a repeat-interleave
+            router. This uses a temporary [tokens, top_k, hidden] gradient during backward.
     """
 
     def __init__(
@@ -70,8 +72,10 @@ class NCCLAllToAllDispatcher:
         *,
         local_only: bool = False,
         combine_mode: str = "fp32",
+        reduce_grad_by_slot: bool = False,
     ):
         self.combine_mode = validate_combine_mode(combine_mode)
+        self.reduce_grad_by_slot = reduce_grad_by_slot
         if local_only and ep_group is not None:
             raise ValueError("local_only dispatch cannot use an expert parallel group")
         self.ep_group = ep_group
@@ -86,7 +90,13 @@ class NCCLAllToAllDispatcher:
         flat_idx = topk_idx.reshape(-1)
         # (token, slot) pairs sorted by global expert id, i.e. by destination rank then local expert
         order = torch.sort(flat_idx, stable=True)[1]
-        send = hidden_states[order // top_k]
+        if self.reduce_grad_by_slot and top_k > 1:
+            # Each (token, slot) has a unique index. ExpandBackward sums the slots instead
+            # of accumulating repeated indices directly into one low-precision token row.
+            slots = hidden_states[:, None, :].expand(-1, top_k, -1)
+            send = slots[order // top_k, order % top_k]
+        else:
+            send = hidden_states[order // top_k]
         send_counts = torch.bincount(flat_idx, minlength=self.num_experts).view(self.ep_size, self.num_local_experts)
         if self.ep_size > 1:
             recv_counts = torch.empty_like(send_counts)

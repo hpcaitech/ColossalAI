@@ -19,6 +19,24 @@ def _hf_expert_loop(slot_outputs, indices, weights):
 
 
 class TestMoECombine(unittest.TestCase):
+    def test_slot_reduction_matches_repeat_interleave_backward(self):
+        # In expert order the first token receives 256, 1, -256. Accumulating
+        # directly into BF16 may lose the 1 before the large terms cancel.
+        indices = torch.tensor([[2, 0, 1], [1, 2, 0]])
+        weights = torch.ones_like(indices, dtype=torch.float32)
+        inputs = torch.tensor([[1.0], [2.0]], dtype=torch.bfloat16, requires_grad=True)
+        ref = inputs.detach().clone().requires_grad_()
+        order = indices.flatten().argsort(stable=True)
+        expected = ref.repeat_interleave(3, dim=0)[order]
+        dispatcher = NCCLAllToAllDispatcher(3, local_only=True, reduce_grad_by_slot=True)
+        actual = dispatcher.dispatch(inputs, indices, weights).tokens
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        upstream = inputs.new_tensor([[256], [3], [1], [4], [-256], [5]])
+        actual.backward(upstream)
+        expected.backward(upstream)
+        torch.testing.assert_close(inputs.grad, ref.grad, atol=0, rtol=0)
+        torch.testing.assert_close(inputs.grad, inputs.new_tensor([[1], [12]]), atol=0, rtol=0)
+
     def test_dispatcher_hf_eager_changes_the_rounding_regression(self):
         indices = torch.tensor([[0, 2, 1]])
         weights = torch.ones(1, 3, dtype=torch.bfloat16)
