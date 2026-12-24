@@ -143,7 +143,7 @@ class MultiTimer:
             if name is not None:
                 self._timers[name].reset()
             else:
-                for timer in self._timers:
+                for timer in self._timers.values():
                     timer.reset()
 
     def is_on(self):
