@@ -657,14 +657,17 @@ def _rename(name: str, param_map) -> Optional[str]:
 
 
 def _first_step(outputs, inputs, grads, param_map) -> Dict[str, Tensor]:
-    results = {key: out.detach() for key, out in outputs.items()}
+    # Trace stores CPU snapshots. Take them before the first Adam allocation so a
+    # real FP64 reference does not retain a second model-sized gradient on device.
+    # An output may also be a view of a parameter updated by optimizer.step().
+    results = {key: out.detach().to("cpu", copy=True) for key, out in outputs.items()}
     for key, value in inputs.items():
         if isinstance(value, Tensor) and value.grad is not None:
-            results[f"grad/{key}"] = value.grad.detach().clone()
+            results[f"grad/{key}"] = value.grad.detach().to("cpu", copy=True)
     for name, grad in grads.items():
         name = _rename(name, param_map)
         if name is not None and grad is not None:
-            results[f"grad/param/{name}"] = grad.detach().clone()
+            results[f"grad/param/{name}"] = grad.detach().to("cpu", copy=True)
     return results
 
 
@@ -683,7 +686,7 @@ def _params(named, param_map) -> Dict[str, Tensor]:
     for name, p in named:
         name = _rename(name, param_map)
         if name is not None:
-            results[f"param/{name}"] = p.detach().clone()
+            results[f"param/{name}"] = p.detach().to("cpu", copy=True)
     return results
 
 

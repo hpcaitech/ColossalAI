@@ -2,6 +2,7 @@ from ._operation import all_to_all_comm
 from .attn import AttnMaskType, ColoAttention, RingAttention, get_pad_info
 from .dropout import DropoutForParallelInput, DropoutForReplicatedInput
 from .embedding import Embedding1D, PaddingEmbedding, VocabParallelEmbedding1D
+from .gated_delta_net import FusedGatedDeltaNet, fused_gated_delta_rule
 from .gated_delta_rule import chunked_gated_delta_rule, naive_gated_delta_rule
 from .linear import Linear1D_Col, Linear1D_Row, LinearWithGradAccum, PaddingLMHead, VocabParallelLMHead1D
 from .loss import cross_entropy_1d, dist_cross_entropy, dist_log_prob, dist_log_prob_1d
@@ -69,6 +70,8 @@ __all__ = [
     "naive_segment_attention",
     "segmented_attention",
     "PackedAttentionLayout",
+    "FusedGatedDeltaNet",
+    "fused_gated_delta_rule",
     "naive_gated_delta_rule",
     "chunked_gated_delta_rule",
     "TwoWayPackedMeta",

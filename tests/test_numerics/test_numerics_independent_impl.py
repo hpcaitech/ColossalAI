@@ -28,6 +28,30 @@ STEPS = 3
 NO_ACCELERATOR = get_accelerator().name == "cpu"
 
 
+def test_first_step_snapshot_owns_values_before_optimizer_update():
+    from tests.kit.numerics.capture.training import _first_step, _params
+
+    device = get_accelerator().get_current_device()
+    weight = nn.Parameter(torch.tensor([1.125], device=device, dtype=torch.float64))
+    x = torch.tensor([2.0], device=device, dtype=torch.float64, requires_grad=True)
+    (weight * x).sum().backward()
+    trace = _first_step({"out": weight.view(1)}, {"x": x}, {"w": weight.grad}, None)
+    with torch.no_grad():
+        weight.add_(1)
+        trace.update(_params([("w", weight)], None))
+        weight.zero_()
+        weight.grad.zero_()
+        x.grad.zero_()
+
+    assert all(t.device.type == "cpu" and t.dtype == torch.float64 for t in trace.values())
+    assert {k: t.item() for k, t in trace.items()} == {
+        "out": 1.125,
+        "grad/x": 1.125,
+        "grad/param/w": 2.0,
+        "param/w": 2.125,
+    }
+
+
 def _attribute(spec):
     # all the tool reads from an entry's ModelAttribute; importing tests.kit.model_zoo would need timm, torchvision and
     # torchaudio, which the CPU CI job does not install

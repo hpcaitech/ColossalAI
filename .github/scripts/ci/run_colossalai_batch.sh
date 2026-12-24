@@ -85,6 +85,9 @@ case "${BATCH}" in
             tests/test_benchmark/test_benchmark_core.py
             tests/test_benchmark/test_benchmark_search.py
             tests/test_benchmark/test_benchmark_scaling.py
+            tests/test_examples/test_qwen3_5_data.py
+            tests/test_benchmark/test_qwen3_5_benchmark.py
+            tests/test_shardformer/test_model/test_qwen3_5_fused.py
             tests/test_booster/test_plugin/test_gemini_plugin_pin_memory_cpu.py
             tests/test_lazy/test_chatglm_cpu.py
             tests/test_moe/test_ep_moe_layer_cpu.py
@@ -235,6 +238,9 @@ case "${BATCH}" in
     5|05)
         LABEL="05-booster-lora-2gpu"
         DESCRIPTION="DDP, FSDP, LowLevelZeRO, LoRA, and the numerical alignment and benchmark tools on these plugins"
+        # The full DDP sweep also instantiates optional FP32 GDN models.
+        # Triton reads its dot precision before the first kernel compilation.
+        export TRITON_F32_DEFAULT=ieee
         EXPECTED_GPUS=2
         DEFAULT_TIMEOUT_MIN=90
         NEEDS_CUDA_TOOLKIT=1
@@ -244,6 +250,8 @@ case "${BATCH}" in
             tests/test_booster/test_plugin/test_torch_ddp_plugin.py
             tests/test_booster/test_plugin/test_torch_fsdp_plugin.py
             tests/test_booster/test_plugin/test_low_level_zero_plugin.py
+            tests/test_shardformer/test_layer/test_gated_delta_net.py
+            tests/test_shardformer/test_model/test_qwen3_5_fused.py
             tests/test_booster/test_plugin/test_gemma4_training.py
             tests/test_booster/test_plugin/test_gemma4_moe_training.py
             tests/test_diffusiongemma/test_cuda_preparation.py
