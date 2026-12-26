@@ -1,0 +1,44 @@
+H20 history | selected messages and fields
+
+gbs=8064 steps_per_epoch=1508 epochs=1 save_iter=100
+Training with 8 GPUs.
+Cosmos3-Edge-dcp (warm-start, local)
+Pre-warm: dataloader 'action_droid' ready — 24 samples buffered
+Using random seed 42.
+DROIDLeRobotDataset [success]: kept 12157927 / 18127130 (67.07 %) samples
+Total tensors: 549, trainable tensors: 549, selected tensors: 294
+checkpoint requested; saving at iteration 1
+[WallClockCheckpoint] Enabled: saving at least every 240.0 minutes
+Param group (lr=0.0002, weight_decay=0.05): 289 tensors, 1,414,921,408 elements
+Param group (lr=0.001, weight_decay=0.05): 5 tensors, 8,458,240 elements
+
+Model and training configuration
+Distributed parallelism mode: fsdp
+'grad_accum_iter': 42
+ema.enabled = True
+'data_parallel_shard_degree': 8
+'data_parallel_replicate_degree': 1
+activation_checkpointing.mode = full
+'precision': 'bfloat16'
+'freeze_und': False
+'resolution': '480'
+'loss_reduction_mode': 'local_item_mean'
+keys_to_skip_loading=['net_ema.', 'action2llm', 'llm2action', 'action_modality_embed', 'action_pos_embed']
+
+Step 200 | DeviceMonitor
+                                    Avg            Max            Min
+peak_gpu_mem_gb               36.436750      36.464665      36.413458
+peak_gpu_mem_reserved_gb      41.010254      41.250000      40.935547
+
+Checkpoint events after the timing windows
+[RANK 0] Error saving checkpoint to iter_000000271: Timed out waiting 3600000ms for recv operation to complete
+[RANK 0] Checkpoint save failed in the background process: SaveDone(iteration=271, elapsed_time=3641.056882183999, succeeded=False). Training will stop at the next checkpoint milestone.
+[WallClockCheckpoint] 240.4 minutes since the last checkpoint; saving at iteration 282.
+RuntimeError: Previous checkpoint save failed. Exiting...
+
+H20 six-step check | selected messages and fields
+gbs=8064 steps_per_epoch=1508 epochs=1 save_iter=10000
+Training with 8 GPUs.
+Using random seed 42.
+'grad_accum_iter': 42
+Total tensors: 549, trainable tensors: 549, selected tensors: 294

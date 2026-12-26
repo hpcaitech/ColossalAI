@@ -1,0 +1,73 @@
+{
+  "args": {
+    "chunk_length": 32,
+    "fps": 15.0,
+    "resolution": "480",
+    "samples_per_rank": 24,
+    "grad_accum": 42,
+    "sp_size": 1,
+    "hsdp_shard_size": 8,
+    "zero_stage": 2,
+    "max_iter": 50,
+    "save_every": 1000,
+    "ema": true,
+    "num_workers": 4,
+    "worker_threads": 4,
+    "dit_sum_mean_norm": true,
+    "video_uint8": false,
+    "success_only": true,
+    "seed": 42,
+    "image_augmentation": "torchvision",
+    "activation_checkpointing": "full",
+    "reinit_action_head": true,
+    "action_head_from": null,
+    "optimizer": "hybrid-adam",
+    "vae_dtype": "bfloat16",
+    "vae_encode_batch": 8,
+    "fast_vae_encoder": true,
+    "vae_norm_kernel": true,
+    "checkpoint": "Cosmos3-Edge",
+    "keep_ranges": "keep_ranges_1_0_1.json",
+    "action_cache_configured": true,
+    "latent_cache_configured": false
+  },
+  "world_size": 8,
+  "effective_global_batch": 8064,
+  "precision": {
+    "parameters": "bfloat16",
+    "vae": "bfloat16",
+    "cast_inputs": false,
+    "cast_buffers": false,
+    "buffers": {
+      "rotary_emb.inv_freq": "torch.float32"
+    }
+  },
+  "env": {
+    "torch": "2.13.0+cpu",
+    "device": "npu",
+    "diffusers": "0.40.0",
+    "transformers": "5.17.0",
+    "torchvision": "0.28.0+cpu",
+    "av": "18.1.0",
+    "numpy": "2.5.1",
+    "pillow": "13.0.0"
+  },
+  "flops_model": {
+    "num_layers": 28,
+    "hidden_size": 2048,
+    "intermediate_size": 9216,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "mlp_matrices": 2,
+    "vocab_size": 131072
+  },
+  "loss_objective": "droid_sample_modality_mean",
+  "loss_metrics": "upstream_mean_v2",
+  "launcher": {
+    "nnodes": 2,
+    "local_world_size": 4
+  },
+  "device_name": "Ascend910B2",
+  "git_commit": null
+}

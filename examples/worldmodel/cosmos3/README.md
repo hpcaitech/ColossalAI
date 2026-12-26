@@ -231,6 +231,42 @@ python -m torch.distributed.run --nproc_per_node=1 train_sft.py \
 
 `--attn-backend auto` delegates to the `ColoAttention` registry: FA3, FA2 and SDPA on CUDA, or the NPU fusion backend on Ascend; on CPU it resolves to the `naive` reference. `--attn-backend fa2|fa3|sdpa|npu` selects one adapter strictly, `--attn-backend cuda` is a legacy alias for the CUDA `auto` path, and `--attn-backend naive` is the portable reference. `--backend` is a compatible alias. `--optimizer hybrid-adam` preserves the FP32-master recipe optimizer; `--optimizer adamw --adamw-mode plain|foreach|fused|auto` selects an explicit comparison. Fused NPU AdamW rejects unsupported devices and missing implementations instead of falling back silently.
 
+## Online training throughput
+
+We compared two Cosmos3-Edge DROID SFT runs with online VAE encoding. Each
+system used two nodes with four accelerators per node. The global batch was 8,064
+samples (24 per rank × 42 microsteps × 8 ranks).
+
+| Training system | Mean step time | Median step time | Global throughput |
+| --- | ---: | ---: | ---: |
+| NVIDIA H20, `cosmos-framework` with the Edge configuration | 1,308.6 s | 1,294.7 s | 6.16 samples/s |
+| Ascend 910B2, ColossalAI | 882.5 s | 881.1 s | 9.14 samples/s |
+
+Over steps 2–50, the 910B2 run delivered **1.48× the throughput** of the
+historical H20 run, with **32.6% shorter mean step time**. We excluded the
+first step to reduce startup effects. We used the H20 rank 0 iteration timer
+and the maximum step time across the eight NPU ranks for each update.
+Throughput is the global batch size divided by mean step time.
+
+The H20 run marked all 549 model tensors trainable and selected 294 for
+optimizer updates. The ColossalAI example freezes parameters outside
+`TRAINABLE_KEYS`, which can reduce backward work. The systems also differed
+in optimizer, sharding, sampling and checkpoint activity. The result compares
+the two complete systems. It cannot isolate a single optimization or establish
+equivalent training quality. See the
+[benchmark report and sanitized logs](benchmarks/h20_vs_910b2/README.md)
+for timing breakdowns, memory measurements, cost comparisons and limitations.
+
+On [Gongji Computing's official bare-metal price list](https://www.suanli.cn/product/metal/)
+(accessed 2026-12-26), the 8-card hourly package is ¥96.00/h for H20-96GB and
+¥33.60/h for Ascend 910B2 64GB; at the measured throughput this implies
+**76.4% lower rental cost per sample** for 910B2. Two dated whole-system
+purchase quotes — H20 ¥2.15M ([SMM, 2026-11-26](https://news.smm.cn/news/7OGCXXI2TMO3BO3T5PKGMR7UC3DJVDHJVK63LCA))
+versus 910B2 ≈¥1.20M ([SMM, 2026-09-22](https://news.smm.cn/news/104128876)) —
+imply **62.4% lower amortized purchase cost per sample** under equal effective
+hours of use. See the [benchmark report](benchmarks/h20_vs_910b2/README.md)
+for the derivations, quote conditions and caveats.
+
 ## Parallel and checkpoint contracts
 
 `--sp-size` enables Ulysses CP. Only each CP group's leader starts decoding workers, builds the VAE, and draws augmentation, caption dropout and noise. It broadcasts the complete inputs, targets, sample IDs and per-sample AR/DM boundaries. `--cp-debug-identity` hashes these before forward. Independent DP groups use distinct sample partitions; the sampler drops incomplete tails instead of padding them with duplicate examples.
