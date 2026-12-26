@@ -42,8 +42,7 @@ def _setup(**kwargs):
     return Setup(
         entry="limited",
         size="tiny",
-        config="ddp_fp32",
-        **{"seq_len": 32, "micro_batch": 1, "weights": RANDOM, **kwargs},
+        **{"config": "ddp_fp32", "seq_len": 32, "micro_batch": 1, "weights": RANDOM, **kwargs},
     )
 
 
@@ -78,6 +77,17 @@ def test_bounds_and_nothing_that_fits():
     assert batch["max"] == 13 and batch["granularity"] == 1 and batch["fixed"] == {"seq_len": 32}
     with pytest.raises(ValueError):
         search_max(_setup(), "hidden_size", Threshold("seq_len", 1))
+
+
+def test_maximum_search_rejects_incomplete_tp_group_before_probing(monkeypatch):
+    from tests.kit.benchmark.scenarios import search
+
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("an incomplete TP group must be rejected before probing")
+
+    monkeypatch.setattr(search, "probe", unexpected_probe)
+    with pytest.raises(ValueError, match="divisible by TP size 2"):
+        run_search(_setup(config="moe_tp2_zero2_bf16_offload", devices=3), "seq_len", upper=512, spec=LIMITED)
 
 
 @rerun_if_address_is_in_use()

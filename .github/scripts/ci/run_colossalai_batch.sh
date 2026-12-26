@@ -85,7 +85,18 @@ case "${BATCH}" in
             tests/test_benchmark/test_benchmark_core.py
             tests/test_benchmark/test_benchmark_search.py
             tests/test_benchmark/test_benchmark_scaling.py
+            tests/test_benchmark/test_benchmark_failure_phase.py
+            tests/test_benchmark/test_benchmark_npu_runtime_metadata.py
+            tests/test_benchmark/test_benchmark_trace_evidence.py
+            tests/test_benchmark/test_benchmark_moe.py
+            tests/test_benchmark/test_benchmark_moe_path.py
+            tests/test_benchmark/test_benchmark_moe_report.py
+            tests/test_benchmark/test_benchmark_tp_batch.py
             tests/test_booster/test_plugin/test_gemini_plugin_pin_memory_cpu.py
+            tests/test_benchmark/test_benchmark_tp_metrics.py
+            tests/test_benchmark/test_benchmark_npu_gmm_flops.py
+            tests/test_benchmark/test_benchmark_matmul_backward_flops.py
+            tests/test_benchmark/test_benchmark_global_flops.py
             tests/test_lazy/test_chatglm_cpu.py
             tests/test_moe/test_ep_moe_layer_cpu.py
             tests/test_numerics/test_numerics_acceptance.py
@@ -137,6 +148,8 @@ case "${BATCH}" in
             tests/test_zero/test_gemini/test_composite_param_op.py::test_enable_restore_hf_experts_skips_plain_module
             tests/test_zero/test_gemini/test_composite_param_op.py::test_hf_experts_implementation_round_trip_and_config_save
             tests/test_zero/test_gemini/test_placement_policy_cpu.py
+            tests/test_zero/test_low_level/test_offload_writeback_lifetime.py
+            tests/test_zero/test_low_level/test_offload_writeback_plugin_forwarding.py
         )
         ;;
     2|02)

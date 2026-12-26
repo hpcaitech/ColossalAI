@@ -14,11 +14,54 @@ formula would: a fused causal kernel skips half the score matrix, which ``FlopCo
 """
 
 import contextlib
+from math import prod
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 from unittest import mock
 
 import torch
 from torch.utils.flop_counter import FlopCounterMode, flop_registry
+
+
+class _GlobalOnlyTracker:
+    """The tracker protocol used by Torch 2.5 and 2.13, without module or autograd hooks."""
+
+    def __init__(self):
+        self.parents = {"Global"}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+    def __getattr__(self, name):
+        # Fail if another runtime needs more tracker state; never return a partial count.
+        raise RuntimeError(f"torch {torch.__version__} FlopCounterMode requires unsupported tracker attribute {name!r}")
+
+
+def _global_flop_counter(custom_mapping: Mapping[Any, Callable[..., int]]) -> FlopCounterMode:
+    """Keep Torch's dispatch/formulas and Global/operator counts, without module attribution.
+
+    ``mod_tracker`` is an internal Torch protocol. Validate it explicitly instead of falling back to hooks or
+    reduced FLOP coverage when an installed runtime does not support this adapter.
+    """
+    counter = _FlopCounter(display=False, custom_mapping=custom_mapping)
+    try:
+        tracker = counter.mod_tracker
+        if (
+            "Global" not in tracker.parents
+            or not callable(tracker.__enter__)
+            or not callable(tracker.__exit__)
+            or not callable(counter._count_flops)
+            or not callable(counter.get_total_flops)
+        ):
+            raise TypeError("missing Global tracker protocol")
+        counter.mod_tracker = _GlobalOnlyTracker()
+    except (AttributeError, TypeError) as error:
+        raise RuntimeError(
+            f"torch {torch.__version__} FlopCounterMode does not support benchmark Global FLOP counting"
+        ) from error
+    return counter
 
 
 def attended_pairs(q_len: int, kv_len: int, causal: bool, window: Optional[int] = None) -> float:
@@ -224,6 +267,83 @@ def grouped_mm_flops(a_shape, b_shape, *args, out_shape=None, **kwargs) -> int:
 BUILTIN_FORMULAS = {torch.ops.aten._grouped_mm: grouped_mm_flops} if hasattr(torch.ops.aten, "_grouped_mm") else {}
 
 
+def npu_grouped_mm_flops(
+    x_shapes, weight_shapes, *, group_type=None, group_list_type=0, split_item=0, out_shape=None, **kwargs
+) -> int:
+    """The single-tensor ND layouts used by N2's GMM forward, dInput and dWeight.
+
+    Expert groups partition M (forward/dInput) or K (dWeight), so the expert
+    count must not multiply the total routed-row count a second time. Other
+    layouts fail explicitly; their work must not be guessed into an MFU check.
+    """
+    quantization = (
+        "scale",
+        "offset",
+        "antiquant_scale",
+        "antiquant_offset",
+        "per_token_scale",
+        "activation_quant_scale",
+        "activation_quant_offset",
+        "x_dtype",
+        "weight_dtype",
+    )
+    if (
+        len(x_shapes) != 1
+        or len(weight_shapes) != 1
+        or group_list_type != 1
+        or any(kwargs.get(name) is not None for name in quantization)
+    ):
+        raise ValueError("NPU grouped matmul FLOPs require N2's single-tensor, non-quantized size-list layout")
+    left, right = x_shapes[0], weight_shapes[0]
+    if group_type == 0 and split_item == 2 and len(left) == 2 and len(right) == 3 and left[1] == right[1]:
+        output = (left[0], right[2])
+        flops = 2 * left[0] * left[1] * right[2]
+    elif group_type == 2 and split_item == 3 and len(left) == len(right) == 2 and left[1] == right[0]:
+        output = None  # Its leading expert dimension is determined by the size list's values.
+        flops = 2 * left[0] * left[1] * right[1]
+        if out_shape is not None and (
+            len(out_shape) != 1 or len(out_shape[0]) != 3 or tuple(out_shape[0][1:]) != (left[0], right[1])
+        ):
+            raise ValueError("NPU grouped matmul dWeight returned an unsupported output shape")
+    else:
+        raise ValueError("NPU grouped matmul FLOPs do not cover this grouping or tensor layout")
+    if output is not None and out_shape is not None and (len(out_shape) != 1 or tuple(out_shape[0]) != output):
+        raise ValueError("NPU grouped matmul returned an unsupported output shape")
+    return flops
+
+
+def matmul_backward_flops(grad_shape, self_shape, other_shape, mask, *, out_shape=None, **kwargs) -> int:
+    """Matrix products in an opaque ``aten.matmul_backward``, including batched linear inputs.
+
+    Each requested input gradient costs one product with the forward's M/K/N
+    dimensions. Broadcast reductions, like other elementwise work, are excluded.
+    Vector matmul is a different contract and is deliberately not guessed here.
+    """
+    if (
+        len(self_shape) < 2
+        or len(other_shape) < 2
+        or self_shape[-1] != other_shape[-2]
+        or len(mask) != 2
+        or any(not isinstance(value, bool) for value in mask)
+    ):
+        raise ValueError("matmul backward FLOPs require matrix inputs and a two-boolean gradient mask")
+    try:
+        batch = torch.broadcast_shapes(self_shape[:-2], other_shape[:-2])
+    except RuntimeError as error:
+        raise ValueError("matmul backward input batches do not broadcast") from error
+    if tuple(grad_shape) != (*batch, self_shape[-2], other_shape[-1]):
+        raise ValueError("matmul backward output gradient has an unsupported shape")
+    if out_shape is not None and (
+        len(out_shape) != 2
+        or any(
+            requested and (actual is None or tuple(actual) != tuple(expected))
+            for requested, actual, expected in zip(mask, out_shape, (self_shape, other_shape))
+        )
+    ):
+        raise ValueError("matmul backward returned an unsupported requested-gradient shape")
+    return 2 * prod(batch) * self_shape[-2] * self_shape[-1] * other_shape[-1] * sum(mask)
+
+
 def builtin_flop_formulas() -> Dict[Any, Callable[..., int]]:
     """Built-in FLOP formulas, including custom ops registered lazily when transformers MoE modules are imported."""
     formulas = dict(BUILTIN_FORMULAS)
@@ -231,14 +351,21 @@ def builtin_flop_formulas() -> Dict[Any, Callable[..., int]]:
     fallback = getattr(transformers_ops, "grouped_mm_fallback", None) if transformers_ops is not None else None
     if fallback is not None:
         formulas[fallback] = grouped_mm_flops
+    # Discover native operators without importing optional device extensions.
+    npu_grouped_mm = getattr(torch.ops.npu, "npu_grouped_matmul", None)
+    if npu_grouped_mm is not None:
+        formulas[npu_grouped_mm] = npu_grouped_mm_flops
+    # Some device implementations keep backward opaque instead of exposing mm/bmm.
+    # Let an upstream formula take precedence when a newer runtime supplies one.
+    matmul_backward = getattr(torch.ops.aten, "matmul_backward", None)
+    if matmul_backward is not None and matmul_backward not in flop_registry:
+        formulas[matmul_backward] = matmul_backward_flops
     return formulas
 
 
 def count_on_device(run_step: Callable[[], Any], flop_formulas: Mapping[Any, Callable[..., int]]) -> Tuple[int, int]:
     """The FLOPs ``run_step()`` runs on this rank, and the attention calls whose masks were not looked at."""
-    counter = _FlopCounter(
-        display=False, custom_mapping={**_KERNEL_ATTENTION, **builtin_flop_formulas(), **flop_formulas}
-    )
+    counter = _global_flop_counter({**_KERNEL_ATTENTION, **builtin_flop_formulas(), **flop_formulas})
     attention = AttentionCounter(compute=True, counter=counter)
     with counter, attention.patched():
         run_step()
