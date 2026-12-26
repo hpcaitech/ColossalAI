@@ -19,17 +19,17 @@ import torch
 from torch import Tensor
 from torch.autograd.function import once_differentiable
 
-__all__ = ["npu_hf_eager_combine"]
+__all__ = ["NPU_HF_EAGER_MAX_TOP_K", "npu_hf_eager_combine"]
 
 _DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-_MAX_TOP_K = 8
+NPU_HF_EAGER_MAX_TOP_K = 8
 
 
 def _validate_inputs(slot_outputs: Tensor, topk_idx: Tensor, weights: Tensor) -> None:
     if slot_outputs.ndim != 3 or slot_outputs.shape[-1] == 0:
         raise ValueError("slot_outputs must have shape [tokens, top-k, hidden] with hidden > 0")
-    if not 1 <= slot_outputs.shape[1] <= _MAX_TOP_K:
-        raise ValueError(f"NPU HF eager combine supports top-k in [1, {_MAX_TOP_K}]")
+    if not 1 <= slot_outputs.shape[1] <= NPU_HF_EAGER_MAX_TOP_K:
+        raise ValueError(f"NPU HF eager combine supports top-k in [1, {NPU_HF_EAGER_MAX_TOP_K}]")
     if topk_idx.shape != slot_outputs.shape[:2] or weights.shape != topk_idx.shape:
         raise ValueError("topk_idx and weights must have shape [tokens, top-k] matching slot_outputs")
     if topk_idx.dtype not in (torch.int32, torch.int64):
