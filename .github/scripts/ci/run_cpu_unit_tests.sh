@@ -57,6 +57,7 @@ TESTS=(
     tests/test_optimizer/test_torch_adam_update.py
     tests/test_pipeline/test_pipeline_utils/test_t5_pipeline_utils.py
     tests/test_pipeline/test_pipeline_utils/test_whisper_pipeline_utils.py
+    tests/test_pipeline/test_stage_manager_layers_cpu.py
     tests/test_pipeline/test_schedule/test_pipeline_schedule_utils.py
     tests/test_shardformer/test_layer/test_gated_delta_rule.py
     tests/test_shardformer/test_layer/test_segmented_attn.py
