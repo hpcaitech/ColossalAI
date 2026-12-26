@@ -206,8 +206,9 @@ def test_orscale_lm_first_step_has_trust_ratio_one():
         p.grad = torch.randn_like(p)
     optimizer.step()
     for name, p in params.items():
-        # momentum starts at 0, so the Nesterov direction is (1 + momentum) * grad
-        direction = polar_express(p.grad * 1.95).float()
+        # momentum starts at 0, so the Nesterov direction is momentum * grad + grad. Added up as the optimizer does it:
+        # grad * 1.95 rounds differently, which the bf16 cast in polar_express turns into a bf16 error for some grads
+        direction = polar_express(p.grad * 0.95 + p.grad).float()
         expected = start[name] - LR * 0.2 * math.sqrt(max(p.shape)) * direction
         torch.testing.assert_close(p.detach(), expected, rtol=1e-5, atol=1e-7)
         assert isinstance(optimizer.state[p]["c_denom"], float)
