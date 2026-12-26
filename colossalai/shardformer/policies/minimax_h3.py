@@ -21,10 +21,15 @@ class H3AttentionProcessor:
         if rotary_emb is not None:
             q = _apply_rotary_emb(q, *rotary_emb)
             k = _apply_rotary_emb(k, *rotary_emb)
+        # Under autocast RMSNorm returns FP32 queries and keys, while the values keep the autocast dtype.
         output = ColoAttention.attention(
-            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attention_mask=attention_mask, backend=self.backend
+            q.transpose(1, 2).to(v.dtype),
+            k.transpose(1, 2).to(v.dtype),
+            v.transpose(1, 2),
+            attention_mask=attention_mask,
+            backend=self.backend,
         )
-        return attn.to_out[1](attn.to_out[0](output.transpose(1, 2).flatten(2)))
+        return attn.to_out[1](attn.to_out[0](output.transpose(1, 2).flatten(2).type_as(q)))
 
 
 def set_attention_backend(model, backend):
