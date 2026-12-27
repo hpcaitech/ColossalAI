@@ -148,6 +148,35 @@ class OrScale(Muon):
                 raise ValueError(f"c_denom must be positive or None, got {group['c_denom']}")
         super().add_param_group(param_group)
 
+    def load_state_dict(self, state_dict: Dict) -> None:
+        """Restore matrix momentum in float32 even when parameters use a different dtype."""
+        # Optimizer.load_state_dict casts floating buffers to the parameter dtype. Set momentum aside
+        # after any user remapping and put it back before users' post-hooks see the restored state.
+        buffers = {}
+
+        def save_momentum(optimizer, checkpoint):
+            """Omit FP32 momentum from the state PyTorch casts to the parameter dtype."""
+            states = checkpoint["state"].copy()
+            for group, saved in zip(optimizer.param_groups, checkpoint["param_groups"]):
+                if not saved.get("use_muon", True):
+                    continue
+                for p, key in zip(group["params"], saved["params"]):
+                    if p.dtype != torch.float32 and "momentum_buffer" in states.get(key, {}):
+                        states[key] = states[key].copy()
+                        buffers[p] = states[key].pop("momentum_buffer")
+            return {**checkpoint, "state": states}
+
+        def restore_momentum(optimizer):
+            """Restore saved values on the target device without an intermediate cast."""
+            for p, buf in buffers.items():
+                optimizer.state[p]["momentum_buffer"] = buf.to(device=p.device, dtype=torch.float32, copy=True)
+
+        with (
+            self.register_load_state_dict_pre_hook(save_momentum),
+            self.register_load_state_dict_post_hook(restore_momentum, prepend=True),
+        ):
+            super().load_state_dict(state_dict)
+
     def _momentum_update(self, p: Tensor, group: Dict) -> Tensor:
         """Update ``p``'s momentum buffer and return the Polar Express input; elementwise, so shards work too."""
         # accumulated in float32 whatever the parameter's dtype
