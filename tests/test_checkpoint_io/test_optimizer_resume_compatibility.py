@@ -1,9 +1,8 @@
-from types import SimpleNamespace
-
 import pytest
 import torch
 from torch.optim import Adam
 
+from colossalai.accelerator.cpu_accelerator import CpuAccelerator
 from colossalai.checkpoint_io import GeneralCheckpointIO
 from colossalai.checkpoint_io import utils as checkpoint_utils
 from colossalai.checkpoint_io.utils import _MASTER_PARAM_STATE_KEY, drop_master_params, restore_param_group
@@ -37,8 +36,9 @@ class _StateWithMaster:
 
 @pytest.mark.parametrize("shard", [False, True])
 def test_master_weights_are_not_kept_by_plain_optimizers(tmp_path, monkeypatch, shard):
-    # The CPU accelerator has nothing to synchronize and raises an error instead.
-    monkeypatch.setattr(checkpoint_utils, "get_accelerator", lambda: SimpleNamespace(synchronize=lambda: None))
+    # Force the real CpuAccelerator regardless of host hardware (CPU-only or GPU CI).
+    cpu_accelerator = CpuAccelerator()
+    monkeypatch.setattr(checkpoint_utils, "get_accelerator", lambda: cpu_accelerator)
     torch.manual_seed(0)
     model = torch.nn.Linear(3, 2)
     optimizer = Adam(model.parameters(), lr=0.1)
