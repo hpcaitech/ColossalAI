@@ -123,12 +123,12 @@ def _fwd_context_paged_attention_kernel(
     if block_start_m * BLOCK_M >= cur_seq_len:
         return
 
-    Q_i = tl.load(Q_block_ptr, boundary_check=(1, 0))
+    Q_i = tl.load(Q_block_ptr, boundary_check=(1, 0), padding_option="zero")
 
     for block_start_n in range(0, (block_start_m + 1) * BLOCK_M, BLOCK_N):
         block_start_n = tl.multiple_of(block_start_n, BLOCK_N)
 
-        k = tl.load(K_block_ptr, boundary_check=(0, 1))
+        k = tl.load(K_block_ptr, boundary_check=(0, 1), padding_option="zero")
         S_ij = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
         S_ij += tl.dot(Q_i, k)
         S_ij *= sm_scale
@@ -142,7 +142,7 @@ def _fwd_context_paged_attention_kernel(
         l_ij = scale * l_i + tl.sum(p_ij_hat, 1)
         acc = acc * scale[:, None]
 
-        v = tl.load(V_block_ptr, boundary_check=(1, 0))
+        v = tl.load(V_block_ptr, boundary_check=(1, 0), padding_option="zero")
         p_ij_hat = p_ij_hat.to(v.type.element_ty)
 
         acc += tl.dot(p_ij_hat, v)
@@ -301,12 +301,12 @@ def _fwd_context_paged_attention_kernel_v2(
     if block_start_m * BLOCK_M >= cur_seq_len:
         return
 
-    Q_i = tl.load(Q_block_ptr, boundary_check=(1, 0))
+    Q_i = tl.load(Q_block_ptr, boundary_check=(1, 0), padding_option="zero")
 
     for block_start_n in range(0, (block_start_m + 1) * BLOCK_M, BLOCK_N):
         block_start_n = tl.multiple_of(block_start_n, BLOCK_N)
 
-        k = tl.load(K_block_ptr, boundary_check=(0, 1))
+        k = tl.load(K_block_ptr, boundary_check=(0, 1), padding_option="zero")
         S_ij = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
         S_ij += tl.dot(Q_i, k)
         S_ij *= sm_scale
@@ -320,7 +320,7 @@ def _fwd_context_paged_attention_kernel_v2(
         l_ij = scale * l_i + tl.sum(p_ij_hat, 1)
         acc = acc * scale[:, None]
 
-        v = tl.load(V_block_ptr, boundary_check=(1, 0))
+        v = tl.load(V_block_ptr, boundary_check=(1, 0), padding_option="zero")
         p_ij_hat = p_ij_hat.to(v.type.element_ty)
 
         acc += tl.dot(p_ij_hat, v)
@@ -483,12 +483,12 @@ def _alibi_fwd_context_paged_attention_kernel(
     if global_block_start_offest >= cur_seq_len:
         return
 
-    Q_i = tl.load(Q_block_ptr, boundary_check=(1, 0))
+    Q_i = tl.load(Q_block_ptr, boundary_check=(1, 0), padding_option="zero")
 
     for block_start_n in range(0, (block_start_m + 1) * BLOCK_M, BLOCK_N):
         block_start_n = tl.multiple_of(block_start_n, BLOCK_N)
 
-        k = tl.load(K_block_ptr, boundary_check=(0, 1))
+        k = tl.load(K_block_ptr, boundary_check=(0, 1), padding_option="zero")
         S_ij = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
         S_ij += tl.dot(Q_i, k)
         S_ij *= sm_scale
@@ -506,7 +506,7 @@ def _alibi_fwd_context_paged_attention_kernel(
         l_ij = scale * l_i + tl.sum(p_ij_hat, 1)
         acc = acc * scale[:, None]
 
-        v = tl.load(V_block_ptr, boundary_check=(1, 0))
+        v = tl.load(V_block_ptr, boundary_check=(1, 0), padding_option="zero")
         p_ij_hat = p_ij_hat.to(v.type.element_ty)
 
         acc += tl.dot(p_ij_hat, v)
