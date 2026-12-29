@@ -75,3 +75,25 @@ def test_search_tokens_with_unset_generation_options():
     logits = torch.tensor([[0.0, 3.0, 1.0], [2.0, 0.0, 1.0]])
     tokens = search_tokens(transformers.GenerationConfig(max_new_tokens=4), logits)
     assert tokens.tolist() == [1, 0]
+
+
+def test_search_tokens_with_forced_eos_token_id():
+    pytest.importorskip("diffusers")
+    from colossalai.inference.sampler import search_tokens
+
+    logits = torch.tensor([[0.0, 3.0, 1.0], [2.0, 0.0, 1.0]])
+    config = transformers.GenerationConfig(max_length=4, forced_eos_token_id=2)
+    batch_token_ids = [[1, 2, 3], [1]]
+
+    tokens = search_tokens(config, logits.clone(), batch_token_ids=batch_token_ids)
+    assert tokens.tolist() == [2, 0]
+
+    tokens_from_dict = search_tokens(config.to_dict(), logits.clone(), batch_token_ids=batch_token_ids)
+    assert tokens_from_dict.tolist() == [2, 0]
+
+    tokens_unset_max_length = search_tokens(
+        {"forced_eos_token_id": 2, "max_length": None},
+        logits.clone(),
+        batch_token_ids=batch_token_ids,
+    )
+    assert tokens_unset_max_length.tolist() == [1, 0]
