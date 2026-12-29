@@ -750,8 +750,29 @@ class GeminiDDP(ModelWrapper):
             elif strict:
                 missing_keys.append(state_key)
 
-        def load_parameter(chunk_slice, data):
-            chunk_slice.copy_(data.flatten())
+        def load_parameter(chunk, tensor_info, data):
+            """Copy only the part of a validated checkpoint tensor owned by this rank."""
+            # Prefetched checkpoint files can arrive in different orders across ranks.
+            # Each rank already has the parameter, so no ZeRO gather is needed.
+            if chunk.is_gathered:
+                local_slice = slice(tensor_info.offset, tensor_info.end)
+                values = data.flatten()
+            else:
+                begin = max(tensor_info.offset, chunk.shard_begin)
+                end = min(tensor_info.end, chunk.shard_end)
+                if begin >= end:
+                    return
+                local_slice = slice(begin - chunk.shard_begin, end - chunk.shard_begin)
+                values = data.flatten()[begin - tensor_info.offset : end - tensor_info.offset]
+                # Sharded loads round to working precision even when the destination is an FP32 master.
+                values = values.to(self.mixed_precision)
+
+            target = chunk.payload[local_slice]
+            target.copy_(values)
+            if self.master_weights:
+                # Other slices may still contain gradients or stale offloaded weights.
+                assert chunk.paired_chunk is not None
+                chunk.paired_chunk.payload[local_slice].copy_(target)
 
         for name, param in self.named_parameters():
             if is_ddp_ignored(param):
@@ -767,8 +788,6 @@ class GeminiDDP(ModelWrapper):
         params_to_load = self.fp32_params if self.chunk_manager.reuse_fp16_chunk else self.fp16_params
         chunk_list = self.chunk_manager.get_chunks(params_to_load)
         for chunk in chunk_list:
-            temp_chunk = get_temp_total_chunk_on_cuda(chunk, self.mixed_precision)
-
             for tensor, tensor_info in chunk.tensors_info.items():
                 source_device_mesh, source_sharding_spec, shard_fn, gather_fn = None, None, None, None
                 if is_distributed_tensor(tensor):
@@ -782,32 +801,15 @@ class GeminiDDP(ModelWrapper):
                 parameter_name = (
                     fp32_to_name[tensor] if self.chunk_manager.reuse_fp16_chunk else self.param2name[tensor]
                 )
-                parameter_slice = temp_chunk[tensor_info.offset : tensor_info.end]
                 load(
                     parameter_name,
                     tensor,
-                    partial(load_parameter, parameter_slice),
+                    partial(load_parameter, chunk, tensor_info),
                     source_device_mesh,
                     source_sharding_spec,
                     shard_fn,
                     gather_fn,
                 )
-
-            if chunk.is_gathered:
-                chunk.cuda_global_chunk.copy_(temp_chunk)
-            elif chunk.cuda_shard is not None:
-                chunk.cuda_shard.copy_(temp_chunk[chunk.shard_begin : chunk.shard_end])
-            else:
-                chunk.cpu_shard.copy_(temp_chunk[chunk.shard_begin : chunk.shard_end])
-
-            del temp_chunk
-
-        # sync running weights and master weights
-        if self.master_weights:
-            for loaded_chunk in chunk_list:
-                paired_chunk = loaded_chunk.paired_chunk
-                assert paired_chunk is not None
-                paired_chunk.payload.copy_(loaded_chunk.payload)
 
         for name, buf in persistent_buffers.items():
             if buf is not None:

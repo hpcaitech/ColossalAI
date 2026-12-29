@@ -73,6 +73,7 @@ case "${BATCH}" in
         DEFAULT_TIMEOUT_MIN=30
         TESTS=(
             docker/torch213/test_verify_image.py
+            tests/test_checkpoint_io/test_gemini_sharded_load.py
             tests/test_checkpoint_io/test_optimizer_safetensors_v2.py
             tests/test_checkpoint_io/test_hf_weight_mapping.py
             tests/test_checkpoint_io/test_optimizer_resume_compatibility.py
@@ -333,6 +334,7 @@ case "${BATCH}" in
             --ignore=tests/test_booster/test_mixed_precision/test_bf16.py
             --ignore=tests/test_checkpoint_io/test_low_level_zero_master_resume.py
             --ignore=tests/test_checkpoint_io/test_gemini_master_resume.py
+            --ignore=tests/test_checkpoint_io/test_gemini_sharded_load.py
             --ignore=tests/test_checkpoint_io/test_hybrid_parallel_resume.py
             --ignore=tests/test_checkpoint_io/test_hf_weight_mapping.py
             --ignore=tests/test_checkpoint_io/test_optimizer_resume_compatibility.py
