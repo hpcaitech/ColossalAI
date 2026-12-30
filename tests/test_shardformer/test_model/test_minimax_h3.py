@@ -160,6 +160,9 @@ def _booster_step(rank, world_size, port, recipe):
             model = tiny_model()
         LazyInitContext.materialize(model)
         model.enable_gradient_checkpointing()
+        if recipe == "ddp_bf16_sdpa":
+            # Autocast leaves the RMSNorm queries and keys in FP32 next to BF16 values.
+            recipe, model = "ddp_bf16", apply_policy(model, "sdpa")
         config = CONFIGS[recipe]
         booster = Booster(plugin=config.plugin_fn(), mixed_precision=config.mixed_precision)
         optimizer_cls = HybridAdam if recipe == "gemini_bf16" else torch.optim.AdamW
@@ -173,7 +176,9 @@ def _booster_step(rank, world_size, port, recipe):
         assert torch.isfinite(updated) and not torch.equal(loss.detach(), updated.detach())
 
 
-@pytest.mark.parametrize("recipe", ["ddp_bf16", "zero1_bf16", "zero2_bf16", "gemini_bf16", "fsdp_bf16", "h3_fsdp"])
+@pytest.mark.parametrize(
+    "recipe", ["ddp_bf16", "ddp_bf16_sdpa", "zero1_bf16", "zero2_bf16", "gemini_bf16", "fsdp_bf16", "h3_fsdp"]
+)
 @pytest.mark.parametrize("world_size", [1, 2])
 def test_booster_training_step(recipe, world_size):
     if torch.cuda.device_count() < world_size:
