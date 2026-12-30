@@ -132,7 +132,12 @@ class Qwen3_5MoeFusedExperts:
 
     @staticmethod
     def from_native_module(
-        module, process_group: ProcessGroup = None, ep_group: Optional[ProcessGroup] = None, **kwargs
+        module,
+        process_group: ProcessGroup = None,
+        ep_group: Optional[ProcessGroup] = None,
+        *,
+        backend: str = "torch",
+        **kwargs,
     ) -> EPMoELayer:
         del process_group, kwargs  # the tensor parallel group: these experts are not tensor parallel
         LazyInitContext.materialize(module)
@@ -147,7 +152,9 @@ class Qwen3_5MoeFusedExperts:
             module.intermediate_dim,
             ep_group=ep_group,
             act_fn=module.act_fn,
-            experts=_TrialSelectedExperts(),
+            experts=_TrialSelectedExperts() if backend == "torch" else None,
+            backend=backend,
+            combine_mode="hf_eager" if backend == "npu" else "fp32",
             device="meta",  # built for the dispatcher, the backend and the bookkeeping; its parameters are replaced
         )
         assert layer.ep_size == 1 and layer.num_local_experts == module.num_experts, (

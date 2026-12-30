@@ -279,3 +279,21 @@ class CpuAccelerator(BaseAccelerator):
         Return autocast function
         """
         return nullcontext
+
+    def grad_scaler(
+        self,
+        init_scale: float = 2.0**16,
+        growth_factor: float = 2.0,
+        backoff_factor: float = 0.5,
+        growth_interval: int = 2000,
+    ) -> Any:
+        """
+        Return a gradient scaler for FP16 mixed precision training
+        """
+        return torch.amp.GradScaler(
+            "cpu",
+            init_scale=init_scale,
+            growth_factor=growth_factor,
+            backoff_factor=backoff_factor,
+            growth_interval=growth_interval,
+        )

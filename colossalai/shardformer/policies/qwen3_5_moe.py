@@ -8,8 +8,11 @@ parallelism, and no expert parallelism, which is refused rather than accepted an
 Nothing is replaced by default: the model stays as transformers built it, which is what the numerics tests
 compare against. ``extra_kwargs={"fused_experts": True}`` opts in to one replacement: each sparse block's
 ``Qwen3_5MoeExperts`` becomes the shared grouped-matmul layer at ``ep_size == 1`` (see
-``..modeling.qwen3_5_moe``). The parameter names and the Parameter objects stay the native ones.
+``..modeling.qwen3_5_moe``). Set ``moe_backend="npu"`` with ``fused_experts=True`` to use the shared NPU backend.
+The parameter names and Parameter objects stay the native ones.
 """
+
+from colossalai.moe._npu_combine import NPU_HF_EAGER_MAX_TOP_K
 
 from .base_policy import Policy, SubModuleReplacementDescription
 
@@ -47,11 +50,15 @@ class Qwen3_5MoePolicy(Policy):
                 "Qwen3.5-MoE has no expert-parallel replacement, so an ep_group of more than one rank would be "
                 "accepted and ignored. Use ep_size=1, or a data-parallel plugin"
             )
-        unknown = sorted(set(config.extra_kwargs) - {"fused_experts"})
+        extra_kwargs = config.extra_kwargs
+        unknown = sorted(set(extra_kwargs) - {"fused_experts", "moe_backend"})
         if unknown:
-            raise NotImplementedError(
-                f"Qwen3.5-MoE reads no extra_kwargs besides fused_experts, so {unknown} would be silently ignored"
-            )
+            raise NotImplementedError(f"Qwen3.5-MoE supports only fused_experts and moe_backend, got {unknown}")
+        backend = extra_kwargs.get("moe_backend", "torch")
+        if backend not in ("torch", "npu"):
+            raise ValueError(f"Unsupported MoE backend {backend!r}; expected 'torch' or 'npu'")
+        if backend == "npu" and not extra_kwargs.get("fused_experts", False):
+            raise ValueError("Qwen3.5-MoE requires fused_experts=True to use moe_backend='npu'")
         inert = ("enable_flash_attention", "enable_fused_normalization", "enable_jit_fused", "fp8_communication")
         requested = [name for name in inert if getattr(config, name)]
         if config.gradient_checkpoint_config is not None:
@@ -71,6 +78,9 @@ class Qwen3_5MoePolicy(Policy):
                 f"num_experts_per_tok ({config.num_experts_per_tok}) must not exceed num_experts "
                 f"({config.num_experts}); the router's topk would fail inside the model"
             )
+        if self.shard_config.extra_kwargs.get("moe_backend") == "npu":
+            if not 1 <= config.num_experts_per_tok <= NPU_HF_EAGER_MAX_TOP_K:
+                raise ValueError(f"Qwen3.5-MoE NPU hf_eager combine supports top-k in [1, {NPU_HF_EAGER_MAX_TOP_K}]")
         # an unknown layer type builds neither mixer, so the layer silently skips it instead of failing
         unknown = sorted(set(config.layer_types or ()) - {"linear_attention", "full_attention"})
         if unknown:
@@ -90,7 +100,10 @@ class Qwen3_5MoePolicy(Policy):
                 description=SubModuleReplacementDescription(
                     suffix="mlp.experts",
                     target_module=Qwen3_5MoeFusedExperts,
-                    kwargs={"ep_group": self.shard_config.ep_group},
+                    kwargs={
+                        "ep_group": self.shard_config.ep_group,
+                        "backend": self.shard_config.extra_kwargs.get("moe_backend", "torch"),
+                    },
                 ),
                 policy=policy,
                 target_key=Qwen3_5MoeDecoderLayer,

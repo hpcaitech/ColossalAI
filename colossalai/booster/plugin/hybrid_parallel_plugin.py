@@ -743,6 +743,7 @@ class HybridParallelZeroOptimizer(LowLevelZeroOptimizer):
         gradient_order: Optional[Union[List[torch.nn.Parameter], GradientOrderConfig]] = None,
         allgather_bucket_size: Optional[int] = None,
         reuse_fp32_grad: bool = False,
+        offload_writeback_cache: bool = True,
     ):
         self.model = model
         self.param_info = param_info
@@ -782,6 +783,7 @@ class HybridParallelZeroOptimizer(LowLevelZeroOptimizer):
             gradient_order=gradient_order,
             allgather_bucket_size=allgather_bucket_size,
             reuse_fp32_grad=reuse_fp32_grad,
+            offload_writeback_cache=offload_writeback_cache,
         )
 
     def sync_dp_grads(self):
@@ -1007,6 +1009,10 @@ class HybridParallelPlugin(PipelinePluginBase):
             sharded data parallelism. The data parallel group is cut into `hsdp_shard_size` contiguous shards, and
             gradients are summed across the resulting replica groups with a second, shard-sized all-reduce. Leave it
             at None to shard across the whole data parallel group, as plain ZeRO does. Defaults to None.
+        offload_writeback_cache (bool, optional): Whether to retain working-dtype writeback buffers across steps
+            with CPU offload. Defaults to True, preserving allocation reuse. Set False to use temporary inputs
+            owned by synchronous parameter gathers/buckets and reduce retained accelerator memory. False requires
+            ``cpu_offload=True`` and ``overlap_allgather=False`` and may increase allocation/copy-call overhead.
 
     """
 
@@ -1070,6 +1076,7 @@ class HybridParallelPlugin(PipelinePluginBase):
         zero_gradient_order: Optional[Union[List[str], GradientOrderConfig]] = None,
         zero_allgather_bucket_size_in_m: Optional[int] = None,
         zero_reuse_fp32_grad: bool = False,
+        offload_writeback_cache: bool = True,
     ) -> None:
         super().__init__()
         self.logger = get_dist_logger()
@@ -1317,6 +1324,7 @@ class HybridParallelPlugin(PipelinePluginBase):
             forced_dtype=PRECISION_TORCH_TYPE[precision],
             overlap_allgather=overlap_allgather,
             fp8_communication=fp8_communication,
+            offload_writeback_cache=offload_writeback_cache,
         )
 
         self.max_norm = max_norm

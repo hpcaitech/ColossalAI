@@ -7,7 +7,7 @@ from typing import Any, Dict, Optional
 from ..config.model import BenchmarkSpec, spec_of
 from ..config.plugins import CONFIGS
 from ..config.setup import Setup
-from ..metrics.compute import Peak, flops_per_token, lookup
+from ..metrics.compute import Peak, aggregate_device_count, flops_per_token, lookup
 from ..metrics.summary import summarize
 from ..runner.measure import measure, require_completed
 
@@ -29,11 +29,7 @@ def run_single(setup: Setup, repeats: int = DEFAULT_REPEATS, spec: Optional[Benc
     runs = [measure(setup, spec) for _ in range(repeats)]
     require_completed(runs)
     if flops is None:
-        ranks = runs[0]["ranks"]
-        device_count = {
-            "per_token": sum(r["device_count"]["per_token"] for r in ranks) / len(ranks),
-            "unseen_masks": max(r["device_count"]["unseen_masks"] for r in ranks),
-        }
+        device_count = aggregate_device_count(runs[0]["ranks"])
         flops = flops_per_token(*count, device_count=device_count)
     environment = runs[0]["environment"]
     device = environment.get("device_name", environment["accelerator"])

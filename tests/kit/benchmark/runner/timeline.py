@@ -15,6 +15,7 @@ CUDA and Ascend, through separate readers, because the two traces say the same t
 import json
 import os
 import tempfile
+from contextlib import ExitStack
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -181,27 +182,41 @@ def _trace_events(path: str) -> List[Dict[str, Any]]:
     return trace["traceEvents"] if isinstance(trace, dict) else trace
 
 
-def profile(device: str, run_steps: Callable[[], None]) -> Optional[Dict[str, List[Span]]]:
+def profile(device: str, run_steps: Callable[[], None]) -> Optional[Dict[str, Any]]:
     """Run ``run_steps()`` under the profiler and return this rank's step and kernel spans; on a device whose profiler
     is not read, run them unprofiled and return None."""
     if device == "cuda":
+        profiler_api = torch.profiler
         activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
-        with tempfile.TemporaryDirectory() as directory:
-            path = os.path.join(directory, "trace.json")
-            with torch.profiler.profile(activities=activities) as profiler:
-                run_steps()
-            profiler.export_chrome_trace(path)
-            return spans_from_trace(_trace_events(path))
-    if device == "npu":
+        read_spans = spans_from_trace
+    elif device == "npu":
         import torch_npu
 
+        profiler_api = torch_npu.profiler
         activities = [torch_npu.profiler.ProfilerActivity.CPU, torch_npu.profiler.ProfilerActivity.NPU]
-        with tempfile.TemporaryDirectory() as directory:
-            path = os.path.join(directory, "trace.json")
-            # the Ascend profiler parses its raw data into the trace when the context exits, so export afterwards
-            with torch_npu.profiler.profile(activities=activities) as profiler:
-                run_steps()
-            profiler.export_chrome_trace(path)
-            return spans_from_npu_trace(_trace_events(path))
-    run_steps()
-    return None
+        read_spans = spans_from_npu_trace
+    else:
+        run_steps()
+        return None
+
+    trace_root = os.environ.get("COLOSSAL_BENCHMARK_TRACE_DIR")
+    with ExitStack() as stack:
+        if trace_root:
+            os.makedirs(trace_root, exist_ok=True)
+            directory = tempfile.mkdtemp(prefix=f"{device}-", dir=os.path.abspath(trace_root))
+        else:
+            directory = stack.enter_context(tempfile.TemporaryDirectory())
+        path = os.path.join(directory, "trace.json")
+        options = {"activities": activities}
+        if device == "npu":
+            # Explicitly select the raw profiler output directory; retain or clean it up
+            # together with the exported trace.
+            options["on_trace_ready"] = profiler_api.tensorboard_trace_handler(directory, analyse_flag=False)
+        # Ascend parses raw data when the profiler context exits; export afterwards on both devices.
+        with profiler_api.profile(**options) as profiler:
+            run_steps()
+        profiler.export_chrome_trace(path)
+        spans = read_spans(_trace_events(path))
+        if trace_root:
+            spans["trace_file"] = path
+        return spans

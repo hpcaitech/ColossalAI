@@ -62,10 +62,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--devices", type=int, default=defaults["devices"], help="one process per device")
     parser.add_argument("--seq-len", type=int, help="defaults to the entry's BenchmarkSpec.seq_len")
-    parser.add_argument("--micro-batch", type=int, help="per device; defaults to the entry's BenchmarkSpec")
+    parser.add_argument(
+        "--micro-batch", type=int, help="per DP replica (shared by TP ranks); defaults to the entry's BenchmarkSpec"
+    )
     parser.add_argument("--gradient-checkpointing", action="store_true")
     parser.add_argument("--warmup-steps", type=int, default=defaults["warmup_steps"])
     parser.add_argument("--timed-steps", type=int, default=defaults["timed_steps"])
+    parser.add_argument(
+        "--profile-steps", type=int, default=defaults["profile_steps"], help="additional profiled steps after timing"
+    )
     parser.add_argument("--repeats", type=int, default=DEFAULT_REPEATS)
     parser.add_argument("--out", help="JSON report; defaults to <entry>-<size>-<config>-<date>-<commit>.json")
     scenario = parser.add_mutually_exclusive_group()
@@ -77,7 +82,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     scenario.add_argument(
         "--scaling",
-        help="data-parallel scaling: comma-separated device counts, e.g. 1,2,4,8; each keeps the per-device "
+        help="data-parallel scaling at fixed TP: comma-separated device counts, e.g. 1,2,4,8; each keeps the per-DP-replica "
         "micro-batch and sequence length",
     )
     parser.add_argument(
@@ -93,6 +98,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     spec = spec_of(args.entry)
     if args.scaling and args.devices != 1:
         parser.error("--scaling sets the device counts; drop --devices")
+    scaling_counts = None
+    if args.scaling:
+        try:
+            scaling_counts = sorted({int(n) for n in args.scaling.split(",")})
+        except ValueError:
+            parser.error("--scaling requires comma-separated integer device counts")
+        tp_size = CONFIGS[args.config].tp_size
+        if any(n < 1 or n % tp_size for n in scaling_counts):
+            parser.error(f"--scaling device counts must be positive and divisible by TP size {tp_size}")
     compare = None
     if args.compare:
         field, separator, text = args.compare.partition("=")
@@ -110,13 +124,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         config=args.config,
         seq_len=args.seq_len or spec.seq_len,
         micro_batch=micro_batch,
-        devices=args.devices,
+        devices=scaling_counts[0] if scaling_counts else args.devices,
         implementation=args.implementation,
         optimizer=args.optimizer,
         weights=args.weights,
         gradient_checkpointing=args.gradient_checkpointing,
         warmup_steps=args.warmup_steps,
         timed_steps=args.timed_steps,
+        profile_steps=args.profile_steps,
     )
     if setup.weights == PRETRAINED and not spec.has_pretrained(setup.size):
         parser.error(f"{args.entry} {setup.size} declares no published weights; add --weights {RANDOM}")
@@ -129,7 +144,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         found = run_search(setup, args.search, args.granularity, args.upper, repeats=args.repeats)
         search, measurement = found["search"], found["measurement"]
     elif args.scaling:
-        scaling = run_scaling(setup, [int(n) for n in args.scaling.split(",")], repeats=args.repeats)
+        scaling = run_scaling(setup, scaling_counts, repeats=args.repeats)
         measurement = scaling["measurements"][-1]
     else:
         measurement = run_single(setup, repeats=args.repeats)

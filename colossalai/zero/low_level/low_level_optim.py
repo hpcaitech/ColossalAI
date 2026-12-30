@@ -121,7 +121,11 @@ class LowLevelZeroFP16MixedPrecisionMixin(FP16MixedPrecisionMixin):
 
 
 class LowLevelZeroOptimizer(OptimizerWrapper):
-    """Optimizer used for ZeRO-1 and ZeRO-2."""
+    """Optimizer used for ZeRO-1 and ZeRO-2.
+
+    ``offload_writeback_cache=True`` retains working-dtype parameter shards for reuse. Set it to False to
+    trade allocation/copy overhead for bounded temporary write-back storage with synchronous CPU offload.
+    """
 
     restores_master_params = True
 
@@ -156,11 +160,14 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
         gradient_order: Optional[Union[List[nn.Parameter], GradientOrderConfig]] = None,
         allgather_bucket_size: Optional[int] = None,
         reuse_fp32_grad: bool = False,
+        offload_writeback_cache: bool = True,
     ):
+        self.grad_handles = []
+        if not offload_writeback_cache and (not cpu_offload or overlap_allgather):
+            raise ValueError("offload_writeback_cache=False requires cpu_offload=True and overlap_allgather=False")
         super(LowLevelZeroOptimizer, self).__init__(optim=optimizer)
         # Opt-in: clipping mutates stored gradients; callers must clear them after step.
         self._reuse_fp32_grad = bool(reuse_fp32_grad)
-        self.grad_handles = []
         if allgather_bucket_size is not None and allgather_bucket_size < 1:
             raise ValueError("allgather_bucket_size must be positive")
         self._allgather_bucket_size = allgather_bucket_size
@@ -216,6 +223,7 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
         self._partition_grads = partition_grad
 
         self._cpu_offload = cpu_offload
+        self._offload_writeback_cache = offload_writeback_cache
 
         # grad accumulation
         self.require_grad_sync = True
@@ -910,21 +918,30 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
             for pg in self.pg_to_param_list
         }
 
-        # update working partition updated by the current rank: the master shards go back to the working dtype in
-        # one multi-tensor copy, into buffers that are reused across steps
-        writeback = []
-        for group_id in range(self.num_param_groups):
-            for master_param, working_param in zip(
-                self.optim.param_groups[group_id]["params"], real_working_params[group_id]
-            ):
-                writeback.append((self._working_cast_buffer(master_param, working_param), master_param))
-        self._multi_tensor_copy([buffer for buffer, _ in writeback], [master_param for _, master_param in writeback])
+        # The opt-in low-memory path lets each synchronous gather/bucket own a temporary input instead of
+        # retaining all master shards in working dtype. Keep the original cache policy by default; asynchronous
+        # gathers also need persistent inputs because their consumers can outlive this step.
+        temporary_writeback = self._cpu_offload and not self._overlap_allgather and not self._offload_writeback_cache
+        if not temporary_writeback:
+            writeback = []
+            for group_id in range(self.num_param_groups):
+                for master_param, working_param in zip(
+                    self.optim.param_groups[group_id]["params"], real_working_params[group_id]
+                ):
+                    writeback.append((self._working_cast_buffer(master_param, working_param), master_param))
+            self._multi_tensor_copy(
+                [buffer for buffer, _ in writeback], [master_param for _, master_param in writeback]
+            )
 
         for group_id in range(self.num_param_groups):
             master_working_param = self.optim.param_groups[group_id]["params"]
             for idx, master_param in enumerate(master_working_param):
                 working_param = real_working_params[group_id][idx]
-                param_to_gather = self._working_cast_buffer(master_param, working_param)
+                if temporary_writeback:
+                    param_to_gather = torch.empty(master_param.shape, dtype=self._dtype, device=working_param.device)
+                    param_to_gather.copy_(master_param)
+                else:
+                    param_to_gather = self._working_cast_buffer(master_param, working_param)
                 pg = self.param_to_pg[working_param]
                 padded_working_param = self._working_param_to_padded_working_param[working_param]
                 if self._overlap_allgather:
@@ -944,12 +961,16 @@ class LowLevelZeroOptimizer(OptimizerWrapper):
                         else:
                             # dist.all_gather_into_tensor(padded_working_param, param_to_gather, pg)
                             all_gather_into_flat_tensor_nd(padded_working_param, param_to_gather, pg)
+                        if temporary_writeback:
+                            del param_to_gather
                         continue
                     try:
                         self.pg_to_tensor_bucket[pg].add_to_bucket(param_to_gather, write_back_tensor=working_param)
                     except RuntimeError:
                         self.pg_to_tensor_bucket[pg].all_gather(pg, fp8_communication=self._fp8_communication)
                         self.pg_to_tensor_bucket[pg].add_to_bucket(param_to_gather, write_back_tensor=working_param)
+                    if temporary_writeback:
+                        del param_to_gather
             self.optim.param_groups[group_id]["params"] = self._master_param_groups_of_current_rank[group_id]
         if not self._overlap_allgather:
             for pg, tensor_bucket in self.pg_to_tensor_bucket.items():

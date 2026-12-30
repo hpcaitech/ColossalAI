@@ -280,3 +280,21 @@ class CudaAccelerator(BaseAccelerator):
         Return autocast function
         """
         return torch.amp.autocast(device_type="cuda", enabled=enabled, dtype=dtype, cache_enabled=cache_enabled)
+
+    def grad_scaler(
+        self,
+        init_scale: float = 2.0**16,
+        growth_factor: float = 2.0,
+        backoff_factor: float = 0.5,
+        growth_interval: int = 2000,
+    ) -> Any:
+        """
+        Return a gradient scaler for FP16 mixed precision training
+        """
+        return torch.amp.GradScaler(
+            "cuda",
+            init_scale=init_scale,
+            growth_factor=growth_factor,
+            backoff_factor=backoff_factor,
+            growth_interval=growth_interval,
+        )

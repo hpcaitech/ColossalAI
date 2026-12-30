@@ -318,3 +318,15 @@ class BaseAccelerator(ABC):
         """
         Return autocast function
         """
+
+    @abstractmethod
+    def grad_scaler(
+        self,
+        init_scale: float = 2.0**16,
+        growth_factor: float = 2.0,
+        backoff_factor: float = 0.5,
+        growth_interval: int = 2000,
+    ) -> Any:
+        """
+        Return a gradient scaler for FP16 mixed precision training
+        """

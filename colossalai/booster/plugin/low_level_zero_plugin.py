@@ -406,6 +406,10 @@ class LowLevelZeroPlugin(DPPluginBase):
         use_fp8 (bool, optional): Whether to enable fp8 mixed precision training. Defaults to False.
         fp8_communication (bool, optional): Whether to enable fp8 communication. Defaults to False.
         extra_dp_size (int, optional): The number of extra data parallel groups. Defaults to 1.
+        offload_writeback_cache (bool, optional): Whether to retain working-dtype writeback buffers across steps
+            with CPU offload. Defaults to True, preserving allocation reuse. Set False to use temporary inputs
+            owned by synchronous parameter gathers/buckets and reduce retained accelerator memory. False requires
+            ``cpu_offload=True`` and ``overlap_allgather=False`` and may increase allocation/copy-call overhead.
     """
 
     def __init__(
@@ -432,6 +436,7 @@ class LowLevelZeroPlugin(DPPluginBase):
         fp8_communication: bool = False,
         use_fp8: bool = False,
         extra_dp_size: int = 1,
+        offload_writeback_cache: bool = True,
     ) -> None:
         super().__init__()
         assert stage in (1, 2), f"LowLevelZeroPlugin only supports stage 1/2 training"
@@ -460,6 +465,7 @@ class LowLevelZeroPlugin(DPPluginBase):
             master_weights=master_weights,
             overlap_allgather=overlap_allgather,
             fp8_communication=fp8_communication,
+            offload_writeback_cache=offload_writeback_cache,
         )
         if extra_dp_size > 1:
             self.zero_optim_kwargs["extra_dp_group"] = self.pg_mesh.get_group_along_axis(0)

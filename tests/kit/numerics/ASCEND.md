@@ -146,21 +146,38 @@ Measured on a 910B2 at one commit with nothing but the scale changed:
 
 `gemma4` already declares `1024.0` for the same reason, with the note that the default overflows near the first
 RMSNorm. Recognising it: a cell that reports no gradient at all, or reports that the loss scale changed, is this;
-a cell that reports a ratio has produced numbers and is a different matter.
+a cell that reports a ratio has produced numbers and is a different matter. The three entries in the table above
+now declare the scale themselves, so running them today does not show these failures; you will meet this on an
+entry that has not declared one yet.
 
-What the scale does not fix is `independent_impl`. On `transformers_qwen3_moe_for_causal_lm` it fails under both
-`ddp_fp16` and `gemini_fp16` at either scale. Under `gemini_fp16` its 25 gradient tensors still carry the loss
-scale itself: their error is exactly proportional to it, a factor of 64.0 between the two scales, because
-`HybridAdam` drops the `div_scale` that `GeminiOptimizer` hands it on this device (issue #47). Dividing that
-factor out by hand still leaves them about a thousand times over the allowance, so the dropped scale is not the
-whole story for that cell either. Read the next section before attributing one to your model.
+What the scale does not fix is `independent_impl` under `ddp_fp16`. On `transformers_qwen3_moe_for_causal_lm`
+that cell fails at either scale, and the three failures are the same three tensors with the same error to the
+last digit, so the scale is not what they are about. All three are `param/*`, the weights after the step, with no
+gradient among them, which places the disagreement in the optimizer step rather than in the backward (the numbers
+below are from the run with no declared scale):
+
+| tensor | allowed | error | ratio |
+| --- | ---: | ---: | ---: |
+| `param/model.layers.0.mlp.experts.down_proj` | 1.271e-06 | 3.641e-05 | 68.02 |
+| `param/model.layers.0.mlp.experts.gate_up_proj` | 1.052e-05 | 5.266e-05 | 10.21 |
+| `param/model.layers.1.self_attn.q_proj.weight` | 3.217e-05 | 6.169e-05 | 3.86 |
+
+The cause is that `FP16TorchMixedPrecision` builds `torch.cuda.amp.GradScaler`, which a host without CUDA turns
+into a disabled scaler: on this hardware Torch AMP runs fp16 with no loss scaling, no inf check and no step
+skipping at all (issue #67). Read such a cell as a platform gap rather than as something your model did.
+
+`gemini_fp16` used to fail the same way and no longer does. `HybridAdam` dropped the `div_scale` that
+`GeminiOptimizer` hands it on this device, which left the compared gradients still carrying the loss scale;
+upstream now applies it in the PyTorch fallback of `CPUAdam` and `HybridAdam` (ColossalAI #6600). With that fix
+in the tree the cell passes 57 of 57 at either scale. Read the next section before attributing one to your model.
 
 ### An fp16 cell can fail here and pass on a GPU
 
-`independent_impl` under `ddp_fp16` and `gemini_fp16` has been seen to fail on a 910B2 while the same entry, same
-checks and same configurations pass on an H20 from the same tree. Before attributing such a cell to your model,
-run the GPU side — the NPU line runs cross-device references on request. State the caveat when you do: the truth
-arm is on the CPU here and on the device there, so the two baselines are not bit-identical.
+`independent_impl` under `ddp_fp16` fails on a 910B2 while the same entry, same checks and same configurations
+pass on an H20 from the same tree; `gemini_fp16` did too, until the `div_scale` fix above. Before attributing
+such a cell to your model, run the GPU side — the NPU line runs cross-device references on request. State the
+caveat when you do: the truth arm is on the CPU here and on the device there, so the two baselines are not
+bit-identical.
 
 ## Submitting the report
 

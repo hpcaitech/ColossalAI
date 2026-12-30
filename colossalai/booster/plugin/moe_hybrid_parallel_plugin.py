@@ -101,6 +101,7 @@ class MoeHybridParallelZeroOptimizer(HybridParallelZeroOptimizer):
         forced_dtype: Optional[torch.dtype] = None,
         overlap_allgather: bool = False,
         grad_sync_plan: Optional[Dict[torch.nn.Parameter, GradSyncSpec]] = None,
+        offload_writeback_cache: bool = True,
     ):
         model_parameter_ids = {id(param) for param in model.parameters()}
         tracked_parameters = tuple(
@@ -189,6 +190,7 @@ class MoeHybridParallelZeroOptimizer(HybridParallelZeroOptimizer):
             # the dp group spans the moe_dp and ep axes, so it covers every shard of dense and expert grads
             grad_norm_process_group=dp_process_group,
             grad_sync_plan=grad_sync_plan,
+            offload_writeback_cache=offload_writeback_cache,
         )
         if self._partition_grads:
             self._moe_zero2_sync = MoeZero2GradSync(
@@ -319,6 +321,10 @@ class MoeHybridParallelPlugin(HybridParallelPlugin):
         cast_buffers (bool, optional): Whether the mixed-precision cast reaches the model's buffers as
             well as its parameters. Defaults to True; see HybridParallelPlugin.
         fp8_communication (bool, optional): Whether to enable fp8 communication. Defaults to False.
+        offload_writeback_cache (bool, optional): Whether to retain working-dtype writeback buffers across steps
+            with CPU offload. Defaults to True, preserving allocation reuse. Set False to use temporary inputs
+            owned by synchronous parameter gathers/buckets and reduce retained accelerator memory. False requires
+            ``cpu_offload=True`` and ``overlap_allgather=False`` and may increase allocation/copy-call overhead.
     """
 
     def __init__(
@@ -371,6 +377,7 @@ class MoeHybridParallelPlugin(HybridParallelPlugin):
         cast_inputs: bool = True,
         use_fp8: bool = False,
         cast_buffers: bool = True,
+        offload_writeback_cache: bool = True,
     ) -> None:
         self.logger = get_dist_logger()
         if zero_stage == 2:
@@ -570,6 +577,7 @@ class MoeHybridParallelPlugin(HybridParallelPlugin):
             partition_grad=(self.zero_stage == 2),
             forced_dtype=PRECISION_TORCH_TYPE[precision],
             overlap_allgather=overlap_allgather,
+            offload_writeback_cache=offload_writeback_cache,
         )
 
         self.max_norm = max_norm

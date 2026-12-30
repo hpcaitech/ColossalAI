@@ -108,7 +108,36 @@ def use_colossalai_moe(model):
     return model
 
 
+def tiny_qwen3_moe():
+    """Offline wiring fixture, with two KV heads so the same model supports TP1 and TP2."""
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    config = Qwen3MoeConfig(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        num_experts=4,
+        num_experts_per_tok=2,
+        norm_topk_prob=True,
+        max_position_embeddings=128,
+        use_cache=False,
+        attention_dropout=0.0,
+        tie_word_embeddings=False,
+        experts_implementation="eager",
+        attn_implementation="sdpa",
+    )
+    return Qwen3MoeForCausalLM(config)
+
+
 ENTRIES: Dict[str, BenchmarkSpec] = {
+    "qwen3_moe_tiny": BenchmarkSpec(
+        models={"tiny": tiny_qwen3_moe}, seq_len=16, flops_fn=moe_decoder_flops_per_token, count_on_device=True
+    ),
     # Qwen3-MoE with its published weights and real text, so that the router balances the experts as in
     # training; FLOPs are counted on the devices, where the routing runs
     "qwen3_moe": BenchmarkSpec(

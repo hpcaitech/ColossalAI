@@ -13,6 +13,13 @@ COLOSSAL_SHARD="${COLOSSAL_SHARD:-1/1}"
 TESTS=(
     .github/workflows/scripts/example_checks/test_run_test_ci.py
     docker/torch213/test_verify_image.py
+    tests/test_benchmark/test_benchmark_failure_phase.py
+    tests/test_benchmark/test_benchmark_npu_runtime_metadata.py
+    tests/test_benchmark/test_benchmark_trace_evidence.py
+    tests/test_benchmark/test_benchmark_moe.py
+    tests/test_benchmark/test_benchmark_moe_path.py
+    tests/test_benchmark/test_benchmark_moe_report.py
+    tests/test_benchmark/test_benchmark_tp_batch.py
     tests/test_booster/test_plugin/test_qwen3_l1.py
     tests/test_booster/test_plugin/test_gemini_plugin_pin_memory_cpu.py
     tests/test_checkpoint_io/test_optimizer_safetensors_v2.py
@@ -20,6 +27,14 @@ TESTS=(
     tests/test_diffusion/test_objective.py
     tests/test_diffusion/test_categorical.py
     tests/test_infer/test_async_engine/test_request_tracer.py
+    tests/test_benchmark/test_benchmark_compare.py
+    tests/test_benchmark/test_benchmark_core.py
+    tests/test_benchmark/test_benchmark_search.py
+    tests/test_benchmark/test_benchmark_scaling.py
+    tests/test_benchmark/test_benchmark_tp_metrics.py
+    tests/test_benchmark/test_benchmark_npu_gmm_flops.py
+    tests/test_benchmark/test_benchmark_matmul_backward_flops.py
+    tests/test_benchmark/test_benchmark_global_flops.py
     tests/test_lazy/test_chatglm_cpu.py
     tests/test_moe/test_ep_moe_layer_cpu.py
     tests/test_numerics/test_numerics_acceptance.py
@@ -97,6 +112,8 @@ TESTS=(
     examples/worldmodel/cosmos3_harness/tests/test_run_control.py
     examples/worldmodel/cosmos3_harness/tests/test_training_hooks.py
     examples/worldmodel/cosmos3_harness/tests/test_training_metrics.py
+    tests/test_zero/test_low_level/test_offload_writeback_lifetime.py
+    tests/test_zero/test_low_level/test_offload_writeback_plugin_forwarding.py
 )
 
 if [[ ! "${COLOSSAL_SHARD}" =~ ^[0-9]+/[0-9]+$ ]]; then

@@ -23,6 +23,10 @@ micro-batch, scaling the device count, a comparison any one field (the plugin, t
 
 ## Quick start
 
+For the shared Qwen3-MoE backend and its TP1/TP2 ZeRO configurations, follow
+[MOE.md](MOE.md). These are explicit MoE-plugin measurements, separate from the
+generic `zero2_bf16` configuration below.
+
 ```bash
 python -m tests.kit.benchmark.run --entry transformers_llama_for_causal_lm --size 1b --config zero2_bf16 \
     --micro-batch 2 --weights random --out llama-1b.json

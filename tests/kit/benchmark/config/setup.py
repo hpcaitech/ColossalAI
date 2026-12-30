@@ -37,12 +37,20 @@ class Setup:
     def __post_init__(self):
         if self.config not in CONFIGS:
             raise ValueError(f"unknown config {self.config!r}; known: {sorted(CONFIGS)}")
+        if CONFIGS[self.config].moe and self.implementation == "colossalai_moe":
+            raise ValueError(
+                "MoE plugin configs replace experts through Shardformer; use implementation='default' "
+                "instead of applying colossalai_moe a second time"
+            )
         if self.weights not in WEIGHTS:
             raise ValueError(f"weights are one of {WEIGHTS}, not {self.weights!r}")
         if self.optimizer not in OPTIMIZERS:
             raise ValueError(f"unknown optimizer {self.optimizer!r}; known: {sorted(OPTIMIZERS)}")
         if self.devices < 1:
             raise ValueError(f"need at least one device, got {self.devices}")
+        tp_size = CONFIGS[self.config].tp_size
+        if self.devices % tp_size:
+            raise ValueError(f"device count {self.devices} must be divisible by TP size {tp_size}")
         if self.timed_steps < 1 or self.warmup_steps < 0 or self.profile_steps < 0:
             raise ValueError("need at least one timed step and no negative warmup or profiled steps")
 

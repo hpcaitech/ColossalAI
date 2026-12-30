@@ -35,16 +35,23 @@ jobs:
         run: pre-commit run --all-files --show-diff-on-failure
 
   cpu-unit:
-    # Two runners, not two workers on one: a hosted runner has 2 vCPUs, and several
-    # of these files spawn their own ranks. Splitting across machines is what helps.
-    name: CPU unit tests (${{ matrix.shard }}/2)
+    # Separate runners, not several workers on one: a hosted runner has 2 vCPUs, and
+    # several of these files spawn their own ranks. Splitting across machines is what helps.
+    # Four of them. At three, a slice's test step ran 505-816 s against the script's
+    # 15-minute cap: 816 s leaves 84 s, and one run did time out. The slices are cut by file
+    # count, not by cost, so one of them carries about 2.4x the lightest; a fourth slice moves
+    # that whole distribution down rather than evening it out, which is enough because no
+    # single file is large enough to set a floor (the heaviest, test_dist_muon.py, is ~127 s
+    # against an ideal 454 s per slice here). The cap stays at 15 minutes: it is the hang
+    # detector, and it only means something while an honest run finishes well inside it.
+    name: CPU unit tests (${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
-      # Report both slices: a failure in one must not cancel the other's result.
+      # Report every slice: a failure in one must not cancel the others' results.
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     env:
       CUDA_VISIBLE_DEVICES: ""
       FAST_MODE: "1"
@@ -71,7 +78,7 @@ jobs:
       - name: Run tests with CUDA unavailable
         env:
           COLOSSAL_RESULTS: ${{ runner.temp }}/colossalai-fork-pr-results
-          COLOSSAL_SHARD: ${{ matrix.shard }}/2
+          COLOSSAL_SHARD: ${{ matrix.shard }}/4
         run: bash .github/scripts/ci/run_cpu_unit_tests.sh
       - name: Upload CPU test report
         if: always()

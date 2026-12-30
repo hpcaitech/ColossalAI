@@ -27,6 +27,7 @@ from pathlib import Path
 
 # Directories that have been cleaned up and must stay device-agnostic, relative to the repo root.
 GUARDED = [
+    "colossalai/booster/mixed_precision",
     "colossalai/booster/plugin",
     "colossalai/checkpoint_io",
     "colossalai/multimodal",

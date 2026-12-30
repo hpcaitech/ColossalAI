@@ -15,7 +15,14 @@ import torch
 from torch import nn
 from torch.distributed.fsdp import MixedPrecision
 
-from colossalai.booster.plugin import GeminiPlugin, HybridParallelPlugin, LowLevelZeroPlugin, TorchDDPPlugin
+from colossalai.accelerator import get_accelerator
+from colossalai.booster.plugin import (
+    GeminiPlugin,
+    HybridParallelPlugin,
+    LowLevelZeroPlugin,
+    MoeHybridParallelPlugin,
+    TorchDDPPlugin,
+)
 from colossalai.booster.plugin.torch_fsdp_plugin import TorchFSDPPlugin
 
 
@@ -25,9 +32,9 @@ class PluginConfig:
     the matmuls run in, which selects the device's peak for MFU. A plain-PyTorch baseline has no plugin but a
     ``wrap_fn(model, device)`` that parallelizes the model itself.
 
-    Only HybridParallelPlugin (and GeminiPlugin with tensor parallelism, not used here) replaces the model's modules,
-    by a shardformer policy, when it boosts the model; DDP, LowLevelZeRO, FSDP and Gemini without tensor parallelism
-    train the model as built."""
+    HybridParallelPlugin and MoeHybridParallelPlugin (and GeminiPlugin with tensor parallelism, not used here)
+    replace the model's modules by a shardformer policy when boosting. DDP, LowLevelZeRO, FSDP and Gemini without
+    tensor parallelism train the model as built."""
 
     plugin_fn: Optional[Callable]
     dtype: str
@@ -37,6 +44,32 @@ class PluginConfig:
     takes_policy: bool = False
     # the plugin runs the optimizer on the CPU (offload): AdamW becomes HybridAdam (optimizers.for_cpu)
     cpu_optimizer: bool = False
+    # Physical ranks per model replica. The batch is shared within a TP group.
+    tp_size: int = 1
+    # Require the shared MoE layer and optimizer path, rather than native HF experts.
+    moe: bool = False
+
+
+def _moe_plugin(zero_stage, *, cpu_offload=False, tp_size=1, custom_policy=None, offload_writeback_cache=True):
+    accelerator = get_accelerator().name
+    if accelerator not in ("cuda", "npu"):
+        raise ValueError("MoE benchmark configurations require CUDA or NPU; CPU cannot run this device plugin")
+    plugin = MoeHybridParallelPlugin(
+        tp_size=tp_size,
+        pp_size=1,
+        ep_size=1,
+        zero_stage=zero_stage,
+        precision="bf16",
+        cpu_offload=cpu_offload,
+        overlap_communication=False,
+        overlap_allgather=False,
+        offload_writeback_cache=offload_writeback_cache,
+        custom_policy=custom_policy,
+    )
+    plugin.shard_config.extra_kwargs.update(
+        moe_backend="npu" if accelerator == "npu" else "torch", moe_combine_mode="hf_eager"
+    )
+    return plugin
 
 
 def _fsdp2():
@@ -95,6 +128,47 @@ CONFIGS: Dict[str, PluginConfig] = {
     # HybridParallelPlugin (no tensor or pipeline parallelism)
     "hybrid_zero2_bf16": PluginConfig(
         partial(HybridParallelPlugin, tp_size=1, pp_size=1, zero_stage=2, precision="bf16"), "bf16", takes_policy=True
+    ),
+    # Explicit shared-MoE paths, with HF-compatible combine on both accelerators.
+    "moe_zero1_bf16": PluginConfig(partial(_moe_plugin, 1), "bf16", takes_policy=True, moe=True),
+    "moe_zero2_bf16": PluginConfig(partial(_moe_plugin, 2), "bf16", takes_policy=True, moe=True),
+    "moe_zero1_bf16_offload": PluginConfig(
+        partial(_moe_plugin, 1, cpu_offload=True), "bf16", takes_policy=True, cpu_optimizer=True, moe=True
+    ),
+    "moe_zero2_bf16_offload": PluginConfig(
+        partial(_moe_plugin, 2, cpu_offload=True), "bf16", takes_policy=True, cpu_optimizer=True, moe=True
+    ),
+    "moe_tp2_zero1_bf16_offload": PluginConfig(
+        partial(_moe_plugin, 1, cpu_offload=True, tp_size=2),
+        "bf16",
+        takes_policy=True,
+        cpu_optimizer=True,
+        tp_size=2,
+        moe=True,
+    ),
+    "moe_tp2_zero2_bf16_offload": PluginConfig(
+        partial(_moe_plugin, 2, cpu_offload=True, tp_size=2),
+        "bf16",
+        takes_policy=True,
+        cpu_optimizer=True,
+        tp_size=2,
+        moe=True,
+    ),
+    "moe_tp2_zero1_bf16_offload_temporary_writeback": PluginConfig(
+        partial(_moe_plugin, 1, cpu_offload=True, tp_size=2, offload_writeback_cache=False),
+        "bf16",
+        takes_policy=True,
+        cpu_optimizer=True,
+        tp_size=2,
+        moe=True,
+    ),
+    "moe_tp2_zero2_bf16_offload_temporary_writeback": PluginConfig(
+        partial(_moe_plugin, 2, cpu_offload=True, tp_size=2, offload_writeback_cache=False),
+        "bf16",
+        takes_policy=True,
+        cpu_optimizer=True,
+        tp_size=2,
+        moe=True,
     ),
     # the built-in baseline, without ColossalAI
     "pytorch_fsdp2_bf16": PluginConfig(None, "bf16", wrap_fn=fsdp2_bf16),

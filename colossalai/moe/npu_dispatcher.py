@@ -23,6 +23,7 @@ from torch import Tensor
 from torch.distributed import ProcessGroup
 
 from ._combine import validate_combine_mode
+from ._npu_combine import NPU_HF_EAGER_MAX_TOP_K
 from ._operation import all_to_all_uneven
 from .dispatcher import DispatchOutput
 
@@ -120,8 +121,8 @@ class NPUAllToAllDispatcher:
             raise ValueError("topk_idx and hidden_states must have the same token count")
         if not 1 <= topk_idx.shape[1] <= _TOP_K_LIMIT:
             raise ValueError(f"top-k must be in [1, {_TOP_K_LIMIT}] for the NPU unpermute API")
-        if self.combine_mode == "hf_eager" and topk_idx.shape[1] > 8:
-            raise ValueError("NPU hf_eager combine currently supports top-k in [1, 8]")
+        if self.combine_mode == "hf_eager" and topk_idx.shape[1] > NPU_HF_EAGER_MAX_TOP_K:
+            raise ValueError(f"NPU hf_eager combine currently supports top-k in [1, {NPU_HF_EAGER_MAX_TOP_K}]")
         if topk_idx.numel() >= _INDEX_LIMIT:
             raise ValueError(f"topk_idx must contain fewer than {_INDEX_LIMIT} routing slots")
         if topk_idx.dtype not in (torch.int32, torch.int64):

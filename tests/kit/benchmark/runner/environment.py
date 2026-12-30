@@ -81,9 +81,18 @@ NPU_SMI_FIELDS = {
 def _physical_board(index: int) -> int:
     """The board npu-smi numbers, for this process's device ``index``.
 
-    ASCEND_RT_VISIBLE_DEVICES renumbers devices for the process as CUDA_VISIBLE_DEVICES does, while npu-smi counts
-    physical boards; unset, the two already agree. A list too short for the index is not this function's to
-    diagnose, so it falls back to the index rather than raising inside a report's environment capture."""
+    ACL resolves both the process's visibility and a container's restricted device mapping. The environment fallback
+    supports older ACL versions; a short visibility list falls back to the index as before."""
+    try:
+        import acl
+
+        logical, status = acl.rt.get_logic_dev_id_by_user_dev_id(index)
+        if status == 0:
+            physical, status = acl.rt.get_phy_dev_id_by_logic_dev_id(logical)
+            if status == 0:
+                return int(physical)
+    except (ImportError, AttributeError):
+        pass
     boards = [part.strip() for part in os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").split(",") if part.strip()]
     if index < len(boards) and boards[index].isdigit():
         return int(boards[index])
