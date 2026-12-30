@@ -8,6 +8,7 @@ from .distributed_adafactor import DistributedAdaFactor
 from .distributed_came import DistributedCAME
 from .distributed_galore import DistGaloreAdamW, DistGaloreAwamW
 from .distributed_lamb import DistributedLamb
+from .distributed_lars import DistributedLars
 from .fused_adam import FusedAdam
 from .fused_lamb import FusedLAMB
 from .fused_sgd import FusedSGD
@@ -29,6 +30,7 @@ __all__ = [
     "CPUAdam",
     "HybridAdam",
     "DistributedLamb",
+    "DistributedLars",
     "DistGaloreAdamW",
     "DistGaloreAwamW",
     "GaLoreAdamW",
@@ -46,6 +48,7 @@ __all__ = [
 optim2DistOptim = {
     GaLoreAdamW8bit: DistGaloreAdamW,
     Lamb: DistributedLamb,
+    Lars: DistributedLars,
     CAME: DistributedCAME,
     Adafactor: DistributedAdaFactor,
 }
