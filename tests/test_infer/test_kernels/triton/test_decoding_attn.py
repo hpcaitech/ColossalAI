@@ -193,5 +193,78 @@ def test_flash_decoding(
     numpy_allclose(out_torch, out_triton, atol=1e-3, rtol=rtol)
 
 
+@pytest.mark.skipif(not (HAS_TRITON and TRITON_CUDA_SUPPORT), reason="requires triton")
+@pytest.mark.parametrize("use_alibi_slopes", [False, True])
+def test_flash_decoding_fp16_no_dot_overflow(use_alibi_slopes: bool):
+    """FP16 Q*K dot reduction over HEAD_DIM=128 must accumulate in fp32 and not overflow to NaN."""
+    device = get_current_device()
+    block_size = 16
+    q = torch.full((1, 2, HEAD_DIM), 25.0, device=device, dtype=torch.float16)
+    k = torch.full((1, 2, block_size, HEAD_DIM), 25.0, device=device, dtype=torch.float16)
+    v = (
+        torch.arange(block_size, device=device, dtype=torch.float16)
+        .view(1, 1, block_size, 1)
+        .expand(1, 2, block_size, HEAD_DIM)
+        .contiguous()
+    )
+    block_tables = torch.zeros((1, 1), device=device, dtype=torch.int32)
+    kv_seq_len = torch.tensor([block_size], device=device, dtype=torch.int32)
+    alibi_slopes = get_alibi_slopes(2, device) if use_alibi_slopes else None
+
+    out = flash_decoding_attention(
+        q,
+        k,
+        v,
+        kv_seq_len,
+        block_tables,
+        block_size=block_size,
+        alibi_slopes=alibi_slopes,
+    ).view(1, 2, HEAD_DIM)
+
+    assert torch.isfinite(out).all(), "FP16 flash decoding overflowed to NaN/Inf"
+
+    scores = torch.einsum("bhd,bhkd->bhk", q.float(), k.float()) / (HEAD_DIM**0.5)
+    if alibi_slopes is not None:
+        rel_pos = torch.arange(block_size, device=device, dtype=torch.float32) - (block_size - 1)
+        scores = scores + alibi_slopes.view(1, 2, 1) * rel_pos.view(1, 1, block_size)
+    ref = torch.einsum("bhk,bhkd->bhd", torch.softmax(scores, dim=-1), v.float()).to(torch.float16)
+    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(not (HAS_TRITON and TRITON_CUDA_SUPPORT), reason="requires triton")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("use_alibi_slopes", [False, True])
+def test_flash_decoding_low_precision_fp32_accumulation(dtype: torch.dtype, use_alibi_slopes: bool):
+    """Low-precision Q*K and P*V reductions should accumulate in fp32 for accuracy parity with fp32 ref."""
+    torch.manual_seed(0)
+    device = get_current_device()
+    bsz, num_heads, block_size = 4, 4, 16
+    q = torch.randn((bsz, num_heads, HEAD_DIM), device=device, dtype=dtype) * 2.0
+    k = torch.randn((bsz, num_heads, block_size, HEAD_DIM), device=device, dtype=dtype) * 2.0
+    v = torch.randn((bsz, num_heads, block_size, HEAD_DIM), device=device, dtype=dtype) * 2.0
+    block_tables = torch.arange(bsz, device=device, dtype=torch.int32).unsqueeze(1)
+    kv_seq_len = torch.full((bsz,), block_size, device=device, dtype=torch.int32)
+    alibi_slopes = get_alibi_slopes(num_heads, device) if use_alibi_slopes else None
+
+    out = flash_decoding_attention(
+        q,
+        k,
+        v,
+        kv_seq_len,
+        block_tables,
+        block_size=block_size,
+        alibi_slopes=alibi_slopes,
+    ).view(bsz, num_heads, HEAD_DIM)
+
+    scores = torch.einsum("bhd,bhkd->bhk", q.float(), k.float()) / (HEAD_DIM**0.5)
+    if alibi_slopes is not None:
+        rel_pos = torch.arange(block_size, device=device, dtype=torch.float32) - (block_size - 1)
+        scores = scores + alibi_slopes.view(1, num_heads, 1) * rel_pos.view(1, 1, block_size)
+    ref = torch.einsum("bhk,bhkd->bhd", torch.softmax(scores, dim=-1), v.float())
+
+    atol, rtol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (5e-3, 5e-3)
+    torch.testing.assert_close(out.float(), ref, atol=atol, rtol=rtol)
+
+
 if __name__ == "__main__":
     test_flash_decoding(16, 32, 32, 16, 1, True, 1, use_alibi_slopes=False, use_new_kcache_layout=True)

@@ -104,7 +104,7 @@ def _flash_decoding_fwd_kernel(
     # NOTE a trick to come across triton's requirement that values in both first and second input shapes must be >= 16,
     # Multiplying two tensors with shapes [1, d] * [d, block_size] will fail.
     # Refer to https://github.com/openai/triton/discussions/895
-    S_ij += tl.sum(q[None, :] * k_cur_block, 1)
+    S_ij += tl.sum(q[None, :].to(tl.float32) * k_cur_block.to(tl.float32), 1)
     S_ij *= sm_scale
     S_ij += tl.where(block_start_kv * BLOCK_KV + offsets_block < cur_kv_seq_len, 0, float("-inf"))
 
@@ -112,8 +112,7 @@ def _flash_decoding_fwd_kernel(
     S_ij -= m
     p_ij_hat = tl.exp(S_ij)
     l_i = tl.sum(p_ij_hat, 0)
-    p_ij_hat = p_ij_hat.to(v_cur_block.type.element_ty)
-    acc += tl.sum(v_cur_block * p_ij_hat[:, None], 0)
+    acc += tl.sum(v_cur_block.to(tl.float32) * p_ij_hat[:, None], 0)
     acc = acc / l_i
 
     offsets_mid_o = (
@@ -226,7 +225,7 @@ def _alibi_flash_decoding_fwd_kernel(
     # NOTE a trick to come across triton's requirement that values in both first and second input shapes must be >= 16,
     # Multiplying two tensors with shapes [1, d] * [d, block_size] will fail.
     # Refer to https://github.com/openai/triton/discussions/895
-    S_ij += tl.sum(q[None, :] * k_cur_block, 1)
+    S_ij += tl.sum(q[None, :].to(tl.float32) * k_cur_block.to(tl.float32), 1)
     S_ij *= sm_scale
     S_ij -= alibi_slope * (cur_kv_seq_len - 1 - position_k_offset)
     S_ij = tl.where(cur_kv_seq_len > position_k_offset, S_ij, float("-inf"))
@@ -235,8 +234,7 @@ def _alibi_flash_decoding_fwd_kernel(
     S_ij -= m
     p_ij_hat = tl.exp(S_ij)
     l_i = tl.sum(p_ij_hat, 0)
-    p_ij_hat = p_ij_hat.to(v_cur_block.type.element_ty)
-    acc += tl.sum(v_cur_block * p_ij_hat[:, None], 0)
+    acc += tl.sum(v_cur_block.to(tl.float32) * p_ij_hat[:, None], 0)
     acc = acc / l_i
 
     offsets_mid_o = (
