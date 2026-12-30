@@ -271,6 +271,30 @@ def test_orscale_state_dict_round_trip():
         torch.testing.assert_close(q, p, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+@pytest.mark.parametrize("variant", ["orscale", "orscale_lm"])
+def test_orscale_resumes_with_float32_momentum(dtype, variant):
+    """Loading a checkpoint must preserve the accumulated momentum before the next update."""
+    gen = torch.Generator().manual_seed(17)
+    p = nn.Parameter(torch.randn(12, 16, generator=gen, dtype=dtype))
+    optimizer = OrScale([p], variant=variant)
+    for _ in range(2):
+        p.grad = torch.randn(p.shape, generator=gen, dtype=dtype)
+        optimizer.step()
+
+    q = nn.Parameter(p.detach().clone())
+    resumed = OrScale([q], variant=variant)
+    resumed.load_state_dict(copy.deepcopy(optimizer.state_dict()))
+    expected = optimizer.state[p]["momentum_buffer"]
+    assert expected.dtype == torch.float32
+    torch.testing.assert_close(resumed.state[q]["momentum_buffer"], expected, rtol=0, atol=0)
+
+    p.grad = q.grad = torch.randn(p.shape, generator=gen, dtype=dtype)
+    optimizer.step()
+    resumed.step()
+    torch.testing.assert_close(q, p, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "kwargs, match",
     [
