@@ -81,22 +81,31 @@ def _flash_decoding_fwd_kernel(
     q = tl.load(Q + offsets_q)
     cur_kv_head_idx = cur_head_idx // kv_group_num
     offset_kvcache = cur_block_id * stride_kcb + cur_kv_head_idx * stride_kch
+    offset_vcache = cur_block_id * stride_vcb + cur_kv_head_idx * stride_vch
     offsets_k = (
         offset_kvcache
         + (offsets_dmodel[None, :] // x) * stride_kcsplit_x
         + (offsets_dmodel[None, :] % x) * stride_kcd
         + offsets_block[:, None] * stride_kcs
     )
-    k_cur_block = tl.load(KCache + offsets_k)
+    k_cur_block = tl.load(
+        KCache + offsets_k,
+        mask=offsets_block[:, None] < cur_occupied_size,
+        other=0.0,
+    )
     V_block_ptr = tl.make_block_ptr(
-        base=VCache + offset_kvcache,
+        base=VCache + offset_vcache,
         shape=(cur_occupied_size, HEAD_DIM),
         strides=(stride_vcs, stride_vcd),
         offsets=(0, 0),
         block_shape=(BLOCK_SIZE, HEAD_DIM),
         order=(0, 1),
     )
-    v_cur_block = tl.load(V_block_ptr)
+    v_cur_block = tl.load(
+        V_block_ptr,
+        boundary_check=(0,),
+        padding_option="zero",
+    )
     acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
     # use block size of the paged/blocked kv cache
     S_ij = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
@@ -150,6 +159,10 @@ def _alibi_flash_decoding_fwd_kernel(
     stride_cacheh,
     stride_cachebs,
     stride_cached,
+    stride_vcb,
+    stride_vch,
+    stride_vcs,
+    stride_vcd,
     stride_bts,
     stride_btb,
     stride_mid_ot,
@@ -197,7 +210,9 @@ def _alibi_flash_decoding_fwd_kernel(
     tl.device_assert(cur_occupied_size >= 0)
 
     cur_kv_head_idx = cur_head_idx // KV_GROUPS
+
     offset_kvcache = cur_block_id * stride_cacheb + cur_kv_head_idx * stride_cacheh
+    offset_vcache = cur_block_id * stride_vcb + cur_kv_head_idx * stride_vch
     K_block_ptr = tl.make_block_ptr(
         base=KCache + offset_kvcache,
         shape=(cur_occupied_size, HEAD_DIM),
@@ -207,15 +222,24 @@ def _alibi_flash_decoding_fwd_kernel(
         order=(0, 1),
     )
     V_block_ptr = tl.make_block_ptr(
-        base=VCache + offset_kvcache,
+        base=VCache + offset_vcache,
         shape=(cur_occupied_size, HEAD_DIM),
-        strides=(stride_cachebs, stride_cached),
+        strides=(stride_vcs, stride_vcd),
         offsets=(0, 0),
         block_shape=(BLOCK_SIZE, HEAD_DIM),
         order=(0, 1),
     )
-    k_cur_block = tl.load(K_block_ptr)
-    v_cur_block = tl.load(V_block_ptr)
+    k_cur_block = tl.load(
+        K_block_ptr,
+        boundary_check=(0,),
+        padding_option="zero",
+    )
+
+    v_cur_block = tl.load(
+        V_block_ptr,
+        boundary_check=(0,),
+        padding_option="zero",
+    )
     acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
     # use block size of the paged/blocked kv cache
     S_ij = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
@@ -440,6 +464,10 @@ def flash_decoding_attention(
             k_cache.stride(1),
             k_cache.stride(2),
             k_cache.stride(3),
+            v_cache.stride(0),
+            v_cache.stride(1),
+            v_cache.stride(2),
+            v_cache.stride(3),
             block_tables.stride(0),
             block_tables.stride(1),
             mid_output.stride(0),
