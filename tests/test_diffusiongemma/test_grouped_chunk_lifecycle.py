@@ -2,6 +2,7 @@
 
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -49,7 +50,8 @@ def grouped_reference(tokens, weights, *, offs):
     return torch.cat([tokens[begin:end] @ weights[i] for i, (begin, end) in enumerate(zip(boundaries, boundaries[1:]))])
 
 
-def test_grouped_weights_are_gathered_before_saved_views_are_unpacked():
+@pytest.mark.parametrize("split_gate_up", [False, True])
+def test_grouped_weights_are_gathered_before_saved_views_are_unpacked(split_gate_up):
     torch.manual_seed(17)
     tokens = torch.randn(5, 4, dtype=torch.float64, requires_grad=True)
     gate_up = torch.randn(2, 6, 4, dtype=torch.float64, requires_grad=True)
@@ -64,12 +66,17 @@ def test_grouped_weights_are_gathered_before_saved_views_are_unpacked():
     with patch.object(torch, "_grouped_mm", grouped_reference, create=True):
         # Explicit math without parameter hooks or private production helpers.
         offsets = counts.cumsum(0).to(torch.int32)
-        gate, up = grouped_reference(tokens, gate_up.transpose(1, 2), offs=offsets).chunk(2, -1)
+        if split_gate_up:
+            gate_weight, up_weight = gate_up.chunk(2, 1)
+            gate = grouped_reference(tokens, gate_weight.transpose(1, 2), offs=offsets)
+            up = grouped_reference(tokens, up_weight.transpose(1, 2), offs=offsets)
+        else:
+            gate, up = grouped_reference(tokens, gate_up.transpose(1, 2), offs=offsets).chunk(2, -1)
         expected = grouped_reference(F.silu(gate) * up, down.transpose(1, 2), offs=offsets)
         expected.square().sum().backward()
         try:
             with ColoParamOpHookManager.use_hooks(hook):
-                actual = GroupedMMExperts._mlp(inputs[0], counts, inputs[1], inputs[2], F.silu)
+                actual = GroupedMMExperts._mlp(inputs[0], counts, inputs[1], inputs[2], F.silu, split_gate_up)
                 with torch._C.DisableTorchFunction():
                     assert all(p.untyped_storage().nbytes() == 0 for p in inputs[1:])
                 actual.square().sum().backward()

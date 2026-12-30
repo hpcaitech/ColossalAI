@@ -5,6 +5,7 @@ class LLaDA2MoeModelLMPolicy(NativeRemotePolicy):
     """Preserve the official LLaDA2.1/2.2 MoE and same-position label semantics."""
 
     family = "llada2_moe"
+    supports_gradient_checkpointing = True
 
     def config_sanity_check(self):
         super().config_sanity_check()

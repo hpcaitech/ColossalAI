@@ -1,7 +1,7 @@
 """Offline, pinned tiny fixtures for LLaDA/LLaDA2/Ouro.
 
 Importing this module neither downloads code nor imports any remote model.
-LLaDA snapshots must be prepared before construction; Ouro also has pinned
+The LLaDA-8B snapshot must be prepared before construction. LLaDA2 and Ouro have pinned
 source-only fixtures for offline CI.
 These fixtures are independent of the broad model-zoo dependency imports.
 """
@@ -89,9 +89,10 @@ def load_remote_classes(key):
     try:
         path = snapshot_download(repo, revision=revision, local_files_only=True)
     except LocalEntryNotFoundError:
-        # Source-only, verbatim Apache-2.0 snapshots make Ouro CI independent
+        # Source-only, verbatim Apache-2.0 snapshots make LLaDA2 and Ouro CI independent
         # of network access and host caches. Never fall back to another revision.
-        fixture = Path(__file__).resolve().parents[1] / "fixtures" / "ouro" / key
+        family = "llada2" if key.startswith("llada2") else "ouro"
+        fixture = Path(__file__).resolve().parents[1] / "fixtures" / family / key
         if not (fixture / "manifest.json").is_file():
             raise
         manifest = json.loads((fixture / "manifest.json").read_text())

@@ -1,0 +1,10 @@
+{
+  "repository": "inclusionAI/LLaDA2.1-mini",
+  "revision": "20e64e2ad21644d0e5248586ed9c942cdd45de0f",
+  "license": "Apache-2.0",
+  "sha256": {
+    "config.json": "6b1db3737e1d173a0326cd0bb740d7ae81515f5ea9468903fa008dadca9cffde",
+    "configuration_llada2_moe.py": "618ba95f31bcdd08fd5f92d47d7a3404c5dd5e24bef1c3847f7126025dc263e4",
+    "modeling_llada2_moe.py": "fe5c809d4d0e3e489eff649a976300daaf0f1086dd411ef72da602fa8097be46"
+  }
+}
