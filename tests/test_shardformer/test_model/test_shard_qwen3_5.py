@@ -46,6 +46,14 @@ ZOO_ENTRIES = {
     "transformers_qwen3_5_ratio2_untied_for_causal_lm",
     "transformers_qwen3_5_ratio3_untied_for_causal_lm",
     "transformers_qwen3_5_for_conditional_generation",
+    "transformers_qwen3_5_9b_text",
+}
+GDN_TINY_ENTRIES = {
+    "transformers_qwen3_5_0_8b_tiny",
+    "transformers_qwen3_5_0_8b_tiny_conditional",
+    "transformers_qwen3_5_2b_tiny",
+    "transformers_qwen3_5_2b_tiny_conditional",
+    "transformers_qwen3_5_27b_tiny_conditional",
 }
 # the TINY_VISION tower plus its merger, pinned so deleting the tower fails instead of passing
 VISION_PARAMS = 33
@@ -136,7 +144,12 @@ def test_model_zoo_entries_do_not_leak_into_qwen3():
     from tests.kit.model_zoo import model_zoo
 
     entries = model_zoo.get_sub_registry("transformers_qwen3_5", exclude="transformers_qwen3_5_moe")
-    assert set(entries) == ZOO_ENTRIES
+    from tests.kit.model_zoo.transformers.qwen3_5_fused import FUSED_ENTRIES_ENABLED
+
+    expected = ZOO_ENTRIES | GDN_TINY_ENTRIES
+    if FUSED_ENTRIES_ENABLED:
+        expected.update(f"{name}_fused" for name in GDN_TINY_ENTRIES)
+    assert set(entries) == expected
     assert all(name.startswith("transformers_qwen3_5") for name in entries)
 
     # get_sub_registry matches by substring, so "transformers_qwen3" also matches these names
