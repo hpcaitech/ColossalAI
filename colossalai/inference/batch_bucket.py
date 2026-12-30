@@ -114,10 +114,12 @@ class BatchBucket:
 
     @property
     def batch_token_ids(self) -> List[List[int]]:
-        out = []
-        for seq in self.seqs_li:
-            out.append(seq.input_token_id + seq.output_token_id)
-        return out
+        # Compaction can move a sequence to a different batch slot.
+        token_ids = [[] for _ in range(self.current_batch_size)]
+        for seq_id, batch_index in self._sequences_indexes.items():
+            seq = self._sequences_dict[seq_id]
+            token_ids[batch_index] = seq.input_token_id + seq.output_token_id
+        return token_ids
 
     def streamingllm_update_batch(self, start_token_size: int, generated_token_size: int):
         """
