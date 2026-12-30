@@ -69,40 +69,52 @@ class _FlopCounter(FlopCounterMode):
         return super()._count_flops(func_packet, out, args, kwargs)
 
 
-def _detach_leaf(tensor: Any) -> Any:
+def _detach_leaf(tensor: Any, requires_grad: bool) -> Any:
     if not isinstance(tensor, torch.Tensor):
         return tensor
     detached = tensor.detach()
-    if tensor.requires_grad:
+    if requires_grad:
         detached.requires_grad_(True)
     return detached
 
 
 class _UncountedSDPA(torch.autograd.Function):
     """Run ``scaled_dot_product_attention`` with ``FlopCounterMode`` paused in both forward and backward so a
-    math-SDPA fallback (which decomposes into ``bmm``) is not counted on top of :class:`AttentionCounter`."""
+    math-SDPA fallback (which decomposes into ``bmm``) is not counted on top of :class:`AttentionCounter`.
+
+    Forward runs under ``Function.forward``'s default ``no_grad`` context and stores inputs with
+    ``ctx.save_for_backward`` rather than capturing a nested autograd graph, so non-reentrant
+    ``torch.utils.checkpoint`` unpacks saved tensors in the outer autograd context instead of inside a nested
+    ``torch.autograd.grad`` call.
+    """
 
     @staticmethod
     def forward(ctx, counter, sdpa_fn, kwargs, query, key, value, attn_mask):
-        detached = tuple(_detach_leaf(t) for t in (query, key, value, attn_mask))
-        with torch.enable_grad(), counter.paused():
-            out = sdpa_fn(detached[0], detached[1], detached[2], attn_mask=detached[3], **kwargs)
+        with counter.paused():
+            out = sdpa_fn(query, key, value, attn_mask=attn_mask, **kwargs)
         ctx.counter = counter
-        ctx.req_indices = [i for i, t in enumerate(detached) if isinstance(t, torch.Tensor) and t.requires_grad]
-        ctx.req_tensors = tuple(detached[i] for i in ctx.req_indices)
-        ctx.out = out
-        return out.detach()
+        ctx.sdpa_fn = sdpa_fn
+        ctx.kwargs = kwargs
+        ctx.save_for_backward(query, key, value, attn_mask)
+        return out
 
     @staticmethod
     def backward(ctx, grad_out):
+        saved = ctx.saved_tensors
+        req_flags = ctx.needs_input_grad[3:]
         grads = [None, None, None, None]
-        if ctx.req_tensors and ctx.out.requires_grad:
+        req_indices = [i for i, req in enumerate(req_flags) if req and isinstance(saved[i], torch.Tensor)]
+        if req_indices:
+            detached = tuple(_detach_leaf(t, req) for t, req in zip(saved, req_flags))
+            req_tensors = tuple(detached[i] for i in req_indices)
             with torch.enable_grad(), ctx.counter.paused():
-                computed = torch.autograd.grad(ctx.out, ctx.req_tensors, grad_out)
-            for idx, grad in zip(ctx.req_indices, computed):
+                out = ctx.sdpa_fn(detached[0], detached[1], detached[2], attn_mask=detached[3], **ctx.kwargs)
+                if out.requires_grad:
+                    computed = torch.autograd.grad(out, req_tensors, grad_out)
+                else:
+                    computed = (None,) * len(req_indices)
+            for idx, grad in zip(req_indices, computed):
                 grads[idx] = grad
-        ctx.out = None
-        ctx.req_tensors = None
         return (None, None, None, *grads)
 
 
