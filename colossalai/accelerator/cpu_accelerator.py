@@ -55,10 +55,8 @@ class CpuAccelerator(BaseAccelerator):
         raise RuntimeError("this method is not supported for cpu accelerator")
 
     def synchronize(self, device: Union[torch.device, int] = None):
-        """
-        Synchronize the current process.
-        """
-        raise RuntimeError("this method is not supported for cpu accelerator")
+        """No-op because CPU execution is synchronous and device is ignored."""
+        return None
 
     def is_available(self):
         """
