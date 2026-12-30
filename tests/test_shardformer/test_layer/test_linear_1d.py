@@ -10,6 +10,7 @@ import colossalai
 from colossalai.lazy import LazyInitContext
 from colossalai.pipeline.weight_grad_store import WeightGradStore
 from colossalai.shardformer.layer import Linear1D_Col, Linear1D_Row, LinearWithGradAccum
+from colossalai.shardformer.layer.utils import SeqParallelUtils
 from colossalai.tensor.d_tensor import is_distributed_tensor
 from colossalai.testing import parameterize, rerun_if_address_is_in_use, spawn
 
@@ -111,6 +112,11 @@ def check_linear_1d_row(lazy_init: bool, seq_parallel_mode: bool):
     rank = dist.get_rank()
     target_grad = torch.chunk(linear.weight.grad, 2, dim=1)[rank]
     assert_close(target_grad, linear_row.weight.grad)
+
+    # the bias is added after the sequence is reduce-scattered, so each rank holds part of its gradient
+    # until the plugin's sequence-parallel sync sums the parameters marked as partially derived
+    SeqParallelUtils.allreduce_partial_data_grad(process_group=dist.group.WORLD, model=linear_row)
+    assert_close(linear.bias.grad, linear_row.bias.grad)
 
     # check the input gradients
     assert x_for_shard.grad is not None

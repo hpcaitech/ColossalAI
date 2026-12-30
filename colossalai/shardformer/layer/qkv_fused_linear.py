@@ -36,7 +36,7 @@ from ._operation import (
     split_forward_gather_backward,
 )
 from .parallel_module import ParallelModule
-from .utils import create_randomizer_with_offset, is_share_sp_tp
+from .utils import SeqParallelUtils, create_randomizer_with_offset, is_share_sp_tp
 
 __all__ = [
     "FusedLinear1D_Col",
@@ -509,6 +509,11 @@ class GPT2FusedLinearConv1D_Row(ParallelModule):
                 self.bias = bias_
         else:
             self.bias = None
+
+        if self.bias is not None and is_share_sp_tp(seq_parallel_mode):
+            # The output is reduce-scattered over the sequence before the bias is added, so each rank adds the
+            # bias to its own part of the sequence only: its gradient is partial and must be summed like a norm's.
+            SeqParallelUtils.marked_as_sp_partial_derived_param(self.bias)
 
         if weight is None:
             # init weights
@@ -1100,6 +1105,11 @@ class FusedLinear1D_Row(ParallelModule):
                 self.bias = bias_
         else:
             self.bias = None
+
+        if self.bias is not None and is_share_sp_tp(seq_parallel_mode):
+            # The output is reduce-scattered over the sequence before the bias is added, so each rank adds the
+            # bias to its own part of the sequence only: its gradient is partial and must be summed like a norm's.
+            SeqParallelUtils.marked_as_sp_partial_derived_param(self.bias)
 
         if weight is None:
             with self.randomizer.fork_rng(enable_cpu=True):

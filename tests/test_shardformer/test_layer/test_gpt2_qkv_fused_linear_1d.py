@@ -11,6 +11,7 @@ from colossalai.lazy import LazyInitContext
 from colossalai.pipeline.weight_grad_store import WeightGradStore
 from colossalai.shardformer.layer import GPT2FusedLinearConv, GPT2FusedLinearConv1D_Col, GPT2FusedLinearConv1D_Row
 from colossalai.shardformer.layer.qkv_fused_linear import split_fused_qkv_in_gpt2_style
+from colossalai.shardformer.layer.utils import SeqParallelUtils
 from colossalai.testing import parameterize, rerun_if_address_is_in_use, spawn
 
 # This code is copied from https://github.com/huggingface/transformers
@@ -117,6 +118,10 @@ def check_linear_conv_1d_row(lazy_init: bool, seq_parallel_mode: bool):
     rank = dist.get_rank()
     target_grad = torch.chunk(linear.weight.grad, 2, dim=0)[rank]
     assert_close(target_grad, linear_row.weight.grad)
+
+    # the bias is added after the sequence is reduce-scattered: summed by the plugin's sequence-parallel sync
+    SeqParallelUtils.allreduce_partial_data_grad(process_group=dist.group.WORLD, model=linear_row)
+    assert_close(linear.bias.grad, linear_row.bias.grad)
 
 
 def check_linear_conv_1d_without_weight_grad_store(lazy_init: bool, seq_parallel_mode: str):
