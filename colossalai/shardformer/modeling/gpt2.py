@@ -20,6 +20,7 @@ from transformers.models.gpt2.modeling_gpt2 import (
 )
 from transformers.utils import logging
 
+from colossalai._compat import is_transformers_v5
 from colossalai.pipeline.stage_manager import PipelineStageManager
 from colossalai.shardformer.layer import ColoAttention, RingAttention
 from colossalai.shardformer.layer._operation import gather_sp_output, split_forward_gather_backward
@@ -39,7 +40,32 @@ def _get_attention_mask(
     attention_mask: Optional[torch.FloatTensor],
     encoder_hidden_states: Optional[torch.Tensor],
     encoder_attention_mask: Optional[torch.FloatTensor],
+    position_ids: Optional[torch.LongTensor] = None,
 ) -> Tuple[Optional[Union[torch.Tensor, dict]], Optional[Union[torch.Tensor, dict]]]:
+    if is_transformers_v5() and not shard_config.enable_flash_attention:
+        from transformers.masking_utils import create_bidirectional_mask, create_causal_mask
+
+        # Native HF5 GPT2 attention expects causality and padding in the same mask.
+        mask_inputs = hidden_states
+        if shard_config.enable_sequence_parallelism and attention_mask is not None:
+            # Later stages receive a sequence shard. Mask construction only needs its full shape.
+            mask_inputs = hidden_states[:, :1].expand(-1, attention_mask.size(-1), -1)
+        causal_mask = create_causal_mask(
+            config=self.config,
+            inputs_embeds=mask_inputs,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            position_ids=position_ids,
+        )
+        if encoder_hidden_states is not None:
+            encoder_attention_mask = create_bidirectional_mask(
+                config=self.config,
+                inputs_embeds=mask_inputs,
+                attention_mask=encoder_attention_mask,
+                encoder_hidden_states=encoder_hidden_states,
+            )
+        return causal_mask, encoder_attention_mask
+
     # Received input is already split for non-first pipeline stages,
     # but attn mask isn't
     batch_size = hidden_states.size(0)
@@ -179,11 +205,12 @@ class GPT2PipelineForwards:
             hidden_states = hidden_states.view((-1,) + hidden_states.shape[-2:])
             hidden_states.shape[0]
 
-        # Prepare head mask if needed
-        # 1.0 in head_mask indicate we keep the head
-        # attention_probs has shape bsz x n_heads x N x N
-        # head_mask has shape n_layer x batch x n_heads x N x N
-        head_mask = self.get_head_mask(head_mask, self.config.n_layer)
+        hf5 = is_transformers_v5()
+        if not hf5:
+            head_mask = self.get_head_mask(head_mask, self.config.n_layer)
+        elif head_mask is not None:
+            logger.warning_once("Ignoring head_mask because Transformers v5 removed GPT2 head masking.")
+            head_mask = None
 
         if disable_pp or stage_manager.is_first_stage():
             if position_ids is None:
@@ -207,6 +234,7 @@ class GPT2PipelineForwards:
             attention_mask,
             encoder_hidden_states,
             encoder_attention_mask,
+            position_ids,
         )
 
         if self.gradient_checkpointing and self.training:
@@ -255,7 +283,8 @@ class GPT2PipelineForwards:
 
         for i in range(start_idx, end_idx):
             block = self.h[i]
-            torch.cuda.set_device(hidden_states.device)
+            if hidden_states.is_cuda:
+                torch.cuda.set_device(hidden_states.device)
             # Ensure that attention_mask is always on the same device as hidden_states
             if torch.is_tensor(attn_kwargs):
                 attn_kwargs = attn_kwargs.to(hidden_states.device)
@@ -263,6 +292,19 @@ class GPT2PipelineForwards:
                 head_mask = head_mask.to(hidden_states.device)
             if output_hidden_states:
                 all_hidden_states = all_hidden_states + (hidden_states,)
+
+            if hf5:
+                # GPT2Block handles gradient checkpointing itself and returns the full batch tensor.
+                hidden_states = block(
+                    hidden_states,
+                    None,
+                    attn_kwargs,
+                    encoder_hidden_states,
+                    encoder_attention_mask=encoder_attention_mask,
+                    use_cache=False,
+                    position_ids=position_ids,
+                )
+                continue
 
             if self.gradient_checkpointing and self.training:
                 outputs = self._gradient_checkpointing_func(
