@@ -11,10 +11,11 @@ if not is_transformers_v5():
     pytest.skip("HF5 pipeline contracts", allow_module_level=True)
 
 import torch
-from transformers import MixtralConfig, MixtralModel
+from transformers import GPT2Config, GPT2Model, MixtralConfig, MixtralModel
 
 from colossalai.shardformer import ShardConfig
 from colossalai.shardformer.modeling._mixtral_tf5 import MixtralPipelineForwards
+from colossalai.shardformer.modeling.gpt2 import GPT2PipelineForwards
 from colossalai.shardformer.policies._deepseek_v3_tf5 import DeepseekV3ModelPolicy
 from colossalai.shardformer.shard.utils import set_tensors_to_none
 from tests.test_shardformer.test_hf5_compat.test_integrated_core import model_and_data
@@ -29,6 +30,46 @@ def stage(index, total=2):
         distribute_layers=lambda count: [count // total] * total,
         get_stage_index=lambda counts: (sum(counts[:index]), sum(counts[: index + 1])),
     )
+
+
+@pytest.mark.parametrize("backend", ["eager", "sdpa"])
+def test_gpt2_pp_matches_native_blocks(backend):
+    """Compare both rows and their gradients after two serial GPT2 pipeline stages."""
+    config = GPT2Config(
+        vocab_size=64,
+        n_embd=16,
+        n_layer=2,
+        n_head=2,
+        n_positions=16,
+        bos_token_id=1,
+        eos_token_id=2,
+        use_cache=False,
+        attn_implementation=backend,
+    )
+    model = GPT2Model(config).eval()
+    candidate = copy.deepcopy(model)
+    shard_config = ShardConfig(enable_tensor_parallelism=False)
+    tokens = torch.tensor([[1, 3, 4, 5], [1, 6, 7, 8]])
+    mask = torch.tensor([[1, 1, 1, 1], [1, 0, 1, 1]])
+    expected = model(input_ids=tokens, attention_mask=mask).last_hidden_state
+
+    hidden = {}
+    for index in range(2):
+        hidden = GPT2PipelineForwards.gpt2_model_forward(
+            candidate,
+            input_ids=tokens if index == 0 else None,
+            attention_mask=mask,
+            stage_manager=stage(index),
+            stage_index=(index, index + 1),
+            force_sp_gather=False,
+            shard_config=shard_config,
+            **hidden,
+        )
+    actual = hidden.last_hidden_state
+    torch.testing.assert_close(actual, expected)
+    expected[:, -1, 0].sum().backward()
+    actual[:, -1, 0].sum().backward()
+    torch.testing.assert_close(candidate.wte.weight.grad, model.wte.weight.grad)
 
 
 @pytest.mark.parametrize("backend", ["eager", "sdpa"])
