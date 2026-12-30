@@ -695,6 +695,6 @@ class MoeHybridParallelPlugin(HybridParallelPlugin):
             if isinstance(optim, DistributedOptim):
                 shard_to_param = optimizer.get_master_to_working_map() if is_zero else {}
                 padding_map = optimizer.get_param_padding_map() if is_zero else defaultdict(int)
-                optim.setup_distributed(self.tp_group, self.dp_group, shard_to_param, padding_map, is_zero)
+                optim.setup_distributed(self.tp_group, self.mixed_dp_group, shard_to_param, padding_map, is_zero)
 
         return model, optimizer, criterion, dataloader, lr_scheduler

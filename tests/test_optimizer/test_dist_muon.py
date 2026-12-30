@@ -3,6 +3,7 @@ import tempfile
 from contextlib import contextmanager
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -11,11 +12,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import colossalai
+from colossalai.accelerator import get_accelerator
 from colossalai.booster import Booster
-from colossalai.booster.plugin import GeminiPlugin, LowLevelZeroPlugin, TorchFSDPPlugin
+from colossalai.booster.plugin import (
+    GeminiPlugin,
+    HybridParallelPlugin,
+    LowLevelZeroPlugin,
+    MoeHybridParallelPlugin,
+    TorchFSDPPlugin,
+)
 from colossalai.logging import disable_existing_loggers
-from colossalai.nn.optimizer import Muon, OrScale
+from colossalai.nn.optimizer import Lamb, Muon, OrScale
 from colossalai.nn.optimizer.muon import zeropower_via_newtonschulz
+from colossalai.shardformer.policies.base_policy import Policy
 from colossalai.testing import free_port, rerun_if_address_is_in_use, spawn
 from tests.kit.numerics import NumericsSpec, Trace, judge_equal, judge_relative_bound
 from tests.kit.numerics.capture.training import prepare, run_steps
@@ -402,3 +411,209 @@ def run_plugins(rank, world_size, port):
 @rerun_if_address_is_in_use()
 def test_plugins_with_muon_and_orscale():
     spawn(run_plugins, 1)
+
+
+class _NoopPolicy(Policy):
+    def config_sanity_check(self):
+        pass
+
+    def preprocess(self):
+        return self.model
+
+    def module_policy(self):
+        return {}
+
+    def postprocess(self):
+        return self.model
+
+
+def _make_hybrid_test_model():
+    torch.manual_seed(0)
+    return nn.Sequential(nn.Linear(8, 6), nn.ReLU(), nn.Linear(6, 4))
+
+
+def run_hybrid_shard_group_wiring(rank, world_size, port, plugin_kinds):
+    with gloo_process_group(rank, world_size, port):
+        for plugin_kind in plugin_kinds:
+            if plugin_kind == "sp_all_to_all":
+                plugin = HybridParallelPlugin(
+                    tp_size=1,
+                    pp_size=1,
+                    sp_size=2,
+                    enable_sequence_parallelism=True,
+                    sequence_parallelism_mode="all_to_all",
+                    zero_stage=1,
+                    precision="bf16",
+                    custom_policy=_NoopPolicy(),
+                )
+                expected_group = plugin.shard_group
+                target_cls = "colossalai.booster.plugin.hybrid_parallel_plugin.HybridParallelZeroOptimizer"
+            elif plugin_kind == "sp_ring_attn":
+                plugin = HybridParallelPlugin(
+                    tp_size=1,
+                    pp_size=1,
+                    sp_size=2,
+                    enable_sequence_parallelism=True,
+                    sequence_parallelism_mode="ring_attn",
+                    zero_stage=1,
+                    precision="bf16",
+                    custom_policy=_NoopPolicy(),
+                )
+                expected_group = plugin.shard_group
+                target_cls = "colossalai.booster.plugin.hybrid_parallel_plugin.HybridParallelZeroOptimizer"
+            elif plugin_kind == "hsdp":
+                plugin = HybridParallelPlugin(
+                    tp_size=1,
+                    pp_size=1,
+                    zero_stage=1,
+                    hsdp_shard_size=2,
+                    precision="bf16",
+                    custom_policy=_NoopPolicy(),
+                )
+                expected_group = plugin.shard_group
+                target_cls = "colossalai.booster.plugin.hybrid_parallel_plugin.HybridParallelZeroOptimizer"
+            else:
+                plugin = MoeHybridParallelPlugin(
+                    tp_size=1,
+                    pp_size=1,
+                    ep_size=1,
+                    sp_size=2,
+                    enable_sequence_parallelism=True,
+                    sequence_parallelism_mode="all_to_all",
+                    zero_stage=1,
+                    precision="bf16",
+                    custom_policy=_NoopPolicy(),
+                )
+                expected_group = plugin.mixed_dp_group
+                target_cls = "colossalai.booster.plugin.moe_hybrid_parallel_plugin.MoeHybridParallelZeroOptimizer"
+
+            assert expected_group is not plugin.dp_group
+            assert dist.get_world_size(expected_group) == 2
+
+            captured = {}
+
+            class _StubZeroOptimizer:
+                def __init__(self, optimizer, *args, dp_process_group=None, **kwargs):
+                    self.optim = optimizer
+                    captured["zero_dp_group"] = dp_process_group
+
+                def update_master_params(self, *args, **kwargs):
+                    pass
+
+                def get_master_to_working_map(self):
+                    return {}
+
+                def get_param_padding_map(self):
+                    return {}
+
+            with patch(target_cls, _StubZeroOptimizer):
+                for opt_builder in (lambda params: Lamb(params, lr=1e-2), muon_optimizer):
+                    model = _make_hybrid_test_model()
+                    _, wrapped_optim, *_ = Booster(plugin=plugin).boost(model, opt_builder(model.parameters()))
+                    assert captured["zero_dp_group"] is expected_group
+                    assert wrapped_optim.optim.dp_group is expected_group
+
+
+@pytest.mark.parametrize(
+    "plugin_kinds, world_size",
+    [
+        (("sp_all_to_all", "sp_ring_attn", "moe_sp_all_to_all"), 2),
+        (("hsdp",), 4),
+    ],
+    ids=["sp-2ranks", "hsdp-4ranks"],
+)
+def test_hybrid_plugins_pass_zero_shard_group_to_distributed_optim(plugin_kinds, world_size):
+    torch.multiprocessing.spawn(
+        run_hybrid_shard_group_wiring,
+        args=(world_size, free_port(), plugin_kinds),
+        nprocs=world_size,
+    )
+
+
+def run_hybrid_sp_matches_dp(rank, world_size, port, mode, opt_name, out_path):
+    disable_existing_loggers()
+    colossalai.launch(rank=rank, world_size=world_size, host="localhost", port=port)
+    device = get_accelerator().get_current_device()
+    model = _make_hybrid_test_model().to(device)
+    torch.manual_seed(1)
+    x = torch.randn(8, 8, device=device)
+    y = torch.randn(8, 4, device=device)
+
+    optimizer = Lamb(model.parameters(), lr=1e-2) if opt_name == "lamb" else muon_optimizer(model.parameters())
+    if mode == "sp":
+        plugin = HybridParallelPlugin(
+            tp_size=1,
+            pp_size=1,
+            sp_size=2,
+            enable_sequence_parallelism=True,
+            sequence_parallelism_mode="all_to_all",
+            zero_stage=1,
+            precision="bf16",
+            custom_policy=_NoopPolicy(),
+        )
+    else:
+        plugin = HybridParallelPlugin(
+            tp_size=1,
+            pp_size=1,
+            zero_stage=1,
+            precision="bf16",
+            custom_policy=_NoopPolicy(),
+        )
+    model, optimizer, *_ = Booster(plugin=plugin).boost(model, optimizer)
+    xs = x.chunk(world_size)[rank].to(torch.bfloat16)
+    ys = y.chunk(world_size)[rank].to(torch.bfloat16)
+    loss = ((model(xs) - ys) ** 2).mean()
+    optimizer.backward(loss)
+    optimizer.step()
+    optimizer.zero_grad()
+    if rank == 0:
+        torch.save({k: v.detach().cpu().float() for k, v in model.unwrap().state_dict().items()}, out_path)
+    dist.destroy_process_group()
+
+
+@pytest.mark.dist
+@requires_gpus(2)
+@pytest.mark.parametrize("opt_name", ["lamb", "muon"])
+@rerun_if_address_is_in_use()
+def test_hybrid_parallel_sp_matches_dp_for_lamb_and_muon(opt_name):
+    with tempfile.TemporaryDirectory() as directory:
+        dp_path = os.path.join(directory, f"dp_{opt_name}.pt")
+        sp_path = os.path.join(directory, f"sp_{opt_name}.pt")
+        spawn(run_hybrid_sp_matches_dp, 2, mode="dp", opt_name=opt_name, out_path=dp_path)
+        spawn(run_hybrid_sp_matches_dp, 2, mode="sp", opt_name=opt_name, out_path=sp_path)
+        dp_sd = torch.load(dp_path, weights_only=True)
+        sp_sd = torch.load(sp_path, weights_only=True)
+        for name in dp_sd:
+            torch.testing.assert_close(sp_sd[name], dp_sd[name], rtol=0, atol=0)
+
+
+def run_hybrid_hsdp_gpu(rank, world_size, port):
+    disable_existing_loggers()
+    colossalai.launch(rank=rank, world_size=world_size, host="localhost", port=port)
+    device = get_accelerator().get_current_device()
+    plugin = HybridParallelPlugin(
+        tp_size=1,
+        pp_size=1,
+        zero_stage=1,
+        hsdp_shard_size=2,
+        precision="bf16",
+        custom_policy=_NoopPolicy(),
+    )
+    for opt_builder in (lambda params: Lamb(params, lr=1e-2), muon_optimizer):
+        model = _make_hybrid_test_model().to(device)
+        model, opt, *_ = Booster(plugin=plugin).boost(model, opt_builder(model.parameters()))
+        assert opt.optim.dp_group is plugin.shard_group
+        assert dist.get_world_size(opt.optim.dp_group) == 2
+        x = torch.randn(4, 8, device=device, dtype=torch.bfloat16)
+        loss = model(x).pow(2).mean()
+        opt.backward(loss)
+        opt.step()
+        opt.zero_grad()
+    dist.destroy_process_group()
+
+
+@pytest.mark.dist
+@requires_gpus(4)
+@rerun_if_address_is_in_use()
+def test_hybrid_parallel_hsdp_passes_shard_group_for_lamb_and_muon():
+    spawn(run_hybrid_hsdp_gpu, 4)
