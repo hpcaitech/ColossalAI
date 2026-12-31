@@ -228,39 +228,38 @@ class DistributedCAME(DistributedOptim):
             # only zero
             #  [30522, 128], [2, 128]
             if grad_shape[0] % self.dp_size != 0:
-                # view update to origin shape update.view(grad_shape[0]//self.data_parallel_size , grad_shape[1])
-                # row mean no change
-                # col mean need reduce and div
                 # gather update[flatten] along dp group then reshape to [H, W]
                 update = _gather(input_=update, dim=-1, process_group=self.dp_group)
-                # view update to origin[tp] shape
+                # view update to origin shape
                 update_reshape = update.view(-1, grad_shape[1])
                 # gather grad[flatten] along dp group then reshape to [H, W]
                 grad = _gather(input_=grad, dim=-1, process_group=self.dp_group)
                 grad_reshape = grad.view(-1, grad_shape[1])
-                exp_avg_sq_row = state_row  # [H/dp]
+                exp_avg_sq_row = state_row  # [H]
                 exp_avg_sq_col = state_col  # [W]
                 exp_avg_sq_row.mul_(beta2t).add_(update_reshape.mean(dim=-1), alpha=(1.0 - beta2t))
                 exp_avg_sq_col.mul_(beta2t).add_(update_reshape.mean(dim=-2), alpha=(1.0 - beta2t))
-                # reduce col
-                dist.all_reduce(exp_avg_sq_col, group=self.tp_group)
-                exp_avg_sq_col.div_(self.tp_size)
+                # Full matrix was gathered on each rank, so row and col stats are already global.
                 update_reshape = self._approx_sq_grad(exp_avg_sq_row, exp_avg_sq_col)
                 update_reshape.mul_(grad_reshape)
                 update = _split(input_=update_reshape.view(-1), dim=-1, process_group=self.dp_group)
             else:
-                # no residual row
-                # view update to origin[tp] shape
+                # no residual row: each rank holds [H/dp, W]
                 update_reshape = update.view(-1, grad_shape[1])  # [H/dp, W]
                 grad_reshape = grad.view(-1, grad_shape[1])  # [H/dp, W]
                 exp_avg_sq_row = state_row  # [H/dp]
                 exp_avg_sq_col = state_col  # [W]
                 exp_avg_sq_row.mul_(beta2t).add_(update_reshape.mean(dim=-1), alpha=(1.0 - beta2t))
                 exp_avg_sq_col.mul_(beta2t).add_(update_reshape.mean(dim=-2), alpha=(1.0 - beta2t))
-                # reduce col
-                dist.all_reduce(exp_avg_sq_col, group=self.tp_group)
-                exp_avg_sq_col.div_(self.tp_size)
-                update_reshape = self._approx_sq_grad(exp_avg_sq_row, exp_avg_sq_col)
+                if self.dp_size > 1:
+                    dist.all_reduce(exp_avg_sq_col, group=self.dp_group)
+                    exp_avg_sq_col.div_(self.dp_size)
+                    sq_row_mean = exp_avg_sq_row.mean(dim=-1, keepdim=True)
+                    dist.all_reduce(sq_row_mean, group=self.dp_group)
+                    sq_row_mean.div_(self.dp_size)
+                    update_reshape = self._approx_sq_grad_row_parallel(exp_avg_sq_row, exp_avg_sq_col, sq_row_mean)
+                else:
+                    update_reshape = self._approx_sq_grad(exp_avg_sq_row, exp_avg_sq_col)
                 update_reshape.mul_(grad_reshape)
                 update = update_reshape.view(-1)
         else:
@@ -281,39 +280,38 @@ class DistributedCAME(DistributedOptim):
         if self.use_zero:
             # only zero
             if grad_shape[0] % self.dp_size != 0:
-                # view res to origin shape res.view(grad_shape[0]//self.data_parallel_size , grad_shape[1])
-                # row mean no change
-                # col mean need reduce and div
                 # gather res[flatten] along dp group then reshape to [H, W]
                 res = _gather(input_=res, dim=-1, process_group=self.dp_group)
-                # view res to origin[tp] shape
+                # view res to origin shape
                 res_reshape = res.view(-1, grad_shape[1])
                 # gather exp_avg[flatten] along dp group then reshape to [H, W]
                 exp_avg = _gather(input_=exp_avg, dim=-1, process_group=self.dp_group)
                 exp_avg_reshape = exp_avg.view(-1, grad_shape[1])
-                exp_avg_sq_row = state_row  # [H/dp]
+                exp_avg_sq_row = state_row  # [H]
                 exp_avg_sq_col = state_col  # [W]
                 exp_avg_sq_row.mul_(beta2t).add_(res_reshape.mean(dim=-1), alpha=(1.0 - beta2t))
                 exp_avg_sq_col.mul_(beta2t).add_(res_reshape.mean(dim=-2), alpha=(1.0 - beta2t))
-                # reduce col
-                dist.all_reduce(exp_avg_sq_col, group=self.tp_group)
-                exp_avg_sq_col.div_(self.tp_size)
+                # Full matrix was gathered on each rank, so row and col stats are already global.
                 res_reshape = self._approx_sq_grad(exp_avg_sq_row, exp_avg_sq_col)
                 res_reshape.mul_(exp_avg_reshape)
                 res = _split(input_=res_reshape.view(-1), dim=-1, process_group=self.dp_group)
             else:
-                # no residual row
-                # view res to origin[tp] shape
+                # no residual row: each rank holds [H/dp, W]
                 res_reshape = res.view(-1, grad_shape[1])  # [H/dp, W]
                 exp_avg_reshape = exp_avg.view(-1, grad_shape[1])  # [H/dp, W]
                 exp_avg_sq_row = state_row  # [H/dp]
                 exp_avg_sq_col = state_col  # [W]
                 exp_avg_sq_row.mul_(beta2t).add_(res_reshape.mean(dim=-1), alpha=(1.0 - beta2t))
                 exp_avg_sq_col.mul_(beta2t).add_(res_reshape.mean(dim=-2), alpha=(1.0 - beta2t))
-                # reduce col
-                dist.all_reduce(exp_avg_sq_col, group=self.tp_group)
-                exp_avg_sq_col.div_(self.tp_size)
-                res_reshape = self._approx_sq_grad(exp_avg_sq_row, exp_avg_sq_col)
+                if self.dp_size > 1:
+                    dist.all_reduce(exp_avg_sq_col, group=self.dp_group)
+                    exp_avg_sq_col.div_(self.dp_size)
+                    sq_row_mean = exp_avg_sq_row.mean(dim=-1, keepdim=True)
+                    dist.all_reduce(sq_row_mean, group=self.dp_group)
+                    sq_row_mean.div_(self.dp_size)
+                    res_reshape = self._approx_sq_grad_row_parallel(exp_avg_sq_row, exp_avg_sq_col, sq_row_mean)
+                else:
+                    res_reshape = self._approx_sq_grad(exp_avg_sq_row, exp_avg_sq_col)
                 res_reshape.mul_(exp_avg_reshape)
                 res = res_reshape.view(-1)
         else:
