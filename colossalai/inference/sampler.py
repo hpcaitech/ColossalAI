@@ -103,11 +103,13 @@ def search_tokens(
     if (no_repeat_ngram_size := generation_config.get("no_repeat_ngram_size", 0)) > 0:
         logits = get_logits_processor("no_repeat_ngram_size", logits, no_repeat_ngram_size, batch_token_ids)
     if (forced_eos_token_id := generation_config.get("forced_eos_token_id", None)) is not None:
-        sequence_lengths = [len(batch_token_ids[i]) for i in range(len(batch_token_ids))]
-        max_out_lengths = [generation_config.max_length for _ in range(len(batch_token_ids))]
-        logits = get_logits_processor(
-            "forced_eos_token_id", logits, sequence_lengths, max_out_lengths, forced_eos_token_id
-        )
+        max_length = generation_config.get("max_length")
+        if max_length is not None:
+            sequence_lengths = [len(batch_token_ids[i]) for i in range(len(batch_token_ids))]
+            max_out_lengths = [max_length for _ in range(len(batch_token_ids))]
+            logits = get_logits_processor(
+                "forced_eos_token_id", logits, sequence_lengths, max_out_lengths, forced_eos_token_id
+            )
 
     if generation_config.get("do_sample"):
         if (temperature := generation_config.get("temperature", 1.0)) != 1.0:
