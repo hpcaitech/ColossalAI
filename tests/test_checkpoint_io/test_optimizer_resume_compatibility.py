@@ -96,3 +96,45 @@ def test_restore_param_group_keeps_options_the_checkpoint_does_not_know():
     assert group.pop("params") == [local_param]
     assert group == {"lr": 0.5, "betas": (0.8, 0.9), "decoupled_weight_decay": False, "initial_lr": 1.0}
     assert current["lr"] == 0.1
+
+
+def test_torch_ddp_loads_sharded_optimizer_with_nested_amp_wrapper(tmp_path, monkeypatch):
+    from colossalai.booster.mixed_precision.fp16_torch import TorchAMPOptimizer
+    from colossalai.booster.plugin import torch_ddp_plugin
+    from colossalai.interface import OptimizerWrapper
+
+    monkeypatch.setattr(checkpoint_utils, "get_accelerator", lambda: SimpleNamespace(synchronize=lambda: None))
+    monkeypatch.setattr(torch_ddp_plugin, "DistCoordinator", lambda: SimpleNamespace(is_master=lambda: True))
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 2)
+    raw_optimizer = Adam(model.parameters(), lr=0.01)
+    # Match Booster(plugin=TorchDDPPlugin(), mixed_precision="fp16") wrapping order.
+    wrapped = TorchAMPOptimizer(OptimizerWrapper(raw_optimizer), init_scale=128.0)
+    assert wrapped.unwrap() is raw_optimizer
+
+    _train(model, raw_optimizer, steps=2)
+    expected_state = raw_optimizer.state_dict()["state"]
+    expected_scaler = wrapped.scaler.state_dict()
+
+    checkpoint_io = torch_ddp_plugin.TorchDDPCheckpointIO()
+    path = str(tmp_path / "optimizer")
+    checkpoint_io.save_optimizer(wrapped, path, shard=True)
+
+    resumed_raw = Adam(model.parameters(), lr=0.01)
+    resumed = TorchAMPOptimizer(OptimizerWrapper(resumed_raw), init_scale=16.0)
+    restored_scalers = []
+    orig_load = resumed.scaler.load_state_dict
+    monkeypatch.setattr(resumed.scaler, "load_state_dict", lambda s: (restored_scalers.append(s), orig_load(s))[1])
+
+    checkpoint_io.load_optimizer(resumed, path)
+
+    assert restored_scalers == [expected_scaler]
+    assert resumed.scaler.state_dict() == expected_scaler
+    assert "_colossalai_grad_scaler" not in resumed_raw.param_groups[0]
+    actual_state = resumed_raw.state_dict()["state"]
+    assert actual_state.keys() == expected_state.keys()
+    for index in expected_state:
+        assert actual_state[index].keys() == expected_state[index].keys()
+        for key, value in expected_state[index].items():
+            assert torch.equal(actual_state[index][key], value)
+    _train(model, resumed_raw, steps=1)

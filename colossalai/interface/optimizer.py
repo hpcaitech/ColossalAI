@@ -154,9 +154,12 @@ class OptimizerWrapper:
 
     def unwrap(self):
         """
-        Unwrap the optimizer for checkpoint saving/loading.
+        Unwrap nested optimizer wrappers down to the underlying optimizer for checkpoint saving/loading.
         """
-        return self.optim
+        optim = self.optim
+        while isinstance(optim, OptimizerWrapper):
+            optim = optim.optim
+        return optim
 
     def get_grad_norm(self, norm_type: Union[float, int] = 2.0, **kwargs) -> Optional[float]:
         """
