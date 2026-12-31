@@ -427,6 +427,7 @@ __global__ void cumsum_kernel(int *inputs, int *outputs, const int s,
     __syncthreads();
 
     last_sum += temp[0];
+    __syncthreads();
     inputs += bpack_size * e;
     outputs += bpack_size * e;
   }
