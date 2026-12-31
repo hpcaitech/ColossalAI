@@ -43,8 +43,8 @@ def test_fused_rotary_emb():
 
     rotary_embedding(q, k, cos, sin)
     fused_rotary_embedding(q_copy, k_copy, cos_cache, sin_cache, lengths)
-    torch.allclose(q, q_copy)
-    torch.allclose(k, k_copy)
+    assert torch.allclose(q, q_copy)
+    assert torch.allclose(k, k_copy)
 
 
 if __name__ == "__main__":

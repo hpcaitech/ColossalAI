@@ -59,7 +59,7 @@ def fused_rotary_emb(
         + dim_range0[None, None, :] * head_dim_stride
     )
     off_k1 = (
-        idx * q_token_stride
+        idx * k_token_stride
         + cur_head_range[None, :, None] * k_head_stride
         + dim_range1[None, None, :] * head_dim_stride
     )
@@ -89,9 +89,9 @@ def fused_rotary_emb(
     )
 
     out_q0 = q_0 * cos - q_1 * sin
-    out_q1 = k_0 * sin + k_1 * cos
+    out_q1 = q_0 * sin + q_1 * cos
 
-    out_k0 = q_0 * cos - q_1 * sin
+    out_k0 = k_0 * cos - k_1 * sin
     out_k1 = k_0 * sin + k_1 * cos
     # concat
     tl.store(
@@ -133,12 +133,13 @@ def fused_rotary_embedding(
         lengths [num_seqs]
     """
     q_total_tokens, q_head_num, head_dim = q.shape
+    k_head_num = k.shape[1]
     assert q.size(0) == k.size(0)
     BLOCK_HEAD = 4
     BLOCK_SIZE = 8
     cumsum_lens = torch.cumsum(lengths, dim=0)
 
-    grid = (triton.cdiv(q_head_num, BLOCK_HEAD), triton.cdiv(q_total_tokens, BLOCK_SIZE), BLOCK_SIZE)
+    grid = (triton.cdiv(max(q_head_num, k_head_num), BLOCK_HEAD), triton.cdiv(q_total_tokens, BLOCK_SIZE), BLOCK_SIZE)
 
     if head_dim >= 128:
         num_warps = 8
@@ -151,8 +152,6 @@ def fused_rotary_embedding(
 
     k_token_stride = k.stride(0)
     k_head_stride = k.stride(1)
-
-    k_head_num = q.shape[1]
 
     cos_token_stride = cos.stride(0)
     cos_dim_stride = cos.stride(1)
