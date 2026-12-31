@@ -427,6 +427,9 @@ __global__ void cumsum_kernel(int *inputs, int *outputs, const int s,
     __syncthreads();
 
     last_sum += temp[0];
+    // Every thread must read temp[0] before thread 0 overwrites it
+    // with the first element of the next chunk.
+    __syncthreads();
     inputs += bpack_size * e;
     outputs += bpack_size * e;
   }
