@@ -315,8 +315,8 @@ def _check_distributed_came_tp_dp_parity(rank: int, world_size: int, rendezvous:
         # 2D mesh: TP=2 (dim 0), DP=2 (dim 1)
         tp_group = [dist.new_group([0, 1]), dist.new_group([2, 3])][rank // 2]
         dp_group = [dist.new_group([0, 2]), dist.new_group([1, 3])][rank % 2]
-        tp_rank = dist.get_rank(tp_group)
-        dp_rank = dist.get_rank(dp_group)
+        dist.get_rank(tp_group)
+        dist.get_rank(dp_group)
 
         # Col-parallel: full [16, 16], TP shards dim 1 -> [16, 8], DP splits dim 0 -> [8, 8]
         # Row-parallel (indivisible DP): full [12, 16], TP shards dim 0 -> [6, 16], 6 % 2 != 0 -> DP gathers full [6, 16]
