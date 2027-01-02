@@ -234,19 +234,16 @@ class SourceCheckoutTests(unittest.TestCase):
         self.assert_rejected(self.checkout(self.parent))
 
     def test_fetched_commit_mismatch_is_rejected(self):
-        result = self.checkout(
-            wrapper="""
+        result = self.checkout(wrapper="""
             if sys.argv[-2:] == ['rev-parse', 'HEAD']:
                 print('0' * 40)
                 sys.exit(0)
             os.execv(real_git, [real_git, *sys.argv[1:]])
-        """
-        )
+        """)
         self.assert_rejected(result)
 
     def test_modified_checkout_is_rejected(self):
-        result = self.checkout(
-            wrapper="""
+        result = self.checkout(wrapper="""
             from pathlib import Path
             if 'checkout' in sys.argv:
                 subprocess.run([real_git, *sys.argv[1:]], check=True)
@@ -254,8 +251,7 @@ class SourceCheckoutTests(unittest.TestCase):
                 (repo / 'tracked.txt').write_text('uncommitted modification')
                 sys.exit(0)
             os.execv(real_git, [real_git, *sys.argv[1:]])
-        """
-        )
+        """)
         self.assert_rejected(result)
         self.assertIn("differs from the pinned commit", result.stderr)
 

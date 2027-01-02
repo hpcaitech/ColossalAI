@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 
 from examples.worldmodel.cosmos3.tilelang_lock import locked_compile
-from examples.worldmodel.cosmos3.video_uint8 import pad_normalize_torch  # noqa: F401  (reference path / fallback)
+from examples.worldmodel.cosmos3.video_uint8 import pad_normalize_torch
 from examples.worldmodel.cosmos3.video_uint8 import reflect_pad_last2 as _reflect_pad_last2
 
 PASS_CONFIGS = {

@@ -70,7 +70,7 @@ def _hf_step(reference, batches, transform, loss_fn):
 def _worker(rank, world, device_type, feature, port, run_dir):
     os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world))
     if device_type == "npu":
-        import torch_npu  # noqa: F401
+        import torch_npu
 
     from colossalai.accelerator import set_accelerator
     from colossalai.booster import Booster
