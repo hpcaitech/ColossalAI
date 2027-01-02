@@ -450,7 +450,7 @@ def split_varlen_zigzag(
             else:
                 seq = packed_seq[start:end]
                 if is_label:
-                    seq = torch.cat(seq[1:], torch.tensor([-100], dtype=dtype, device=device))
+                    seq = torch.cat([seq[1:], torch.tensor([-100], dtype=dtype, device=device)])
                 seq = seq.chunk(sp_size * 2)
                 local_seq.extend([seq[sp_rank], seq[2 * sp_size - 1 - sp_rank]])
 

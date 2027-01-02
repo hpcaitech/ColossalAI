@@ -419,67 +419,76 @@ def _ring_as_gather(func, input_to_gather=None, input_local=None, process_group=
     # currently only support one single tensor as output
     group_size = dist.get_world_size(process_group)
     cur_rank = dist.get_rank(process_group)
+    if group_size == 1:
+        output = func(**input_to_gather, **input_local)
+        return output, {k: v.clone() for k, v in input_to_gather.items()}
 
-    # output_tensors = [torch.empty((input_shape[0], input_shape[1], weight_shape[0])) for _ in range(group_size)]
+    sample = next(iter(input_to_gather.values()))
+    gather_dim = gather_dim % sample.ndim
 
     # initialization of ring communication
-    recv_rank = cur_rank + 1 if cur_rank + 1 < group_size else 0
-    send_rank = cur_rank - 1 if cur_rank > 0 else group_size - 1
+    recv_rank = (cur_rank + 1) % group_size
+    send_rank = (cur_rank - 1) % group_size
     rank_map = list(dist.get_process_group_ranks(process_group))
     recv_rank = rank_map[recv_rank]
     send_rank = rank_map[send_rank]
-    recv_tensors = {}
-    send_tensors = {}
-    for k, v in input_to_gather.items():
-        recv_tensors[k] = torch.empty_like(v)
-        send_tensors[k] = v.clone()
 
-    def communicate_step():
+    # Preallocate final gathered input buffers so each received shard is copied once
+    # instead of cloning per round and concatenating afterwards. Ping-pong receive
+    # buffers remain base tensors (storage_offset == 0) required by Gloo P2P recv.
+    gathered_bufs = {
+        k: torch.empty(
+            (*v.shape[:gather_dim], group_size, v.shape[gather_dim], *v.shape[gather_dim + 1 :]),
+            dtype=v.dtype,
+            device=v.device,
+        )
+        for k, v in input_to_gather.items()
+    }
+    recv_bufs = [{k: torch.empty_like(v) for k, v in input_to_gather.items()} for _ in range(2)]
+
+    def communicate_step(send_tensors, recv_tensors):
         comm_ops = []
         for k in recv_tensors:
             comm_ops.append(dist.P2POp(dist.irecv, recv_tensors[k], recv_rank, group=process_group))
             comm_ops.append(dist.P2POp(dist.isend, send_tensors[k], send_rank, group=process_group))
         return dist.batch_isend_irecv(comm_ops)
 
-    def switch_step():
-        for k in recv_tensors:
-            send_tensors[k], recv_tensors[k] = recv_tensors[k], send_tensors[k]
+    output_tensors = [None] * group_size
 
-    input_tensors = []
-    output_tensors = []
+    handles = communicate_step(input_to_gather, recv_bufs[0])
+    # first round: retrieve from local tensor without cloning send buffers
+    for k, v in input_to_gather.items():
+        gathered_bufs[k].select(gather_dim, cur_rank).copy_(v)
+    output_tensors[cur_rank] = func(**input_to_gather, **input_local)
 
-    handles = communicate_step()
-    # first round: special case, retrive from local tensor
-    input_tensors.append(input_to_gather)
-    output_tensors.append(func(**input_to_gather, **input_local))
-    for i in range(group_size - 2):
+    for step in range(1, group_size - 1):
         for handle in handles:
             handle.wait()
 
-        switch_step()
+        cur_buf = recv_bufs[(step - 1) % 2]
+        nxt_buf = recv_bufs[step % 2]
+        handles = communicate_step(cur_buf, nxt_buf)
 
-        handles = communicate_step()
-
-        # actual computation
-        # The communication dictionaries and their buffers are reused by the
-        # next round. Backward needs an immutable snapshot of each input shard.
-        input_tensors.append({k: v.clone() for k, v in send_tensors.items()})
-        output_tensors.append(func(**send_tensors, **input_local))
+        # actual computation overlapped with the next P2P step
+        src_rank = (cur_rank + step) % group_size
+        for k, v in cur_buf.items():
+            gathered_bufs[k].select(gather_dim, src_rank).copy_(v)
+        output_tensors[src_rank] = func(**cur_buf, **input_local)
 
     # final round: special case, no need to send/recv again
     for handle in handles:
         handle.wait()
-    input_tensors.append({k: v.clone() for k, v in recv_tensors.items()})
-    output_tensors.append(func(**recv_tensors, **input_local))
+    last_buf = recv_bufs[(group_size - 2) % 2]
+    last_src = (cur_rank + group_size - 1) % group_size
+    for k, v in last_buf.items():
+        gathered_bufs[k].select(gather_dim, last_src).copy_(v)
+    output_tensors[last_src] = func(**last_buf, **input_local)
 
-    gathered_input = {}
-    for k in input_to_gather:
-        input_shards = [d[k] for d in input_tensors[group_size - cur_rank :] + input_tensors[: group_size - cur_rank]]
-        gathered_input[k] = torch.cat(input_shards, dim=gather_dim)
-
-    gathered_output = torch.cat(
-        output_tensors[group_size - cur_rank :] + output_tensors[: group_size - cur_rank], dim=gather_dim
-    )
+    gathered_input = {
+        k: gathered_bufs[k].reshape(*v.shape[:gather_dim], group_size * v.shape[gather_dim], *v.shape[gather_dim + 1 :])
+        for k, v in input_to_gather.items()
+    }
+    gathered_output = torch.cat(output_tensors, dim=gather_dim)
 
     return gathered_output, gathered_input
 
@@ -592,15 +601,17 @@ class _LinearWithGatherForwardReduceScatterBackward(torch.autograd.Function):
             grad_output = grad_output.view(-1, grad_output.shape[-1])
             total_input = total_input.view(-1, total_input.shape[-1])
 
+        world_size = dist.get_world_size(process_group)
+        dim_norm = dim % grad_input.ndim
+        output = torch.empty(input_.shape, dtype=grad_input.dtype, device=grad_input.device)
+        input_list = [item.contiguous() for item in torch.chunk(grad_input, world_size, dim=dim_norm)]
         if ctx.async_grad_reduce_scatter:
             # Asynchronous reduce-scatter
-            input_list = [
-                item.contiguous() for item in torch.chunk(grad_input, dist.get_world_size(process_group), dim=dim)
-            ]
-            output = torch.empty(input_.shape, dtype=input_parallel.dtype, device=input_parallel.device).contiguous()
             handle = dist.reduce_scatter(output, input_list, group=process_group, async_op=True)
             # Rely on CUDA_DEVICE_MAX_CONNECTIONS=1 to have
             # all-reduce scheduled first and have GPU resources allocated, CUDA_DEVICE_MAX_CONNECTIONS=1 is set in shardformer.py
+        else:
+            dist.reduce_scatter(output, input_list, group=process_group)
 
         if _grad_accum_fusion_available and weight.grad is not None:
             grad = weight.grad
@@ -652,16 +663,18 @@ def _ring_as_reducescatter(
     # currently only support one single tensor as output
     group_size = dist.get_world_size(process_group)
     cur_rank = dist.get_rank(process_group)
+    sample = next(iter(input_to_reducescatter.values()))
+    reducescatter_dim = reducescatter_dim % sample.ndim
+    if group_size == 1:
+        return func(**input_to_reducescatter, **input_local)
 
     # initialization of ring communication
-    recv_rank = cur_rank - 1 if cur_rank > 0 else group_size - 1
-    send_rank = cur_rank + 1 if cur_rank + 1 < group_size else 0
+    recv_rank = (cur_rank - 1) % group_size
+    send_rank = (cur_rank + 1) % group_size
     rank_map = list(dist.get_process_group_ranks(process_group))
     recv_rank = rank_map[recv_rank]
     send_rank = rank_map[send_rank]
-    input_tensors = []
-    for _ in range(group_size):
-        input_tensors.append({})
+    input_tensors = [{} for _ in range(group_size)]
     for k, v in input_to_reducescatter.items():
         input_shape = v.shape
         assert input_shape[reducescatter_dim] % group_size == 0
@@ -673,7 +686,7 @@ def _ring_as_reducescatter(
 
     output_tensor = func(**input_tensors[0], **input_local)
     recv_tensor = torch.empty_like(output_tensor)
-    send_tensor = output_tensor.clone()
+    send_tensor = output_tensor
 
     def communicate_step():
         recv_op = dist.P2POp(dist.irecv, recv_tensor, recv_rank, group=process_group)
@@ -690,9 +703,7 @@ def _ring_as_reducescatter(
             handle.wait()
         output_tensor += recv_tensor
 
-        tmp_tensor = send_tensor
-        send_tensor = output_tensor
-        output_tensor = tmp_tensor
+        output_tensor, send_tensor = send_tensor, output_tensor
 
         handles = communicate_step()
 
@@ -726,20 +737,15 @@ class _LinearWithReduceScatterForwardGatherBackward(torch.autograd.Function):
             input_to_reducescatter = {"input": input_}
             input_local = {"weight": weight}
 
-            if bias is not None:
-                input_to_reducescatter["bias"] = bias
-
             output = _ring_as_reducescatter(
                 F.linear,
                 input_to_reducescatter=input_to_reducescatter,
                 input_local=input_local,
                 process_group=process_group,
+                reducescatter_dim=dim,
             )
         else:
-            if bias is not None:
-                partial_output = F.linear(input_, weight, bias)
-            else:
-                partial_output = F.linear(input_, weight)
+            partial_output = F.linear(input_, weight)
 
             output_shape = list(partial_output.shape)
             assert (
@@ -752,6 +758,9 @@ class _LinearWithReduceScatterForwardGatherBackward(torch.autograd.Function):
             ]
             output = torch.empty(output_shape, dtype=partial_output.dtype, device=partial_output.device).contiguous()
             dist.reduce_scatter(output, output_list, group=process_group)
+
+        if bias is not None:
+            output = output + bias
 
         return output
 
@@ -927,15 +936,17 @@ class _MatmulWithGatherForwardReduceScatterBackward(torch.autograd.Function):
             grad_output = grad_output.view(-1, grad_output.shape[-1])
             total_input = total_input.view(-1, total_input.shape[-1])
 
+        world_size = dist.get_world_size(process_group)
+        dim_norm = dim % grad_input.ndim
+        output = torch.empty(input_.shape, dtype=grad_input.dtype, device=grad_input.device)
+        input_list = [item.contiguous() for item in torch.chunk(grad_input, world_size, dim=dim_norm)]
         if ctx.async_grad_reduce_scatter:
             # Asynchronous reduce-scatter
-            input_list = [
-                item.contiguous() for item in torch.chunk(grad_input, dist.get_world_size(process_group), dim=dim)
-            ]
-            output = torch.empty(input_.shape, dtype=input_parallel.dtype, device=input_parallel.device).contiguous()
             handle = dist.reduce_scatter(output, input_list, group=process_group, async_op=True)
             # Rely on CUDA_DEVICE_MAX_CONNECTIONS=1 to have
             # all-reduce scheduled first and have GPU resources allocated
+        else:
+            dist.reduce_scatter(output, input_list, group=process_group)
 
         # split dx & dw
         if _grad_accum_fusion_available and weight.grad is not None:
@@ -1245,15 +1256,24 @@ def _gather(input_, dim=-1, process_group=None, fp8_communication=False, fp8_for
         return input_
 
     input_ = input_.contiguous()
-    tensor_list = [torch.empty_like(input_) for _ in range(world_size)]
+    dim = dim % input_.ndim
     if fp8_communication:
+        tensor_list = [torch.empty_like(input_) for _ in range(world_size)]
         all_gather_fp8(tensor_list, input_, fp8_format=fp8_format, group=process_group)
-    else:
-        dist.all_gather(tensor_list, input_, group=process_group)
+        return torch.cat(tensor_list, dim=dim).contiguous()
 
-    output = torch.cat(tensor_list, dim=dim).contiguous()
+    if dim == 0:
+        out_shape = list(input_.shape)
+        out_shape[0] *= world_size
+        output = torch.empty(out_shape, dtype=input_.dtype, device=input_.device)
+        dist.all_gather_into_tensor(output.view(-1), input_.view(-1), group=process_group)
+        return output
 
-    return output
+    raw = torch.empty((world_size, *input_.shape), dtype=input_.dtype, device=input_.device)
+    dist.all_gather_into_tensor(raw.view(-1), input_.view(-1), group=process_group)
+    out_shape = list(input_.shape)
+    out_shape[dim] *= world_size
+    return raw.movedim(0, dim).contiguous().view(out_shape)
 
 
 def _reduce_scatter(input_, dim=1, process_group=None):
@@ -1269,13 +1289,15 @@ def _reduce_scatter(input_, dim=1, process_group=None):
         return input_
 
     # reduce-scatter
+    dim = dim % input_.ndim
     new_shape = list(input_.shape)
     assert (
-        new_shape[dim] % dist.get_world_size(process_group) == 0
-    ), f"The dimension to split ({new_shape[dim]}) is not a multiple of tensor parallel size ({dist.get_world_size(process_group)}). "
+        new_shape[dim] % world_size == 0
+    ), f"The dimension to split ({new_shape[dim]}) is not a multiple of tensor parallel size ({world_size}). "
     new_shape[dim] = new_shape[dim] // world_size
+    input_list = [item.contiguous() for item in torch.chunk(input_, world_size, dim=dim)]
     output = torch.empty(new_shape, dtype=input_.dtype, device=input_.device)
-    dist.reduce_scatter(output, input_, group=process_group)
+    dist.reduce_scatter(output, input_list, group=process_group)
 
     return output
 
