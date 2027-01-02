@@ -19,6 +19,7 @@ https://github.com/volcengine/verl
 
 
 import json
+import re
 
 import torch
 from latex2sympy2_extended import NormalizationConfig
@@ -73,14 +74,65 @@ def verify_math_representation(completion, gt_answer):
         return MATCHING_FAIL
 
 
+_LATEX_TOKEN = re.compile(r"\\[a-zA-Z]+|\\.|.", re.DOTALL)
+# Commands whose one-token arguments may be written without braces, e.g. \frac12 or x^2.
+_LATEX_ARG_COUNT = {"\\frac": 2, "\\dfrac": 2, "\\tfrac": 2, "\\sqrt": 1, "^": 1, "_": 1}
+
+
+def _read_latex_item(tokens, i):
+    """Read one token with its arguments, or one {...} group, from index i; return its text and the next index."""
+    token = tokens[i]
+    i += 1
+    if token == "{":
+        parts = []
+        while i < len(tokens) and tokens[i] != "}":
+            part, i = _read_latex_item(tokens, i)
+            parts.append(part)
+        return "{" + "".join(parts) + "}", i + 1
+    text = token
+    if token == "\\sqrt" and i < len(tokens) and tokens[i] == "[":
+        end = i + 1
+        while end < len(tokens) and tokens[end] not in ("[", "]"):
+            end += 1
+        if end < len(tokens) and tokens[end] == "]":
+            text += "".join(tokens[i : end + 1])
+            i = end + 1
+    for _ in range(_LATEX_ARG_COUNT.get(token, 0)):
+        if i >= len(tokens) or tokens[i] == "}":
+            break
+        argument, i = _read_latex_item(tokens, i)
+        text += argument if argument.startswith("{") else "{" + argument + "}"
+    return text, i
+
+
+def _normalize_answer_notation(answer):
+    """Brace one-token arguments and drop whitespace, so \\frac12 and \\frac a b read as \\frac{1}{2} and \\frac{a}{b}.
+
+    Braces and commas are kept: removing them makes \\frac{12}{3} equal to \\frac{1}{23}
+    and 2^{n+1} equal to 2^{n}+1.
+    """
+    answer = re.sub(r"\\(?:text|textbf|mathrm|mbox)\s*\{([^{}]*)\}", r" \1 ", answer)
+    tokens = [token for token in _LATEX_TOKEN.findall(answer) if not token.isspace()]
+    out = []
+    i = 0
+    while i < len(tokens):
+        text, i = _read_latex_item(tokens, i)
+        out.append(text)
+    return "".join(out)
+
+
 def verify_model_answer(decoded_final_answer, gt_answer, ans_acc, acc_score, reward):
     math_verify_result = verify_math_representation(decoded_final_answer, gt_answer)
-    exact_match_result = (
-        SUCCESS
-        if decoded_final_answer.strip().replace(" ", "").replace("{", "").replace("}", "").replace(",", "")
-        == gt_answer.strip().replace(" ", "").replace("{", "").replace("}", "").replace(",", "")
-        else MATCHING_FAIL
-    )
+    pred_loose = decoded_final_answer.strip().replace(" ", "").replace("{", "").replace("}", "").replace(",", "")
+    gt_loose = gt_answer.strip().replace(" ", "").replace("{", "").replace("}", "").replace(",", "")
+    exact_match = pred_loose == gt_loose
+    if exact_match and math_verify_result == MATCHING_FAIL:
+        # math_verify did not accept the answer, so only a difference in notation may remain.
+        try:
+            exact_match = _normalize_answer_notation(decoded_final_answer) == _normalize_answer_notation(gt_answer)
+        except RecursionError:
+            exact_match = False
+    exact_match_result = SUCCESS if exact_match else MATCHING_FAIL
     if math_verify_result == SUCCESS:
         ans_acc += 1
         reward += acc_score
