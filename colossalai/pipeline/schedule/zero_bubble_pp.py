@@ -1,3 +1,4 @@
+from collections import deque
 from functools import partial
 from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
@@ -8,7 +9,7 @@ from torch.nn import Module, ModuleList
 from torch.utils._pytree import tree_flatten, tree_map
 
 from colossalai.accelerator import get_accelerator
-from colossalai.interface import OptimizerWrapper
+from colossalai.interface import ModelWrapper, OptimizerWrapper
 from colossalai.pipeline.p2p import PipelineP2PCommunication, create_send_metadata
 from colossalai.pipeline.schedule.v_schedule import ScheduledNode
 from colossalai.pipeline.stage_manager import PipelineStageManager
@@ -26,6 +27,7 @@ from ._utils import (
     require_grad,
     retain_grad,
     to_device,
+    tree_map_hf,
 )
 from .base import PipelineSchedule
 
@@ -65,11 +67,14 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
         super().__init__(stage_manager)
         # batch info
         self.num_microbatch = num_microbatch
+        self._train_num_microbatch = num_microbatch
         self.microbatch_size = microbatch_size
         self.num_model_chunks = num_model_chunks
+        self.forward_only = False
         self.batch: Any
         self.batch_size: int
         self.last_batch_size: Optional[int] = None
+        self._last_step_batch_size: Optional[int] = None
         self.microbatch_offset: List[int]
 
         self.schedules = schedule
@@ -78,6 +83,7 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
 
         # P2PMeta cache
         self.enable_metadata_cache = enable_metadata_cache
+        self._use_metadata_cache = enable_metadata_cache
 
         # check send_tensor_metadata, send_grad_metadata
         # pp4 as sample, we should follow this meta strategy
@@ -88,18 +94,18 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
         # stage 2       T   |   T              T   |   T
         # stage 3       F   |   T              F   |   T
         if stage_manager.is_first_stage(ignore_chunk=True):
-            self.send_tensor_metadata = [True, False]
-            self.send_grad_metadata = [False, True]
+            self.send_tensor_metadata = [c == 0 for c in range(num_model_chunks)]
+            self.send_grad_metadata = [c != 0 for c in range(num_model_chunks)]
         elif stage_manager.is_last_stage(ignore_chunk=True):
-            self.send_tensor_metadata = [False, True]
-            self.send_grad_metadata = [True, False]
+            self.send_tensor_metadata = [c != 0 for c in range(num_model_chunks)]
+            self.send_grad_metadata = [c == 0 for c in range(num_model_chunks)]
         else:
-            self.send_tensor_metadata = [True, True]
-            self.send_grad_metadata = [True, True]
+            self.send_tensor_metadata = [True] * num_model_chunks
+            self.send_grad_metadata = [True] * num_model_chunks
 
         # meta cache buffer
-        self.tensor_metadata_recv = [None, None]  # [chunk 0 meta, chunk 1 meta]
-        self.grad_metadata_recv = [None, None]
+        self.tensor_metadata_recv = [None] * num_model_chunks
+        self.grad_metadata_recv = [None] * num_model_chunks
 
         # P2P communication
         self.comm = PipelineP2PCommunication(stage_manager, overlap_p2p=overlap_p2p)
@@ -120,53 +126,54 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
         # two dim array, first dim is the model chunk, second dim is the microbatch queue
 
         # x & y buffer for schedule b
-        self.input_tensors = [[], []]
-        self.output_tensors = [[], []]
+        self.input_tensors = [deque() for _ in range(self.num_model_chunks)]
+        self.output_tensors = [deque() for _ in range(self.num_model_chunks)]
 
         # y & dy buffer for schedule w
-        self.output_tensors_dw = [[], []]
-        self.output_tensors_grad_dw = [[], []]
+        self.output_tensors_dw = [deque() for _ in range(self.num_model_chunks)]
+        self.output_tensors_grad_dw = [deque() for _ in range(self.num_model_chunks)]
 
         # buffer for communication
-        self.send_forward_buffer = [[], []]  # [chunk0:[torch.Tensor], chunk1:[torch.Tensor]]
-        self.recv_forward_buffer = [
-            [],
-            [],
-        ]  # [chunk0:[(torch.Tensor, wait_handle)], chunk1:[(torch.Tensor, wait_handle)]]
-        self.send_backward_buffer = [[], []]  # [chunk0:[torch.Tensor], chunk1:[torch.Tensor]]
-        self.recv_backward_buffer = [
-            [],
-            [],
-        ]  # [chunk0:[(torch.Tensor, wait_handle)], chunk1:[(torch.Tensor, wait_handle)]]
+        self.send_forward_buffer = [deque() for _ in range(self.num_model_chunks)]
+        self.recv_forward_buffer = [deque() for _ in range(self.num_model_chunks)]
+        self.send_backward_buffer = [deque() for _ in range(self.num_model_chunks)]
+        self.recv_backward_buffer = [deque() for _ in range(self.num_model_chunks)]
 
         # y buffer for local send fwd
-        self.local_send_forward_buffer = []
+        self.local_send_forward_buffer = deque()
         # dy buffer for local send bwd
-        self.local_send_backward_buffer = []
+        self.local_send_backward_buffer = deque()
 
         # wait pp buffer
         self.wait_handles = []
 
     def assert_buffer_empty(self):
         # assert buffer is empty at end
-        assert len(self.input_tensors[0]) == 0
-        assert len(self.input_tensors[1]) == 0
-        assert len(self.output_tensors[0]) == 0
-        assert len(self.output_tensors[1]) == 0
-        assert len(self.output_tensors_dw[0]) == 0
-        assert len(self.output_tensors_dw[1]) == 0
-        assert len(self.output_tensors_grad_dw[0]) == 0
-        assert len(self.output_tensors_grad_dw[1]) == 0
-        assert len(self.send_forward_buffer[0]) == 0
-        assert len(self.send_forward_buffer[1]) == 0
-        assert len(self.recv_forward_buffer[0]) == 0
-        assert len(self.recv_forward_buffer[1]) == 0
-        assert len(self.send_backward_buffer[0]) == 0
-        assert len(self.send_backward_buffer[1]) == 0
-        assert len(self.recv_backward_buffer[0]) == 0
-        assert len(self.recv_backward_buffer[1]) == 0
+        for chunk in range(self.num_model_chunks):
+            assert len(self.input_tensors[chunk]) == 0
+            assert len(self.output_tensors[chunk]) == 0
+            assert len(self.output_tensors_dw[chunk]) == 0
+            assert len(self.output_tensors_grad_dw[chunk]) == 0
+            assert len(self.send_forward_buffer[chunk]) == 0
+            assert len(self.recv_forward_buffer[chunk]) == 0
+            assert len(self.send_backward_buffer[chunk]) == 0
+            assert len(self.recv_backward_buffer[chunk]) == 0
         assert len(self.local_send_forward_buffer) == 0
         assert len(self.local_send_backward_buffer) == 0
+
+    def _reset_metadata_cache_state(self) -> None:
+        num_chunks = self.num_model_chunks
+        if self.stage_manager.is_first_stage(ignore_chunk=True):
+            self.send_tensor_metadata = [c == 0 for c in range(num_chunks)]
+            self.send_grad_metadata = [c != 0 for c in range(num_chunks)]
+        elif self.stage_manager.is_last_stage(ignore_chunk=True):
+            self.send_tensor_metadata = [c != 0 for c in range(num_chunks)]
+            self.send_grad_metadata = [c == 0 for c in range(num_chunks)]
+        else:
+            self.send_tensor_metadata = [True] * num_chunks
+            self.send_grad_metadata = [True] * num_chunks
+        self.tensor_metadata_recv = [None] * num_chunks
+        self.grad_metadata_recv = [None] * num_chunks
 
     def load_batch(self, data_iter: Iterable, device: Optional[torch.device] = None) -> None:
         """Load a batch from data iterator.
@@ -189,8 +196,11 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
         if self.num_microbatch is None:
             assert self.batch_size % self.microbatch_size == 0, "Batch size should divided by the microbatch size"
             self.num_microbatch = self.batch_size // self.microbatch_size
+            self._train_num_microbatch = self.num_microbatch
 
         if not self.forward_only:
+            if self._train_num_microbatch is not None:
+                self.num_microbatch = self._train_num_microbatch
             assert self.last_batch_size is None or self.last_batch_size == self.batch_size
             assert self.batch_size == self.microbatch_size * self.num_microbatch
 
@@ -198,10 +208,16 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
                 self.num_microbatch % self.stage_manager.num_stages == 0
             ), "Number of microbatch should be an integer multiple of number of pipeline parallel devices"
 
-        if self.forward_only:
+            self._use_metadata_cache = self.enable_metadata_cache
+            self.last_batch_size = self.batch_size
+        else:
             self.num_microbatch = (self.batch_size - 1) // self.microbatch_size + 1
-
-        self.last_batch_size = self.batch_size
+            if self.last_batch_size is not None and self.batch_size != self.last_batch_size:
+                self.enable_metadata_cache = False
+                self._reset_metadata_cache_state()
+            elif self.batch_size % self.microbatch_size != 0:
+                self._reset_metadata_cache_state()
+            self._use_metadata_cache = self.enable_metadata_cache and (self.batch_size % self.microbatch_size == 0)
 
     def load_micro_batch(self, model_chunk_id: int) -> Any:
         """Load a micro batch from the current batch.
@@ -212,7 +228,7 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
         Returns:
             Any: Micro batch.
         """
-        assert self.microbatch_offset[model_chunk_id] <= self.batch_size, "Microbatches exhausted"
+        assert self.microbatch_offset[model_chunk_id] < self.batch_size, "Microbatches exhausted"
         micro_batch = get_micro_batch(self.batch, self.microbatch_offset[model_chunk_id], self.microbatch_size)
         self.microbatch_offset[model_chunk_id] += self.microbatch_size
         return tree_map(partial(to_device, device=get_accelerator().get_current_device()), micro_batch)
@@ -267,7 +283,7 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
                     input_tensor, wait_handles = self.comm.recv_forward(
                         prev_rank=prev_rank, metadata_recv=self.tensor_metadata_recv[model_chunk_id]
                     )
-                    if self.enable_metadata_cache and self.tensor_metadata_recv[model_chunk_id] is None:
+                    if self._use_metadata_cache and self.tensor_metadata_recv[model_chunk_id] is None:
                         self.tensor_metadata_recv[model_chunk_id] = create_send_metadata(input_tensor)
                     self.recv_forward_buffer[model_chunk_id].append((input_tensor, wait_handles))
                     return wait_handles
@@ -290,7 +306,7 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
                     input_tensor, wait_handles = self.comm.recv_forward(
                         next_rank, metadata_recv=self.tensor_metadata_recv[model_chunk_id]
                     )
-                    if self.enable_metadata_cache and self.tensor_metadata_recv[model_chunk_id] is None:
+                    if self._use_metadata_cache and self.tensor_metadata_recv[model_chunk_id] is None:
                         self.tensor_metadata_recv[model_chunk_id] = create_send_metadata(input_tensor)
                     self.recv_forward_buffer[model_chunk_id].append((input_tensor, wait_handles))
                     return wait_handles
@@ -326,7 +342,7 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
                     output_tensor_grad, wait_handles = self.comm.recv_backward(
                         next_rank, metadata_recv=self.grad_metadata_recv[model_chunk_id]
                     )
-                    if self.enable_metadata_cache and self.grad_metadata_recv[model_chunk_id] is None:
+                    if self._use_metadata_cache and self.grad_metadata_recv[model_chunk_id] is None:
                         self.grad_metadata_recv[model_chunk_id] = create_send_metadata(output_tensor_grad)
                     self.recv_backward_buffer[model_chunk_id].append((output_tensor_grad, wait_handles))
                     return wait_handles
@@ -349,7 +365,7 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
                     output_tensor_grad, wait_handles = self.comm.recv_backward(
                         next_rank=prev_rank, metadata_recv=self.grad_metadata_recv[model_chunk_id]
                     )
-                    if self.enable_metadata_cache and self.grad_metadata_recv[model_chunk_id] is None:
+                    if self._use_metadata_cache and self.grad_metadata_recv[model_chunk_id] is None:
                         self.grad_metadata_recv[model_chunk_id] = create_send_metadata(output_tensor_grad)
                     self.recv_backward_buffer[model_chunk_id].append((output_tensor_grad, wait_handles))
                     return wait_handles
@@ -373,7 +389,7 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
                 # do nothing; hold y on local_send_forward_buffer
                 ################
                 if self.stage_manager.is_last_stage(ignore_chunk=True):
-                    self.send_tensor_metadata[model_chunk_id] = not self.enable_metadata_cache
+                    self.send_tensor_metadata[model_chunk_id] = not self._use_metadata_cache
                     return []
 
                 ################
@@ -382,13 +398,13 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
                 ################
                 else:
                     next_rank = self.stage_manager.get_next_rank()
-                    output_tensor = self.send_forward_buffer[model_chunk_id].pop(0)
+                    output_tensor = self.send_forward_buffer[model_chunk_id].popleft()
                     send_handles = self.comm.send_forward(
                         output_object=output_tensor,
                         next_rank=next_rank,
                         send_metadata=self.send_tensor_metadata[model_chunk_id],
                     )
-                    self.send_tensor_metadata[model_chunk_id] = not self.enable_metadata_cache
+                    self.send_tensor_metadata[model_chunk_id] = not self._use_metadata_cache
                     return send_handles
 
             else:
@@ -397,7 +413,7 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
                 # do nothing; Already send LOSS to local_send_backward_buffer in schedule f send part
                 ################
                 if self.stage_manager.is_first_stage(ignore_chunk=True):
-                    self.send_tensor_metadata[model_chunk_id] = not self.enable_metadata_cache
+                    self.send_tensor_metadata[model_chunk_id] = not self._use_metadata_cache
                     return []
 
                 ################
@@ -406,11 +422,11 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
                 ################
                 else:
                     prev_rank = self.stage_manager.get_prev_rank()
-                    output_tensor = self.send_forward_buffer[model_chunk_id].pop(0)
+                    output_tensor = self.send_forward_buffer[model_chunk_id].popleft()
                     send_handles = self.comm.send_forward(
                         output_tensor, prev_rank, send_metadata=self.send_tensor_metadata[model_chunk_id]
                     )
-                    self.send_tensor_metadata[model_chunk_id] = not self.enable_metadata_cache
+                    self.send_tensor_metadata[model_chunk_id] = not self._use_metadata_cache
                     return send_handles
 
     def send_backward(self, model_chunk_id: int, prev_rank: int = None) -> List:
@@ -433,7 +449,7 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
                 # do nothing; cause u are the first chunk in first stage; bwd end
                 ################
                 if self.stage_manager.is_first_stage(ignore_chunk=True):
-                    self.send_grad_metadata[model_chunk_id] = not self.enable_metadata_cache
+                    self.send_grad_metadata[model_chunk_id] = not self._use_metadata_cache
                     return []
 
                 ################
@@ -442,11 +458,11 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
                 ################
                 else:
                     prev_rank = self.stage_manager.get_prev_rank()
-                    input_tensor_grad = self.send_backward_buffer[model_chunk_id].pop(0)
+                    input_tensor_grad = self.send_backward_buffer[model_chunk_id].popleft()
                     send_handles = self.comm.send_backward(
                         input_tensor_grad, prev_rank, send_metadata=self.send_grad_metadata[model_chunk_id]
                     )
-                    self.send_grad_metadata[model_chunk_id] = not self.enable_metadata_cache
+                    self.send_grad_metadata[model_chunk_id] = not self._use_metadata_cache
                     return send_handles
 
             # bwd chunk1 is left V;
@@ -456,7 +472,7 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
                 # do nothing; Already send input_tensor_grad to local_send_bwd_buffer in schedule b;
                 ################
                 if self.stage_manager.is_last_stage(ignore_chunk=True):
-                    self.send_grad_metadata[model_chunk_id] = not self.enable_metadata_cache
+                    self.send_grad_metadata[model_chunk_id] = not self._use_metadata_cache
                     return []
 
                 ################
@@ -465,11 +481,11 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
                 ################
                 else:
                     next_rank = self.stage_manager.get_next_rank()
-                    input_tensor_grad = self.send_backward_buffer[model_chunk_id].pop(0)
+                    input_tensor_grad = self.send_backward_buffer[model_chunk_id].popleft()
                     send_handles = self.comm.send_backward(
                         input_tensor_grad, next_rank, send_metadata=self.send_grad_metadata[model_chunk_id]
                     )
-                    self.send_grad_metadata[model_chunk_id] = not self.enable_metadata_cache
+                    self.send_grad_metadata[model_chunk_id] = not self._use_metadata_cache
                     return send_handles
 
     def forward_step(
@@ -500,8 +516,11 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
         # Only attention_mask from micro_batch is used
         with self.stage_manager.switch_model_chunk_id(model_chunk_id):
             #  fwd calculate
-            internal_inputs = {} if input_obj is None else input_obj
-            internal_inputs["stage_index"] = self.stage_manager.stage_indices[model_chunk_id]
+            internal_inputs = (
+                {"stage_index": self.stage_manager.stage_indices[model_chunk_id]}
+                if input_obj is None
+                else {**input_obj, "stage_index": self.stage_manager.stage_indices[model_chunk_id]}
+            )
             output_obj = model_forward(model_chunk, micro_batch, internal_inputs)
             # last layer in model
             if model_chunk_id == 1 and self.stage_manager.is_first_stage(ignore_chunk=True):
@@ -509,7 +528,7 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
                 if accum_loss is not None:
                     accum_loss.add_(loss.detach())
                 if outputs is not None:
-                    outputs.append(tree_map(detach, output_obj))
+                    outputs.append(tree_map_hf(detach, output_obj))
                 return loss
             else:
                 return output_obj
@@ -664,27 +683,23 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
             if self.stage_manager.is_first_stage(ignore_chunk=True):
                 input_obj = None  # (tensor, wait_handle)
             else:
-                input_obj = self.recv_forward_buffer[model_chunk_id].pop(0)
+                input_obj = self.recv_forward_buffer[model_chunk_id].popleft()
                 for h in input_obj[1]:
                     h.wait()
                 input_obj = input_obj[0]
         else:
             # is last stage; recv from local
             if self.stage_manager.is_last_stage(ignore_chunk=True):
-                input_obj = self.local_send_forward_buffer.pop(0)
+                input_obj = self.local_send_forward_buffer.popleft()
             # not last stage; recv from next
             else:
-                input_obj = self.recv_forward_buffer[model_chunk_id].pop(0)
+                input_obj = self.recv_forward_buffer[model_chunk_id].popleft()
                 for h in input_obj[1]:
                     h.wait()
                 input_obj = input_obj[0]
-        # Here, let input_obj.requires_grad_()
-        # if input_obj is not None:
-        if not isinstance(input_obj, torch.Tensor):
-            tree_map(require_grad, input_obj)
 
-        # Also requires_grad_ for micro_batch in stage 0 chunk 0 fwd,
-        # tree_map(torch.Tensor.requires_grad_, micro_batch)
+        if not self.forward_only and not isinstance(input_obj, torch.Tensor):
+            tree_map(require_grad, input_obj)
 
         # Step2: fwd step
         output_obj = self.forward_step(
@@ -697,6 +712,16 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
             outputs=outputs,
         )
 
+        if self.forward_only:
+            # In forward-only evaluation, do not retain activation graphs in backward buffers.
+            if model_chunk_id == 0 and self.stage_manager.is_last_stage(ignore_chunk=True):
+                self.local_send_forward_buffer.append(tree_map_hf(detach, output_obj))
+            elif model_chunk_id == 0:
+                self.send_forward_buffer[model_chunk_id].append(tree_map_hf(detach, output_obj))
+            elif not self.stage_manager.is_first_stage(ignore_chunk=True):
+                self.send_forward_buffer[model_chunk_id].append(tree_map_hf(detach, output_obj))
+            return
+
         # Step3:
         # 3-1:detach output; detach output for send fwd;
         if model_chunk_id == 1 and self.stage_manager.is_first_stage(ignore_chunk=True):
@@ -704,9 +729,9 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
             pass
         else:
             # detach output
-            detached_output_obj = tree_map(detach, output_obj)
+            detached_output_obj = tree_map_hf(detach, output_obj)
             # 3-2 clone detached_output_obj
-            detached_output_obj = tree_map(clone, detached_output_obj)
+            detached_output_obj = tree_map_hf(clone, detached_output_obj)
 
         # 3-3 release cloned output.data; release_tensor_data output for bwd b & w; (do not detach output)
         if model_chunk_id == 1 and self.stage_manager.is_first_stage(ignore_chunk=True):
@@ -760,10 +785,10 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
         if model_chunk_id == 0:
             # chunk0 is last stage; recv output_grad from local_send_backward_buffer
             if self.stage_manager.is_last_stage(ignore_chunk=True):
-                output_tensor_grad = self.local_send_backward_buffer.pop(0)
+                output_tensor_grad = self.local_send_backward_buffer.popleft()
             # chunk0 not last stage; recv output_grad from recv_backward_buffer
             else:
-                output_tensor_grad = self.recv_backward_buffer[model_chunk_id].pop(0)
+                output_tensor_grad = self.recv_backward_buffer[model_chunk_id].popleft()
                 for h in output_tensor_grad[1]:
                     h.wait()
                 output_tensor_grad = output_tensor_grad[0]
@@ -773,14 +798,14 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
                 output_tensor_grad = None
             # chunk1, not first stage; recv output_grad from recv_backward_buffer
             else:
-                output_tensor_grad = self.recv_backward_buffer[model_chunk_id].pop(0)
+                output_tensor_grad = self.recv_backward_buffer[model_chunk_id].popleft()
                 for h in output_tensor_grad[1]:
                     h.wait()
                 output_tensor_grad = output_tensor_grad[0]
 
         # get input and output object from buffer;
-        input_obj = self.input_tensors[model_chunk_id].pop(0)
-        output_obj = self.output_tensors[model_chunk_id].pop(0)
+        input_obj = self.input_tensors[model_chunk_id].popleft()
+        output_obj = self.output_tensors[model_chunk_id].popleft()
 
         input_object_grad = self.backward_b_step(
             model_chunk=model_chunk,
@@ -837,37 +862,50 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
         assert self.forward_only
 
         # prepare batch
+        prev_num_microbatch = self.num_microbatch
         self.load_batch(data_iter)
+        try:
+            # prepare accum loss & output
+            accum_loss = None
 
-        # prepare accum loss & output
-        accum_loss = None
+            # reset accum loss at fwd end;
+            if return_loss and self.stage_manager.is_first_stage(ignore_chunk=True):
+                accum_loss = torch.scalar_tensor(0, device=get_accelerator().get_current_device())
 
-        # reset accum loss at fwd end;
-        if return_loss and self.stage_manager.is_first_stage(ignore_chunk=True):
-            accum_loss = torch.scalar_tensor(0, device=get_accelerator().get_current_device())
+            outputs = [] if return_outputs and self.stage_manager.is_first_stage(ignore_chunk=True) else None
 
-        outputs = [] if return_outputs and self.stage_manager.is_first_stage(ignore_chunk=True) else None
-
-        # while we still have schedules_node in self.schedules
-        for it in range(len(self.schedules)):
-            scheduled_node = self.schedules[it]
-
-            if scheduled_node.type in {"RECV_FORWARD", "SEND_FORWARD"}:
-                # communication
-                communication_func = self.communication_map[scheduled_node.type]
-                communication_func(scheduled_node.chunk)
-            if scheduled_node.type == "F":
-                self.schedule_f(
-                    scheduled_node=scheduled_node,
-                    model_chunk=model_chunk,
-                    model_chunk_id=scheduled_node.chunk,
-                    criterion=criterion,
-                    accum_loss=accum_loss,
-                    outputs=outputs,
-                )
+            # while we still have schedules_node in self.schedules
+            self.wait_handles.clear()
+            schedule = self.schedules[self.stage_manager.stage]
+            for scheduled_node in schedule:
+                if scheduled_node.type in {"RECV_FORWARD", "SEND_FORWARD"}:
+                    # communication
+                    communication_func = self.communication_map[scheduled_node.type]
+                    wait_handle = communication_func(scheduled_node.chunk)
+                    if scheduled_node.type == "SEND_FORWARD":
+                        self.wait_handles.append(wait_handle)
+                elif scheduled_node.type == "F":
+                    self.schedule_f(
+                        scheduled_node=scheduled_node,
+                        model_chunk=model_chunk,
+                        model_chunk_id=scheduled_node.chunk,
+                        criterion=criterion,
+                        accum_loss=accum_loss,
+                        outputs=outputs,
+                    )
+            # wait here to ensure all communication is done
+            for h in self.wait_handles:
+                for hh in h:
+                    hh.wait()
+            self.wait_handles.clear()
+        finally:
+            self.num_microbatch = prev_num_microbatch
         # return loss & output
         if outputs is not None:
-            outputs = merge_batch(outputs)
+            if isinstance(model_chunk, ModelWrapper):
+                model_chunk = model_chunk.unwrap()
+            batch_size_dim = getattr(model_chunk, "batch_size_dim", 0)
+            outputs = merge_batch(outputs, batch_size_dim)
         return {"loss": accum_loss, "outputs": outputs}
 
     def run_forward_backward(
@@ -895,9 +933,9 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
         outputs = [] if return_outputs and self.stage_manager.is_first_stage(ignore_chunk=True) else None
 
         # while we still have schedules_node in self.schedules
+        self.wait_handles.clear()
         schedule = self.schedules[self.stage_manager.stage]  # get schedule by stage (rank)
-        for it in range(len(schedule)):
-            scheduled_node = schedule[it]
+        for scheduled_node in schedule:
             if scheduled_node.type in AUTO_SCHEDULE_COMMUNICATION_TYPES:
                 # communication
                 communication_func = self.communication_map[scheduled_node.type]
@@ -932,9 +970,13 @@ class ZeroBubbleVPipeScheduler(PipelineSchedule):
         for h in self.wait_handles:
             for hh in h:
                 hh.wait()
+        self.wait_handles.clear()
         # return loss & output
         if outputs is not None:
-            outputs = merge_batch(outputs)
+            if isinstance(model_chunk, ModelWrapper):
+                model_chunk = model_chunk.unwrap()
+            batch_size_dim = getattr(model_chunk, "batch_size_dim", 0)
+            outputs = merge_batch(outputs, batch_size_dim)
         return {"loss": accum_loss, "outputs": outputs}
 
     def forward_backward_step(

@@ -7,16 +7,35 @@ class WeightGradStore:
     weight_grad_queue = [queue.Queue(), queue.Queue()]
 
     @classmethod
+    def _ensure_chunk(cls, chunk):
+        if chunk < 0:
+            raise IndexError(f"Chunk index must be non-negative, got {chunk}.")
+        while len(cls.weight_grad_queue) <= chunk:
+            cls.weight_grad_queue.append(queue.Queue())
+
+    @classmethod
+    def clear(cls):
+        cls.cache.clear()
+        for q in cls.weight_grad_queue:
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+
+    @classmethod
     def put(cls, total_input, grad_output, weight, func):
         cls.cache.append((total_input, grad_output, weight, func))
 
     @classmethod
     def flush(cls, chunk=0):
+        cls._ensure_chunk(chunk)
         cls.weight_grad_queue[chunk].put(cls.cache)
         cls.cache = []
 
     @classmethod
     def pop(cls, chunk=0):
+        cls._ensure_chunk(chunk)
         if cls.weight_grad_queue[chunk].qsize() > 0:
             stored_grads = cls.weight_grad_queue[chunk].get()
             for total_input, grad_output, weight, func in stored_grads:

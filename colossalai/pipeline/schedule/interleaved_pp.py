@@ -1,3 +1,4 @@
+from collections import deque
 from functools import partial
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
@@ -7,7 +8,7 @@ from torch.nn import Module, ModuleList
 from torch.utils._pytree import tree_map
 
 from colossalai.accelerator import get_accelerator
-from colossalai.interface import OptimizerWrapper
+from colossalai.interface import ModelWrapper, OptimizerWrapper
 from colossalai.pipeline.p2p import PipelineP2PCommunication, create_send_metadata
 from colossalai.pipeline.stage_manager import PipelineStageManager
 from colossalai.quantization.fp8 import cast_from_fp8_pipeline, cast_to_fp8_pipeline
@@ -23,6 +24,7 @@ from ._utils import (
     model_forward,
     retain_grad,
     to_device,
+    tree_map_hf,
 )
 from .base import PipelineSchedule
 
@@ -52,22 +54,32 @@ class InterleavedSchedule(PipelineSchedule):
         self.comm = PipelineP2PCommunication(stage_manager, overlap_p2p=overlap_p2p)
         self.overlap_p2p = overlap_p2p
         self.num_microbatch = num_microbatch
+        self._train_num_microbatch = num_microbatch
         self.microbatch_size = microbatch_size
         self.num_model_chunks = num_model_chunks
+        self.forward_only = False
 
         self.batch: Any
         self.batch_size: int
         self.last_batch_size: Optional[int] = None
+        self._last_step_batch_size: Optional[int] = None
         self.microbatch_offset: List[int]
 
         # P2P metadata is chunk-local because virtual chunks may send different pytrees.
         self.enable_metadata_cache = enable_metadata_cache
+        self._use_metadata_cache = enable_metadata_cache
         self.send_tensor_metadata = [True] * num_model_chunks
         self.send_grad_metadata = [True] * num_model_chunks
         self.tensor_metadata_recv = [None] * num_model_chunks
         self.grad_metadata_recv = [None] * num_model_chunks
 
         self.fp8_communication = fp8_communication
+
+    def _reset_metadata_cache_state(self) -> None:
+        self.send_tensor_metadata = [True] * self.num_model_chunks
+        self.send_grad_metadata = [True] * self.num_model_chunks
+        self.tensor_metadata_recv = [None] * self.num_model_chunks
+        self.grad_metadata_recv = [None] * self.num_model_chunks
 
     def load_batch(self, data_iter: Iterable, device: Optional[torch.device] = None) -> None:
         """Load a batch from data iterator.
@@ -90,8 +102,11 @@ class InterleavedSchedule(PipelineSchedule):
         if self.num_microbatch is None:
             assert self.batch_size % self.microbatch_size == 0, "Batch size should divided by the microbatch size"
             self.num_microbatch = self.batch_size // self.microbatch_size
+            self._train_num_microbatch = self.num_microbatch
 
         if not self.forward_only:
+            if self._train_num_microbatch is not None:
+                self.num_microbatch = self._train_num_microbatch
             assert self.last_batch_size is None or self.last_batch_size == self.batch_size
             assert self.batch_size == self.microbatch_size * self.num_microbatch
 
@@ -99,17 +114,17 @@ class InterleavedSchedule(PipelineSchedule):
                 self.num_microbatch % self.stage_manager.num_stages == 0
             ), "Number of microbatch should be an integer multiple of number of pipeline parallel devices"
 
-        if self.forward_only:
+            self._use_metadata_cache = self.enable_metadata_cache
+            self.last_batch_size = self.batch_size
+        else:
             self.num_microbatch = (self.batch_size - 1) // self.microbatch_size + 1
-            # NOTE: disable metadata cache when batch size changes (not valid anymore)
-            if self.batch_size != self.last_batch_size:
+            # NOTE: disable metadata cache when batch size changes or remainder microbatches occur
+            if self.last_batch_size is not None and self.batch_size != self.last_batch_size:
                 self.enable_metadata_cache = False
-                self.send_tensor_metadata = [True] * self.num_model_chunks
-                self.send_grad_metadata = [True] * self.num_model_chunks
-                self.tensor_metadata_recv = [None] * self.num_model_chunks
-                self.grad_metadata_recv = [None] * self.num_model_chunks
-
-        self.last_batch_size = self.batch_size
+                self._reset_metadata_cache_state()
+            elif self.batch_size % self.microbatch_size != 0:
+                self._reset_metadata_cache_state()
+            self._use_metadata_cache = self.enable_metadata_cache and (self.batch_size % self.microbatch_size == 0)
 
     def load_micro_batch(self, model_chunk_id: int) -> Any:
         """Load a micro batch from the current batch.
@@ -120,7 +135,7 @@ class InterleavedSchedule(PipelineSchedule):
         Returns:
             Any: Micro batch.
         """
-        assert self.microbatch_offset[model_chunk_id] <= self.batch_size, "Microbatches exhausted"
+        assert self.microbatch_offset[model_chunk_id] < self.batch_size, "Microbatches exhausted"
         micro_batch = get_micro_batch(self.batch, self.microbatch_offset[model_chunk_id], self.microbatch_size)
         self.microbatch_offset[model_chunk_id] += self.microbatch_size
         return tree_map(partial(to_device, device=get_accelerator().get_current_device()), micro_batch)
@@ -163,7 +178,7 @@ class InterleavedSchedule(PipelineSchedule):
                     prev_rank, metadata_recv=self.tensor_metadata_recv[model_chunk_id]
                 )
 
-                if self.enable_metadata_cache and self.tensor_metadata_recv[model_chunk_id] is None:
+                if self._use_metadata_cache and self.tensor_metadata_recv[model_chunk_id] is None:
                     self.tensor_metadata_recv[model_chunk_id] = create_send_metadata(input_tensor)
 
                 return input_tensor, wait_handles
@@ -186,7 +201,7 @@ class InterleavedSchedule(PipelineSchedule):
                 output_tensor_grad, wait_handles = self.comm.recv_backward(
                     next_rank, metadata_recv=self.grad_metadata_recv[model_chunk_id]
                 )
-                if self.enable_metadata_cache and self.grad_metadata_recv[model_chunk_id] is None:
+                if self._use_metadata_cache and self.grad_metadata_recv[model_chunk_id] is None:
                     self.grad_metadata_recv[model_chunk_id] = create_send_metadata(output_tensor_grad)
                 return output_tensor_grad, wait_handles
 
@@ -211,7 +226,7 @@ class InterleavedSchedule(PipelineSchedule):
                 send_handles = self.comm.send_forward(
                     output_tensor, next_rank, send_metadata=self.send_tensor_metadata[model_chunk_id]
                 )
-                self.send_tensor_metadata[model_chunk_id] = not self.enable_metadata_cache
+                self.send_tensor_metadata[model_chunk_id] = not self._use_metadata_cache
                 if self.fp8_communication:
                     cast_from_fp8_pipeline(output_tensor)
                 return send_handles
@@ -236,7 +251,7 @@ class InterleavedSchedule(PipelineSchedule):
                 send_handles = self.comm.send_backward(
                     input_tensor_grad, prev_rank, send_metadata=self.send_grad_metadata[model_chunk_id]
                 )
-                self.send_grad_metadata[model_chunk_id] = not self.enable_metadata_cache
+                self.send_grad_metadata[model_chunk_id] = not self._use_metadata_cache
                 if self.fp8_communication:
                     cast_from_fp8_pipeline(input_tensor_grad)
                 return send_handles
@@ -261,8 +276,8 @@ class InterleavedSchedule(PipelineSchedule):
         )
         # Cache metadata
         if is_send:
-            self.send_tensor_metadata[model_chunk_id_send] = not self.enable_metadata_cache
-        if is_recv and self.enable_metadata_cache and self.tensor_metadata_recv[model_chunk_id_recv] is None:
+            self.send_tensor_metadata[model_chunk_id_send] = not self._use_metadata_cache
+        if is_recv and self._use_metadata_cache and self.tensor_metadata_recv[model_chunk_id_recv] is None:
             self.tensor_metadata_recv[model_chunk_id_recv] = create_send_metadata(input_tensor)
 
         if self.fp8_communication:
@@ -288,8 +303,8 @@ class InterleavedSchedule(PipelineSchedule):
         )
         # Cache metadata
         if is_send:
-            self.send_grad_metadata[model_chunk_id_send] = not self.enable_metadata_cache
-        if is_recv and self.enable_metadata_cache and self.grad_metadata_recv[model_chunk_id_recv] is None:
+            self.send_grad_metadata[model_chunk_id_send] = not self._use_metadata_cache
+        if is_recv and self._use_metadata_cache and self.grad_metadata_recv[model_chunk_id_recv] is None:
             self.grad_metadata_recv[model_chunk_id_recv] = create_send_metadata(output_tensor_grad)
         if self.fp8_communication:
             cast_from_fp8_pipeline(input_tensor_grad)
@@ -326,8 +341,11 @@ class InterleavedSchedule(PipelineSchedule):
                 output_obj = model_forward(model_chunk[model_chunk_id], micro_batch, input_obj)
             else:
                 # NOTE: in shardformer, each device still has the entire model, so we need to use relevant stage layers
-                internal_inputs = {} if input_obj is None else input_obj
-                internal_inputs["stage_index"] = self.stage_manager.stage_indices[model_chunk_id]
+                internal_inputs = (
+                    {"stage_index": self.stage_manager.stage_indices[model_chunk_id]}
+                    if input_obj is None
+                    else {**input_obj, "stage_index": self.stage_manager.stage_indices[model_chunk_id]}
+                )
                 output_obj = model_forward(model_chunk, micro_batch, internal_inputs)
 
             if self.stage_manager.is_last_stage():
@@ -335,7 +353,7 @@ class InterleavedSchedule(PipelineSchedule):
                 if accum_loss is not None:
                     accum_loss.add_(loss.data)
                 if outputs is not None:
-                    outputs.append(tree_map(detach, output_obj))
+                    outputs.append(tree_map_hf(detach, output_obj))
                 return loss
             else:
                 return output_obj
@@ -402,40 +420,50 @@ class InterleavedSchedule(PipelineSchedule):
     ) -> Dict:
         assert self.forward_only
 
+        prev_num_microbatch = self.num_microbatch
         self.load_batch(data_iter)
+        assert (
+            self.num_microbatch >= self.stage_manager.num_stages
+        ), "Number of microbatch should be at least the number of pipeline parallel devices"
+        try:
+            outputs = [] if return_outputs and self.stage_manager.is_last_stage(ignore_chunk=True) else None
 
-        outputs = [] if return_outputs and self.stage_manager.is_last_stage(ignore_chunk=True) else None
+            accum_loss = None
+            if return_loss and self.stage_manager.is_last_stage(ignore_chunk=True):
+                accum_loss = torch.scalar_tensor(0, device=get_current_device())
 
-        accum_loss = None
-        if return_loss and self.stage_manager.is_last_stage(ignore_chunk=True):
-            accum_loss = torch.scalar_tensor(0, device=get_current_device())
+            fwd_wait_handles = []
+            model_chunk_id = self.get_model_chunk_id(0, is_forward=True)
+            input_obj, fwd_wait_handles = self.recv_forward(model_chunk_id)
 
-        fwd_wait_handles = []
-        model_chunk_id = self.get_model_chunk_id(0, is_forward=True)
-        input_obj, fwd_wait_handles = self.recv_forward(model_chunk_id)
+            for i in range(self.num_microbatch * self.num_model_chunks):
+                last_batch = i == self.num_microbatch * self.num_model_chunks - 1
+                model_chunk_id = self.get_model_chunk_id(i, is_forward=True)
 
-        for i in range(self.num_microbatch * self.num_model_chunks):
-            last_batch = i == self.num_microbatch * self.num_model_chunks - 1
-            model_chunk_id = self.get_model_chunk_id(i, is_forward=True)
+                # Wait until current input is received
+                _wait_p2p(fwd_wait_handles)
+                if self.fp8_communication and input_obj is not None:
+                    cast_from_fp8_pipeline(input_obj)
+                output_obj = self.forward_step(model_chunk, model_chunk_id, input_obj, criterion, accum_loss, outputs)
 
-            # Wait until current input is received
-            _wait_p2p(fwd_wait_handles)
-            if self.fp8_communication and input_obj is not None:
-                cast_from_fp8_pipeline(input_obj)
-            output_obj = self.forward_step(model_chunk, model_chunk_id, input_obj, criterion, accum_loss, outputs)
-
-            if not last_batch:
-                input_obj, fwd_wait_handles = self.send_forward_recv_forward(
-                    model_chunk_id_send=model_chunk_id,
-                    model_chunk_id_recv=self.get_model_chunk_id(i + 1, is_forward=True),
-                    output_tensor=output_obj,
-                    send_first=self.stage_manager.stage % 2 == 0,
-                )
-            else:
-                fwd_wait_handles = self.send_forward(model_chunk_id, output_obj)
+                if not last_batch:
+                    input_obj, fwd_wait_handles = self.send_forward_recv_forward(
+                        model_chunk_id_send=model_chunk_id,
+                        model_chunk_id_recv=self.get_model_chunk_id(i + 1, is_forward=True),
+                        output_tensor=output_obj,
+                        send_first=self.stage_manager.stage % 2 == 0,
+                    )
+                else:
+                    fwd_wait_handles = self.send_forward(model_chunk_id, output_obj)
+                    _wait_p2p(fwd_wait_handles)
+        finally:
+            self.num_microbatch = prev_num_microbatch
 
         if outputs is not None:
-            outputs = merge_batch(outputs)
+            if isinstance(model_chunk, ModelWrapper):
+                model_chunk = model_chunk.unwrap()
+            batch_size_dim = getattr(model_chunk, "batch_size_dim", 0)
+            outputs = merge_batch(outputs, batch_size_dim)
         return {"loss": accum_loss, "outputs": outputs}
 
     def run_forward_backward(
@@ -463,8 +491,8 @@ class InterleavedSchedule(PipelineSchedule):
         num_microbatch_remaining = num_microbatch - num_warmup_microbatch
 
         # Input, output tensors only need to be saved when doing backward passes
-        input_objs = [[] for _ in range(self.num_model_chunks)]
-        output_objs = [[] for _ in range(self.num_model_chunks)]
+        input_objs = [deque() for _ in range(self.num_model_chunks)]
+        output_objs = [deque() for _ in range(self.num_model_chunks)]
 
         outputs = [] if return_outputs and self.stage_manager.is_last_stage(ignore_chunk=True) else None
 
@@ -515,14 +543,14 @@ class InterleavedSchedule(PipelineSchedule):
             if self.fp8_communication and input_obj is not None:
                 cast_from_fp8_pipeline(input_obj)
             output_obj = self.forward_step(model_chunk, model_chunk_id, input_obj, criterion, accum_loss, outputs)
-            # Add input_obj and output_obj to end of list.
+            # Add input_obj and output_obj to end of deque.
             input_objs[model_chunk_id].append(input_obj)
             output_objs[model_chunk_id].append(output_obj)
 
             model_chunk_id = self.get_model_chunk_id(i, is_forward=False)
-            # Pop output_obj and output_obj from the start of the list for the backward pass.
-            _input_obj = input_objs[model_chunk_id].pop(0)
-            _output_obj = output_objs[model_chunk_id].pop(0)
+            # Pop input_obj and output_obj from the front in O(1) for the backward pass.
+            _input_obj = input_objs[model_chunk_id].popleft()
+            _output_obj = output_objs[model_chunk_id].popleft()
 
             # Helper functions
             def send_forward_recv_forward():
@@ -568,6 +596,10 @@ class InterleavedSchedule(PipelineSchedule):
             # if deadlock, call _wait_p2p(fwd_wait_handles) here
             output_obj_grad, bwd_wait_handles = send_backward_recv_backward()
 
+        if num_microbatch == num_microbatch_remaining:
+            _wait_p2p(fwd_wait_handles)
+            _wait_p2p(bwd_wait_handles)
+
         if num_microbatch_remaining == 0:
             model_chunk_id = self.get_model_chunk_id(0, is_forward=False)
             output_obj_grad, bwd_wait_handles = self.recv_backward(model_chunk_id)
@@ -576,8 +608,8 @@ class InterleavedSchedule(PipelineSchedule):
         for i in range(num_microbatch_remaining, num_microbatch):
             last_batch = i == num_microbatch - 1
             model_chunk_id = self.get_model_chunk_id(i, is_forward=False)
-            _input_obj = input_objs[model_chunk_id].pop(0)
-            _output_obj = output_objs[model_chunk_id].pop(0)
+            _input_obj = input_objs[model_chunk_id].popleft()
+            _output_obj = output_objs[model_chunk_id].popleft()
 
             # Wait for upstream grad
             _wait_p2p(bwd_wait_handles)
@@ -595,12 +627,16 @@ class InterleavedSchedule(PipelineSchedule):
                 assert (not self.overlap_p2p) or len(bwd_wait_handles) > 0
             else:
                 model_chunk_id = self.get_model_chunk_id(i, is_forward=False)
-                _ = self.send_backward(model_chunk_id, input_obj_grad)
+                send_handles = self.send_backward(model_chunk_id, input_obj_grad)
+                _wait_p2p(send_handles)
 
         assert all(len(v) == 0 for v in input_objs) and all(len(v) == 0 for v in output_objs)
 
         if outputs is not None:
-            outputs = merge_batch(outputs)
+            if isinstance(model_chunk, ModelWrapper):
+                model_chunk = model_chunk.unwrap()
+            batch_size_dim = getattr(model_chunk, "batch_size_dim", 0)
+            outputs = merge_batch(outputs, batch_size_dim)
         return {"loss": accum_loss, "outputs": outputs}
 
     def forward_backward_step(

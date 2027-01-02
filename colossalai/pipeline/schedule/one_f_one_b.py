@@ -1,3 +1,4 @@
+from collections import deque
 from functools import partial
 from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
@@ -51,20 +52,30 @@ class OneForwardOneBackwardSchedule(PipelineSchedule):
         self.comm = PipelineP2PCommunication(stage_manager, overlap_p2p=False)
 
         self.num_microbatches = num_microbatches
+        self._train_num_microbatches = num_microbatches
         self.microbatch_size = microbatch_size
+        self.forward_only = False
         self.batch: Optional[Any] = None
         self.batch_size: Optional[int] = None
         self.last_batch_size: Optional[int] = None
+        self._last_step_batch_size: Optional[int] = None
         self.microbatch_offset: Optional[int] = None
 
         # P2PMeta cache
         self.enable_metadata_cache = enable_metadata_cache
+        self._use_metadata_cache = enable_metadata_cache
         self.send_tensor_metadata = True
         self.send_grad_metadata = True
         self.tensor_metadata_recv = None
         self.grad_metadata_recv = None
 
         self.fp8_communication = fp8_communication
+
+    def _reset_metadata_cache_state(self) -> None:
+        self.send_tensor_metadata = True
+        self.send_grad_metadata = True
+        self.tensor_metadata_recv = None
+        self.grad_metadata_recv = None
 
     def load_batch(self, data_iter: Iterable, device: Optional[torch.device] = None) -> None:
         """Load a batch from data iterator.
@@ -87,8 +98,11 @@ class OneForwardOneBackwardSchedule(PipelineSchedule):
         if self.num_microbatches is None:
             assert self.batch_size % self.microbatch_size == 0, "Batch size should divided by the microbatch size"
             self.num_microbatches = self.batch_size // self.microbatch_size
+            self._train_num_microbatches = self.num_microbatches
 
         if not self.forward_only:
+            if self._train_num_microbatches is not None:
+                self.num_microbatches = self._train_num_microbatches
             assert self.last_batch_size is None or self.last_batch_size == self.batch_size
             assert self.batch_size == self.microbatch_size * self.num_microbatches
 
@@ -96,17 +110,17 @@ class OneForwardOneBackwardSchedule(PipelineSchedule):
                 self.num_microbatches >= self.stage_manager.num_stages
             ), "Number of microbatch should be larger than number of stages"
 
-        if self.forward_only:
+            self._use_metadata_cache = self.enable_metadata_cache
+            self.last_batch_size = self.batch_size
+        else:
             self.num_microbatches = (self.batch_size - 1) // self.microbatch_size + 1
-            # NOTE: disable metadata cache when batch size changes (not valid anymore)
-            if self.batch_size != self.last_batch_size:
+            # NOTE: disable metadata cache when batch size changes or remainder microbatches occur
+            if self.last_batch_size is not None and self.batch_size != self.last_batch_size:
                 self.enable_metadata_cache = False
-                self.send_tensor_metadata = True
-                self.send_grad_metadata = True
-                self.tensor_metadata_recv = None
-                self.grad_metadata_recv = None
-
-        self.last_batch_size = self.batch_size
+                self._reset_metadata_cache_state()
+            elif self.batch_size % self.microbatch_size != 0:
+                self._reset_metadata_cache_state()
+            self._use_metadata_cache = self.enable_metadata_cache and (self.batch_size % self.microbatch_size == 0)
 
     def load_micro_batch(self) -> Any:
         """Load a micro batch from the current batch.
@@ -114,7 +128,7 @@ class OneForwardOneBackwardSchedule(PipelineSchedule):
         Returns:
             Any: Micro batch.
         """
-        assert self.microbatch_offset <= self.batch_size, "Microbatches exhausted"
+        assert self.microbatch_offset < self.batch_size, "Microbatches exhausted"
         micro_batch = get_micro_batch(self.batch, self.microbatch_offset, self.microbatch_size)
         self.microbatch_offset += self.microbatch_size
         return tree_map(partial(to_device, device=get_accelerator().get_current_device()), micro_batch)
@@ -131,7 +145,7 @@ class OneForwardOneBackwardSchedule(PipelineSchedule):
         """
         if not self.stage_manager.is_first_stage():
             input_tensor, _ = self.comm.recv_forward(prev_rank, metadata_recv=self.tensor_metadata_recv)
-            if self.enable_metadata_cache and self.tensor_metadata_recv is None:
+            if self._use_metadata_cache and self.tensor_metadata_recv is None:
                 self.tensor_metadata_recv = create_send_metadata(input_tensor)
 
             if self.fp8_communication:
@@ -152,7 +166,7 @@ class OneForwardOneBackwardSchedule(PipelineSchedule):
             output_tensor_grad, _ = self.comm.recv_backward(next_rank, metadata_recv=self.grad_metadata_recv)
             if self.fp8_communication:
                 cast_from_fp8_pipeline(output_tensor_grad)
-            if self.enable_metadata_cache and self.grad_metadata_recv is None:
+            if self._use_metadata_cache and self.grad_metadata_recv is None:
                 self.grad_metadata_recv = create_send_metadata(output_tensor_grad)
 
             return output_tensor_grad
@@ -169,7 +183,7 @@ class OneForwardOneBackwardSchedule(PipelineSchedule):
             if self.fp8_communication:
                 cast_to_fp8_pipeline(output_tensor)
             self.comm.send_forward(output_tensor, next_rank, send_metadata=self.send_tensor_metadata)
-            self.send_tensor_metadata = not self.enable_metadata_cache
+            self.send_tensor_metadata = not self._use_metadata_cache
 
             if self.fp8_communication:
                 cast_from_fp8_pipeline(output_tensor, del_metadata=False)
@@ -186,7 +200,7 @@ class OneForwardOneBackwardSchedule(PipelineSchedule):
             if self.fp8_communication:
                 cast_to_fp8_pipeline(input_tensor_grad)
             self.comm.send_backward(input_tensor_grad, prev_rank, send_metadata=self.send_grad_metadata)
-            self.send_grad_metadata = not self.enable_metadata_cache
+            self.send_grad_metadata = not self._use_metadata_cache
             if self.fp8_communication:
                 cast_from_fp8_pipeline(input_tensor_grad, del_metadata=False)
 
@@ -209,8 +223,8 @@ class OneForwardOneBackwardSchedule(PipelineSchedule):
                 metadata_recv=self.grad_metadata_recv,
                 send_first=send_first,
             )
-            self.send_tensor_metadata = not self.enable_metadata_cache
-            if self.enable_metadata_cache and self.grad_metadata_recv is None:
+            self.send_tensor_metadata = not self._use_metadata_cache
+            if self._use_metadata_cache and self.grad_metadata_recv is None:
                 self.grad_metadata_recv = create_send_metadata(output_tensor_grad)
             if self.fp8_communication:
                 cast_from_fp8_pipeline(output_tensor, del_metadata=False)
@@ -237,8 +251,8 @@ class OneForwardOneBackwardSchedule(PipelineSchedule):
                 metadata_recv=self.tensor_metadata_recv,
                 send_first=send_first,
             )
-            self.send_grad_metadata = not self.enable_metadata_cache
-            if self.enable_metadata_cache and self.tensor_metadata_recv is None:
+            self.send_grad_metadata = not self._use_metadata_cache
+            if self._use_metadata_cache and self.tensor_metadata_recv is None:
                 self.tensor_metadata_recv = create_send_metadata(input_tensor)
             if self.fp8_communication:
                 cast_from_fp8_pipeline(input_tensor)
@@ -345,17 +359,20 @@ class OneForwardOneBackwardSchedule(PipelineSchedule):
         """
         assert self.forward_only
 
+        prev_num_microbatches = self.num_microbatches
         self.load_batch(data_iter)
+        try:
+            accum_loss = None
+            if return_loss and self.stage_manager.is_last_stage():
+                accum_loss = torch.scalar_tensor(0, device=get_accelerator().get_current_device())
+            outputs = [] if return_outputs and self.stage_manager.is_last_stage() else None
 
-        accum_loss = None
-        if return_loss and self.stage_manager.is_last_stage():
-            accum_loss = torch.scalar_tensor(0, device=get_accelerator().get_current_device())
-        outputs = [] if return_outputs and self.stage_manager.is_last_stage() else None
-
-        for _ in range(self.num_microbatches):
-            input_obj = self.recv_forward()
-            output_obj = self.forward_step(model, input_obj, criterion, accum_loss, outputs)
-            self.send_forward(output_obj)
+            for _ in range(self.num_microbatches):
+                input_obj = self.recv_forward()
+                output_obj = self.forward_step(model, input_obj, criterion, accum_loss, outputs)
+                self.send_forward(output_obj)
+        finally:
+            self.num_microbatches = prev_num_microbatches
 
         if outputs is not None:
             if isinstance(model, ModelWrapper):
@@ -386,7 +403,7 @@ class OneForwardOneBackwardSchedule(PipelineSchedule):
         num_microbatches_remaining = self.num_microbatches - num_warmup_microbatches
 
         # Input, output tensors only need to be saved when doing backward passes
-        input_objs, output_objs = [], []
+        input_objs, output_objs = deque(), deque()
 
         accum_loss = None
         if return_loss and self.stage_manager.is_last_stage():
@@ -413,14 +430,13 @@ class OneForwardOneBackwardSchedule(PipelineSchedule):
 
             output_obj = self.forward_step(model, input_obj, criterion, accum_loss, outputs)
             output_obj_grad = self.send_forward_recv_backward(output_obj, send_first=self.stage_manager.stage % 2 == 0)
-            # Add input_obj and output_obj to end of list.
+            # Add input_obj and output_obj to end of deque.
             input_objs.append(input_obj)
             output_objs.append(output_obj)
 
-            # Pop output_obj and output_obj from the start of the list for
-            # the backward pass.
-            input_obj = input_objs.pop(0)
-            output_obj = output_objs.pop(0)
+            # Pop input_obj and output_obj from the front in O(1) for the backward pass.
+            input_obj = input_objs.popleft()
+            output_obj = output_objs.popleft()
             input_obj_grad = self.backward_step(optimizer, input_obj, output_obj, output_obj_grad)
 
             if last_iteration:
@@ -432,8 +448,8 @@ class OneForwardOneBackwardSchedule(PipelineSchedule):
 
         # Run cooldown backward passes.
         for i in range(num_warmup_microbatches):
-            input_obj = input_objs.pop(0)
-            output_obj = output_objs.pop(0)
+            input_obj = input_objs.popleft()
+            output_obj = output_objs.popleft()
 
             output_obj_grad = self.recv_backward()
             input_obj_grad = self.backward_step(optimizer, input_obj, output_obj, output_obj_grad)
