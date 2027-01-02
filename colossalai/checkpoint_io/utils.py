@@ -122,26 +122,32 @@ def search_tp_partition_dim(current_shape: torch.Size, original_shape: torch.Siz
     Returns:
         Optional[int]: The dimension along which parameter is partitioned.
     """
+    if tp_size <= 1 or len(current_shape) != len(original_shape):
+        return None
     partition_dim = None
     for dim, length in enumerate(original_shape):
         if length > current_shape[dim]:
+            assert (
+                length <= tp_size * current_shape[dim]
+            ), f"The parameter isn't evenly distributed among tensor parallel group: \
+                shape before sharding {original_shape}, shape after sharding {current_shape}"
             partition_dim = dim
             break
-    if partition_dim is not None:
-        assert (
-            original_shape[partition_dim] == tp_size * current_shape[partition_dim]
-        ), f"The parameter isn't evenly distributed among tensor parallel group: \
-                shape before sharding {original_shape}, shape after sharding {current_shape}"
 
     return partition_dim
 
 
 def search_padding_dim(global_shape: torch.Size, original_shape: torch.Size) -> Optional[int]:
+    if len(global_shape) != len(original_shape):
+        return None
     padding_dim = None
     for dim, length in enumerate(global_shape):
         if length > original_shape[dim]:
+            if padding_dim is not None:
+                return None
             padding_dim = dim
-            break
+        elif length < original_shape[dim]:
+            return None
     return padding_dim
 
 
