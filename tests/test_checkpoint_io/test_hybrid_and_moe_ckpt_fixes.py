@@ -84,7 +84,7 @@ def _check_hybrid_save_unsharded_single_writer(rank: int, world_size: int, rende
             del orig_save
 
         dist.barrier()
-        total_writes = sum(len(x) for x in [None] * 0)
+        sum(len(x) for x in [None] * 0)
         gathered_writes = [None] * world_size
         dist.all_gather_object(gathered_writes, len(write_calls))
         assert sum(gathered_writes) == 1, f"Expected exactly 1 writer, got {gathered_writes}"
