@@ -36,12 +36,14 @@ from colossalai.checkpoint_io.utils import (
     save_param_groups,
     save_state_dict,
     save_state_dict_shards,
+    search_padding_dim,
     search_tp_partition_dim,
     sharded_optimizer_loading_epilogue,
 )
 from colossalai.interface import ModelWrapper, OptimizerWrapper
 from colossalai.tensor.d_tensor import is_customized_distributed_tensor
 from colossalai.tensor.moe_tensor.api import is_moe_tensor, is_moe_tensor_ep_fused
+from colossalai.tensor.padded_tensor import init_as_padded_tensor, to_padded_tensor, to_unpadded_tensor
 from colossalai.utils import get_current_device, get_non_persistent_buffers_set
 
 try:
@@ -328,22 +330,30 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
         tp_size = dist.get_world_size(tp_group)
         moe_dp_size = dist.get_world_size(moe_dp_group) if moe_dp_group is not None else 1
         current_shape = param.shape
-        state_ = state if inplace else copy.deepcopy(state)
+        if inplace:
+            state_ = state
+        else:
+            state_ = OrderedDict(
+                (k, v.clone() if isinstance(v, torch.Tensor) and k == "step" else v) for k, v in state.items()
+            )
+        partition_dim = search_tp_partition_dim(current_shape, original_shape, tp_size) if tp_size > 1 else None
         for k, v in state_.items():
             if isinstance(v, torch.Tensor) and k != "step":
                 v = v.to(param.device)
                 # Only the root of the Zero group gets the complete state; the other ranks keep a flat shard.
                 # Ranks in one TP / EP group share their Zero group position, so they skip the gathers below together.
                 holds_full_state = True
+                freshly_gathered = False
 
                 # First gather Zero shards.
                 if use_zero and is_moe_param and moe_dp_size > 1:
                     moe_dp_rank = dist.get_rank(moe_dp_group)
                     dst = get_global_rank(moe_dp_group, 0)
                     if moe_dp_rank == 0:
-                        gather_tensor = [torch.zeros_like(v) for _ in range(moe_dp_size)]
+                        gather_tensor = [torch.empty_like(v) for _ in range(moe_dp_size)]
                         dist.gather(v, gather_tensor, group=moe_dp_group, dst=dst)
                         v = torch.stack(gather_tensor).view(-1)[: param.numel()].reshape_as(param)
+                        freshly_gathered = True
                     else:
                         dist.gather(v, group=moe_dp_group, dst=dst)
                         holds_full_state = False
@@ -352,27 +362,27 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
                     dp_rank = dist.get_rank(global_dp_group)
                     dst = get_global_rank(global_dp_group, 0)
                     if dp_rank == 0:
-                        gather_tensor = [torch.zeros_like(v) for _ in range(global_dp_size)]
+                        gather_tensor = [torch.empty_like(v) for _ in range(global_dp_size)]
                         dist.gather(v, gather_tensor, group=global_dp_group, dst=dst)
                         v = torch.stack(gather_tensor).view(-1)[: param.numel()].reshape_as(param)
+                        freshly_gathered = True
                     else:
                         dist.gather(v, group=global_dp_group, dst=dst)
                         holds_full_state = False
 
                 if not holds_full_state:
                     # This rank does not save the state; a flat shard cannot be concatenated along a TP dimension.
-                    state_[k] = v.detach().clone().to(device)
+                    state_[k] = v.detach() if v.device == device else v.detach().to(device)
                     continue
 
                 if is_moe_tensor_ep_fused(param):
                     # Fused experts are sharded along dim 0 by EP (and possibly along other dims by TP),
                     # which `search_tp_partition_dim` cannot tell apart. Gather them like the model weights.
                     v = MoECheckpointIO._gather_fused_expert_state(v, param)
-                    state_[k] = v.detach().clone().to(device)
+                    state_[k] = v.detach() if v.device == device else v.detach().to(device)
                     continue
 
                 # Then gather TP shards.
-                partition_dim = search_tp_partition_dim(current_shape, original_shape, tp_size)
                 if partition_dim is not None:
                     # A size-one ZeRO group still keeps a flat master and flat moments.
                     if use_zero and v.numel() == param.numel():
@@ -380,12 +390,22 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
                     tp_rank = dist.get_rank(tp_group)
                     dst = get_global_rank(tp_group, 0)
                     if tp_rank == 0:
-                        gather_tensor = [torch.zeros_like(v) for _ in range(tp_size)]
+                        gather_tensor = [torch.empty_like(v) for _ in range(tp_size)]
                         dist.gather(v, gather_tensor, group=tp_group, dst=dst)
                         v = torch.cat(gather_tensor, dim=partition_dim)
+                        freshly_gathered = True
                     else:
                         dist.gather(v, group=tp_group, dst=dst)
-                state_[k] = v.detach().clone().to(device)
+
+                padding_dim = search_padding_dim(v.shape, original_shape)
+                if padding_dim is not None:
+                    v = init_as_padded_tensor(v, v.shape[padding_dim], original_shape[padding_dim], padding_dim)
+                    v = to_unpadded_tensor(v)
+
+                if freshly_gathered:
+                    state_[k] = v.detach() if v.device == device else v.detach().to(device)
+                else:
+                    state_[k] = v.detach().clone().to(device)
 
         return state_
 
@@ -773,6 +793,9 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
             OrderedDict: The sharded optimizer state of the given parameter.
         """
         state_ = state if inplace else copy.deepcopy(state)
+        partition_dim = (
+            search_tp_partition_dim(current_shape, original_shape, self.tp_size) if self.tp_size > 1 else None
+        )
         for k, v in state_.items():
             if isinstance(v, torch.Tensor) and k != "step":
                 if working_param is not None and is_moe_tensor_ep_fused(working_param):
@@ -780,8 +803,19 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
                     state_[k] = v.detach().clone().to(device)
                     continue
 
-                # Shard state along tensor parallel group.
-                partition_dim = search_tp_partition_dim(current_shape, original_shape, self.tp_size)
+                # Shard state along tensor parallel group (accounting for padded-vocab TP params).
+                global_shape = current_shape
+                if partition_dim is not None:
+                    global_shape = (
+                        *current_shape[:partition_dim],
+                        current_shape[partition_dim] * self.tp_size,
+                        *current_shape[partition_dim + 1 :],
+                    )
+
+                padding_dim = search_padding_dim(global_shape, original_shape)
+                if padding_dim is not None and v.shape[padding_dim] != global_shape[padding_dim]:
+                    v = to_padded_tensor(v.detach().clone(), global_shape[padding_dim], padding_dim)
+
                 if partition_dim is not None:
                     slice_size = current_shape[partition_dim]
                     v = v.split(slice_size, dim=partition_dim)[self.tp_rank]
@@ -979,7 +1013,7 @@ class MoECheckpointIO(HybridParallelCheckpointIO):
             if id(working_param) in optimizer.param_info["param2id"]:
                 return optimizer.param_info["param2id"][id(working_param)]
             else:
-                None
+                return None
 
         if self.coordinator.is_master():
             logging.warning("Please avoid using unsharded checkpointing methods when dealing with large models!")

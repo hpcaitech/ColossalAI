@@ -879,7 +879,7 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
         assert isinstance(model, ModelWrapper), "Please boost the model before saving!"
         model._force_wait_all_gather()
         model = model.unwrap()
-        if self.dp_rank != 0:
+        if self.dp_rank != 0 or self.sp_rank != 0 or self.replica_rank != 0:
             return
 
         # The logic of collecting parameter shards along tp degree
@@ -887,7 +887,7 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
         state_dict = model.state_dict()
         if self.pp_size == 1:
             # When pipeline is not used, let master rank directly save the collected state_dict.
-            if self.tp_rank == 0:
+            if self.tp_rank == 0 and self.sp_rank == 0 and self.replica_rank == 0:
                 if use_async:
                     from colossalai.utils.safetensors import save
 
@@ -1149,25 +1149,45 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
         dp_size = dist.get_world_size(dp_group)
         tp_size = dist.get_world_size(tp_group)
         current_shape = param.shape
-        state_ = state if inplace else copy.deepcopy(state)
+        if inplace:
+            state_ = state
+        else:
+            # Shallow-copy container; tensor entries gathered below will be replaced
+            # without redundant deep copies of the original local shards.
+            state_ = OrderedDict(
+                (k, v.clone() if isinstance(v, torch.Tensor) and k == "step" else v) for k, v in state.items()
+            )
+
+        partition_dim = search_tp_partition_dim(current_shape, original_shape, tp_size) if tp_size > 1 else None
 
         for k, v in state_.items():
             if v is None:
                 continue
             if isinstance(v, torch.Tensor) and k != "step":
-                # First gather Zero shards.
-                if use_zero:
-                    v = v.to(get_current_device())
-                    gather_tensor = [torch.zeros_like(v) for _ in range(dp_size)]
-                    dist.all_gather(gather_tensor, v, group=dp_group)
-                    v = torch.stack(gather_tensor).view(-1)[: param.numel()].reshape_as(param)
+                freshly_gathered = False
+                # First gather Zero shards into a single flat buffer via all_gather_into_tensor
+                # to avoid allocating dp_size separate tensors plus an extra torch.stack copy.
+                if use_zero and dp_size > 1:
+                    v = v.to(get_current_device()).contiguous()
+                    gathered = torch.empty((dp_size, v.numel()), dtype=v.dtype, device=v.device)
+                    dist.all_gather_into_tensor(gathered.view(-1), v.view(-1), group=dp_group)
+                    v = gathered.view(-1)[: param.numel()].reshape_as(param)
+                    freshly_gathered = True
 
-                # Then gather TP shards.
-                partition_dim = search_tp_partition_dim(current_shape, original_shape, tp_size)
+                # Then gather TP shards (single-buffer all_gather_into_tensor when partition_dim == 0).
                 if partition_dim is not None:
-                    gather_tensor = [torch.zeros_like(v) for _ in range(tp_size)]
-                    dist.all_gather(gather_tensor, v, group=tp_group)
-                    v = torch.cat(gather_tensor, dim=partition_dim)
+                    v = v.contiguous()
+                    if partition_dim == 0:
+                        out_shape = list(v.shape)
+                        out_shape[0] *= tp_size
+                        gathered_tp = torch.empty(out_shape, dtype=v.dtype, device=v.device)
+                        dist.all_gather_into_tensor(gathered_tp.view(-1), v.view(-1), group=tp_group)
+                        v = gathered_tp
+                    else:
+                        gather_tensor = [torch.empty_like(v) for _ in range(tp_size)]
+                        dist.all_gather(gather_tensor, v, group=tp_group)
+                        v = torch.cat(gather_tensor, dim=partition_dim)
+                    freshly_gathered = True
 
                 padding_dim = search_padding_dim(v.shape, original_shape)
                 if padding_dim is not None:
@@ -1179,6 +1199,8 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
                         pinned_state_dicts[k] = _pin_tensor(v)
                     pinned_state_dicts[k].copy_(v)
                     state_[k] = pinned_state_dicts[k]
+                elif freshly_gathered:
+                    state_[k] = v.detach() if v.device == device else v.detach().to(device)
                 else:
                     state_[k] = v.detach().clone().to(device)
 
@@ -1208,11 +1230,13 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
             OrderedDict: The sharded optimizer state of the given parameter.
         """
         state_ = state if inplace else copy.deepcopy(state)
+        partition_dim = (
+            search_tp_partition_dim(current_shape, original_shape, self.tp_size) if self.tp_size > 1 else None
+        )
 
         for k, v in state_.items():
             if isinstance(v, torch.Tensor) and k != "step":
                 # Shard state along tensor parallel group.
-                partition_dim = search_tp_partition_dim(current_shape, original_shape, self.tp_size)
                 global_shape = current_shape
                 if partition_dim is not None:
                     # pad embedding params
@@ -1223,8 +1247,8 @@ class HybridParallelCheckpointIO(GeneralCheckpointIO):
                     )
 
                 padding_dim = search_padding_dim(global_shape, original_shape)
-                if padding_dim is not None:
-                    v = to_padded_tensor(v, global_shape[padding_dim], padding_dim)
+                if padding_dim is not None and v.shape[padding_dim] != global_shape[padding_dim]:
+                    v = to_padded_tensor(v.detach().clone(), global_shape[padding_dim], padding_dim)
 
                 if partition_dim is not None:
                     slice_size = current_shape[partition_dim]
